@@ -35,10 +35,10 @@ Không cần cài bộ NDK/Rust nặng trên máy tính cá nhân nếu bạn d�
 ### Bước 2: Chuẩn bị gói IPSW iOS 11.4.1 (`15G77`) trên Cloud (GitHub) hoặc Máy tính
 Gói cài đặt gốc `iPhone_4.7_P3_11.0_11.4.1_15G77_Restore.ipsw` (~2.7 GB) cần được giải nén (`kernelcache.raw`, `devicetree.raw`, `ios11_rootfs.img`), vá hook `KTRR/AMFI` và chèn các **Dummy Mach-O Stubs** (~300 MB RAM tiết kiệm được từ daemon không cần thiết) trước khi chép sang điện thoại.
 
-- **Cách 1 — Chạy hoàn toàn trên Cloud GitHub Actions (Khuyên dùng cho máy cấu hình yếu):**
+- **Cách 1 — Chạy hoàn toàn trên Cloud GitHub Actions & Nhập thẳng trong App (Khuyên dùng):**
   1. Vào tab **Actions** trên GitHub → chọn workflow **`Cloud Prepare IPSW Sandbox Pack (D10AP 15G77)`** (tệp `.github/workflows/prepare-ipsw-cloud.yml`).
-  2. Bấm **`Run workflow`** (kích hoạt thủ công `workflow_dispatch`). Runner Ubuntu sẽ tự tải IPSW từ CDN Apple, kiểm tra SHA-256 (`898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116`), giải mã `kernelcache.raw`, `devicetree.raw`, đóng gói `ios11_rootfs.img`, chia thành các tệp `.zip` `< 1.9 GB` và tạo sẵn **Draft Release** gắn tag **`ipsw-sandbox-pack`**.
-  3. Vào mục **Releases** → mở bản nháp `ipsw-sandbox-pack` → tải các tệp `.zip` và giải nén thẳng vào `ios11_sandbox/`.
+  2. Bấm **`Run workflow`** (kích hoạt thủ công `workflow_dispatch`). Runner Ubuntu sẽ tự tải IPSW từ CDN Apple, kiểm tra SHA-256 (`898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116`), giải mã `kernelcache.raw`, `devicetree.raw`, đóng gói `ios11_rootfs.img`, nén 7-Zip chia thành các phần **`.7z.part01`, `.7z.part02`** (`< 1.9 GB`) và tạo sẵn **Draft Release** gắn tag **`ipsw-sandbox-pack`**.
+  3. Vào mục **Releases** → mở bản nháp `ipsw-sandbox-pack` → tải toàn bộ các tệp `.7z.part*` về bộ nhớ HTC U11+ (**KHÔNG cần app giải nén ngoài**).
 
 - **Cách 2 — Tự chạy trên PC bằng Python 3 (nếu muốn xử lý cục bộ):**
   ```bash
@@ -59,19 +59,17 @@ Sau khi hoàn tất, thư mục `ios11_sandbox/` sẽ chứa đầy đủ:
 
 ---
 
-### Bước 3: Chép vào HTC U11+ & Khởi chạy iOS 11
+### Bước 3: Nhập gói IPSW vào App & Khởi chạy iOS 11
 
-1. Mở ứng dụng **iOS 11 VM** trên HTC U11+ một lần để app tự khởi tạo cây thư mục Sandbox an toàn.
-2. Nối HTC U11+ với PC qua cáp USB (chế độ truyền tệp MTP) hoặc dùng ADB:
-   - Đường dẫn đích **bắt buộc** trên bộ nhớ trong của HTC U11+:
-     ```text
-     Internal Storage/Android/data/com.iosvm.u11plus/files/ios11_sandbox/
-     ```
-   - Chép toàn bộ nội dung bên trong `./ios11_sandbox/` (từ Bước 2) vào đúng thư mục trên.
-   - *(Mẹo dùng ADB nếu muốn truyền nhanh)*:
-     ```bash
-     adb push ./ios11_sandbox/. /sdcard/Android/data/com.iosvm.u11plus/files/ios11_sandbox/
-     ```
+1. Mở ứng dụng **iOS 11 VM** trên HTC U11+ → nhấn nút **`Nhập Gói IPSW (.7z.part / .part / .zip)`** trong mục **Kho chứa Sandbox iOS 11**.
+2. Chọn **tất cả các tệp `.7z.part01`, `.7z.part02`** (hoặc `.part` / `.7z` / `.zip`) cùng lúc. App sẽ tự động sắp xếp phần theo thứ tự số, ghép luồng trên bộ nhớ đĩa (không tràn RAM) và giải nén thẳng vào:
+   ```text
+   Internal Storage/Android/data/com.iosvm.u11plus/files/ios11_sandbox/
+   ```
+   *(Ngoài ra vẫn hỗ trợ chép thủ công qua ADB nếu muốn)*:
+   ```bash
+   adb push ./ios11_sandbox/. /sdcard/Android/data/com.iosvm.u11plus/files/ios11_sandbox/
+   ```
 3. **Kiểm tra phần cứng trước khi Boot:**
    - Nhấn **`Chạy Kiểm Tra Phần Cứng Ảo`** -> xác nhận toàn bộ các mục (`1.5GB mmap`, `AHardwareBuffer`, `EGLImage`, `GLES 3.1 Adreno 540`, `Shader Cache`, `libslirp`, `Rust VFS Sandbox`) đều báo **`ĐẠT`**.
 4. **Khởi động Nhân XNU (`D10AP`):**

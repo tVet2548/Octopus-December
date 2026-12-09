@@ -27,4 +27,6 @@
     <string name="gt_copy_ios_android">Chép từ iOS sang Android</string>
     <string name="gt_export_zip">Xuất gói Log (.zip)</string>
     <string name="gt_mini_log_toggle">Cửa sổ Log nổi (Mini-Console)</string>
+    <string name="btn_import_archive">Nhập Gói IPSW (.7z.part / .part / .zip)</string>
+    <string name="hint_import_archive">Chọn tất cả tệp .7z.part01, .7z.part02 (hoặc .part / .7z / .zip) cùng lúc; app tự ghép &amp; giải nén vào Sandbox.</string>
 </resources>

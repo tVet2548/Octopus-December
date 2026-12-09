@@ -3,9 +3,24 @@ package com.iosvm.u11plus
 import android.view.Surface
 
 object NativeVmBridge {
+    @Volatile
+    var isNativeLoaded: Boolean = false
+        private set
+
+    @Volatile
+    var nativeLoadError: String? = null
+        private set
+
     init {
-        System.loadLibrary("core_sandbox")
-        System.loadLibrary("core_vm")
+        try {
+            System.loadLibrary("c++_shared")
+            System.loadLibrary("core_sandbox")
+            System.loadLibrary("core_vm")
+            isNativeLoaded = true
+        } catch (t: Throwable) {
+            isNativeLoaded = false
+            nativeLoadError = "${t.javaClass.simpleName}: ${t.message}"
+        }
     }
 
     external fun nativeInitSandbox(sandboxRoot: String): Int

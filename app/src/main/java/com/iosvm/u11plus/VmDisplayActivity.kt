@@ -92,8 +92,19 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
         binding = ActivityVmDisplayBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        if (!NativeVmBridge.isNativeLoaded) {
+            Toast.makeText(
+                this,
+                "Thư viện Native VM chưa sẵn sàng: ${NativeVmBridge.nativeLoadError}",
+                Toast.LENGTH_LONG
+            ).show()
+            finish()
+            return
+        }
+
         settingsStore = VmSettingsStore(this)
-        sandboxRoot = File(getExternalFilesDir(null), "ios11_sandbox").apply { mkdirs() }
+        val baseDir = getExternalFilesDir(null) ?: filesDir
+        sandboxRoot = File(baseDir, "ios11_sandbox").apply { mkdirs() }
         val prefs = settingsStore.load()
         vsyncEnabled = prefs.vsyncEnabled
         reduceShaderLoad = prefs.reduceShaderLoad

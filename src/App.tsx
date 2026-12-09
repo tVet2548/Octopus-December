@@ -9,6 +9,7 @@ import {
   createSnapshotMetadata,
   formatLogZipFilename,
   lookupShaderCacheBin,
+  planSplitArchiveImport,
   runSlirpNatSimulation,
   SelfTestCheckItem,
   SnapshotSummary,
@@ -35,6 +36,9 @@ export default function App() {
   const [iosPasteboard, setIosPasteboard] = useState<string>('iOS 11.4.1 D10AP UIPasteboard');
   const [slirpStatusText, setSlirpStatusText] = useState<string>(
     'libslirp 10.0.2.15 (Sẵn sàng)'
+  );
+  const [archiveImportStatus, setArchiveImportStatus] = useState<string>(
+    'Hỗ trợ chọn cùng lúc ios11_sandbox_pack.7z.part01, .7z.part02, .part, .7z hoặc .zip'
   );
   const bootTimersRef = useRef<number[]>([]);
 
@@ -207,6 +211,17 @@ export default function App() {
     const res = runSlirpNatSimulation(hostWifiSlirp);
     setSlirpStatusText(res.summary);
     appendLog('uart', `[SLIRP] ${res.summary}`);
+  };
+
+  const handleSimulatedArchivePick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    if (files.length === 0) return;
+    const plan = planSplitArchiveImport(files.map((f) => f.name));
+    setArchiveImportStatus(plan.summaryVi);
+    if (!plan.missingLeadingPart) {
+      setHasIpswInSandbox(true);
+    }
+    appendLog('uart', `[ArchiveImporter] ${plan.summaryVi}`);
   };
 
   const runSelfTest = () => {
@@ -484,6 +499,19 @@ export default function App() {
                     Kết quả: {passedCount}/{selfTestResults.length} hạng mục sẵn sàng
                   </span>
                 )}
+              </div>
+
+              <div className="mb-4 p-3 rounded-2xl bg-[#F8FAFC] border border-[#E5E8EF] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                <div className="text-xs text-[#61697A]">{archiveImportStatus}</div>
+                <label className="inline-flex items-center justify-center px-3 py-1.5 rounded-xl bg-[#EEF4FF] text-[#0D84FF] text-xs font-medium hover:bg-[#DCE9FF] cursor-pointer whitespace-nowrap shrink-0">
+                  <span>Thử ghép .7z.part / .part</span>
+                  <input
+                    type="file"
+                    multiple
+                    onChange={handleSimulatedArchivePick}
+                    className="sr-only"
+                  />
+                </label>
               </div>
 
               {selfTestResults ? (

@@ -82,7 +82,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             core-sandbox/target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('core-sandbox/Cargo.toml', 'core-sandbox/src/**') }}
+          key: ${{ runner.os }}-cargo-soname2-${{ hashFiles('core-sandbox/Cargo.toml', 'core-sandbox/build.rs', 'core-sandbox/src/**') }}
 
       - name: Cache SPIRV-Cross (KhronosGroup/SPIRV-Cross)
         id: cache-spirv-cross
@@ -106,10 +106,10 @@ jobs:
             .ccache/
             app/.cxx/
             core-vm/prebuilt/arm64-v8a/
-          key: ${{ runner.os }}-ndk25b-p3-${{ hashFiles('core-vm/CMakeLists.txt', 'core-vm/include/**', 'core-vm/src/**') }}
+          key: ${{ runner.os }}-ndk25b-soname2-${{ hashFiles('core-vm/CMakeLists.txt', 'core-vm/include/**', 'core-vm/src/**') }}
           restore-keys: |
+            ${{ runner.os }}-ndk25b-soname2-
             ${{ runner.os }}-ndk25b-p3-
-            ${{ runner.os }}-ndk25b-ccache-
 
       - name: Cross-compile Rust core-sandbox to libcore_sandbox.so
         run: |
@@ -118,6 +118,7 @@ jobs:
           export CXX_aarch64_linux_android="${NDK_TOOLCHAIN}/aarch64-linux-android${API_LEVEL}-clang++"
           export AR_aarch64_linux_android="${NDK_TOOLCHAIN}/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_TOOLCHAIN}/aarch64-linux-android${API_LEVEL}-clang"
+          export RUSTFLAGS="-C link-arg=-Wl,-soname,libcore_sandbox.so"
 
           cargo test --manifest-path core-sandbox/Cargo.toml
           cargo build --manifest-path core-sandbox/Cargo.toml --target "${RUST_TARGET}" --release
@@ -126,6 +127,8 @@ jobs:
           cp "core-sandbox/target/${RUST_TARGET}/release/libcore_sandbox.so" \
              "app/src/main/jniLibs/arm64-v8a/libcore_sandbox.so"
           ls -lh app/src/main/jniLibs/arm64-v8a/libcore_sandbox.so
+
+          "${NDK_TOOLCHAIN}/llvm-readelf" -d app/src/main/jniLibs/arm64-v8a/libcore_sandbox.so | grep -E "SONAME.*libcore_sandbox\.so"
 
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
@@ -141,9 +144,19 @@ jobs:
 
       - name: Verify APK contents and arm64-v8a native libraries
         run: |
+          NDK_TOOLCHAIN="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           test -f "$APK_PATH"
-          unzip -l "$APK_PATH" | grep -E "lib/arm64-v8a/(libcore_vm|libcore_sandbox)\.so"
+          unzip -l "$APK_PATH" | grep -E "lib/arm64-v8a/(libcore_vm|libcore_sandbox|libc\+\+_shared)\.so"
+          rm -rf /tmp/apk_elf_check && mkdir -p /tmp/apk_elf_check
+          unzip -j -o "$APK_PATH" "lib/arm64-v8a/*.so" -d /tmp/apk_elf_check
+          "${NDK_TOOLCHAIN}/llvm-readelf" -d /tmp/apk_elf_check/libcore_vm.so | tee /tmp/apk_elf_check/vm_needed.txt
+          grep -E "NEEDED.*\[libcore_sandbox\.so\]" /tmp/apk_elf_check/vm_needed.txt
+          if grep -E "NEEDED.*/" /tmp/apk_elf_check/vm_needed.txt; then
+            echo "ERROR: libcore_vm.so DT_NEEDED contains an absolute build path!"
+            exit 1
+          fi
+          rm -rf /tmp/apk_elf_check
 
       - name: Upload app-debug.apk artifact
         uses: actions/upload-artifact@v4

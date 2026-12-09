@@ -133,6 +133,7 @@ private:
     std::atomic<uint64_t> insnCount_{0};
     std::atomic<uint64_t> gpuFramesPresented_{0};
     std::atomic<uint64_t> fbFrameTick_{0};
+    std::atomic<uint32_t> activeVcpuCount_{0};
     std::atomic<bool> springBoardReady_{false};
     std::atomic<bool> reduceShaderLoad_{true};
     std::string lastError_;

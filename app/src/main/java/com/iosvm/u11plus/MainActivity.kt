@@ -4,6 +4,8 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.View
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.iosvm.u11plus.databinding.ActivityMainBinding
@@ -12,12 +14,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var settingsStore: VmSettingsStore
     private lateinit var sandboxRoot: File
+
+    private val importArchiveLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        startArchiveImport(uris)
+    }
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val telemetryRunnable = object : Runnable {
@@ -34,14 +45,21 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         settingsStore = VmSettingsStore(this)
-        sandboxRoot = File(getExternalFilesDir(null), "ios11_sandbox").apply { mkdirs() }
+        val baseDir = getExternalFilesDir(null) ?: filesDir
+        sandboxRoot = File(baseDir, "ios11_sandbox").apply { mkdirs() }
+        installCrashRecorder()
 
-        val initRc = NativeVmBridge.nativeInitSandbox(sandboxRoot.absolutePath)
+        val initRc = if (NativeVmBridge.isNativeLoaded) {
+            NativeVmBridge.nativeInitSandbox(sandboxRoot.absolutePath)
+        } else {
+            -100
+        }
         binding.tvSandboxPath.text = sandboxRoot.absolutePath
 
         bindSettingsSwitches()
         inspectSandboxFirmwareState()
         bindButtons(initRc)
+        surfaceLastCrashIfAny()
         refreshMiniConsole()
     }
 
@@ -57,8 +75,43 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        NativeVmBridge.nativeStopD10ApVm()
-        NativeVmBridge.nativeStopWatchdog()
+        if (isFinishing && NativeVmBridge.isNativeLoaded) {
+            NativeVmBridge.nativeStopD10ApVm()
+            NativeVmBridge.nativeStopWatchdog()
+        }
+    }
+
+    private fun installCrashRecorder() {
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val logsDir = File(sandboxRoot, "logs").apply { mkdirs() }
+                val sw = StringWriter()
+                throwable.printStackTrace(PrintWriter(sw))
+                File(logsDir, "crash_last.txt").writeText(
+                    "Thread: ${thread.name}\n$sw",
+                    Charsets.UTF_8
+                )
+            } catch (_: Throwable) {
+                // Ignore secondary logging failures during crash
+            }
+            prevHandler?.uncaughtException(thread, throwable)
+        }
+    }
+
+    private fun surfaceLastCrashIfAny() {
+        val loadErr = NativeVmBridge.nativeLoadError
+        if (loadErr != null) {
+            binding.tvSelfTestReport.text =
+                "Cảnh báo thư viện C++/Rust Native chưa nạp được:\n$loadErr"
+            return
+        }
+        val crashFile = File(sandboxRoot, "logs/crash_last.txt")
+        if (crashFile.exists()) {
+            val preview = crashFile.readText(Charsets.UTF_8).lineSequence().take(8).joinToString("\n")
+            binding.tvSelfTestReport.text = "Ghi nhận lỗi phiên trước (logs/crash_last.txt):\n$preview"
+            crashFile.delete()
+        }
     }
 
     private fun bindSettingsSwitches() {
@@ -85,11 +138,15 @@ class MainActivity : AppCompatActivity() {
         }
         binding.swVsyncEnabled.setOnCheckedChangeListener { _, checked ->
             settingsStore.saveVsyncEnabled(checked)
-            NativeVmBridge.nativeSetVsyncEnabled(checked)
+            if (NativeVmBridge.isNativeLoaded) {
+                NativeVmBridge.nativeSetVsyncEnabled(checked)
+            }
         }
         binding.swReduceShader.setOnCheckedChangeListener { _, checked ->
             settingsStore.saveReduceShaderLoad(checked)
-            NativeVmBridge.nativeSetReduceShaderLoad(checked)
+            if (NativeVmBridge.isNativeLoaded) {
+                NativeVmBridge.nativeSetReduceShaderLoad(checked)
+            }
         }
         binding.swEdgeSense.setOnCheckedChangeListener { _, checked ->
             settingsStore.saveEdgeSenseHome(checked)
@@ -101,23 +158,69 @@ class MainActivity : AppCompatActivity() {
         val rawKernelFile = File(sandboxRoot, "firmware/kernelcache.raw")
         val im4pKernelFile = File(sandboxRoot, "firmware/kernelcache.d10ap.im4p.payload")
         val dtFile = File(sandboxRoot, "firmware/devicetree.d10ap.raw")
+        val rootfsFile = File(sandboxRoot, "ios11_rootfs.img")
 
         binding.tvIpswStatus.text = when {
+            rawKernelFile.exists() && dtFile.exists() && rootfsFile.exists() -> {
+                val rootfsMiB = rootfsFile.length() / (1024L * 1024L)
+                "Đã sẵn sàng kernelcache.raw + DeviceTree D10AP + ios11_rootfs.img ($rootfsMiB MiB)."
+            }
             rawKernelFile.exists() && dtFile.exists() ->
                 "Đã sẵn sàng kernelcache.raw + DeviceTree D10AP trong Sandbox."
             manifestFile.exists() && im4pKernelFile.exists() ->
                 "Đã sẵn sàng gói firmware D10AP + Dummy Stubs trong Sandbox."
             else ->
-                "Chưa chép IPSW vào Sandbox. Phase 2 sẽ dùng D10AP Diagnostic Kernel Probe để test UART/AIC/libslirp."
+                "Chưa có IPSW trong Sandbox. Bấm 'Nhập Gói IPSW (.7z.part / .part / .zip)' bên dưới hoặc chạy thử Diagnostic Probe."
+        }
+    }
+
+    private fun startArchiveImport(uris: List<android.net.Uri>) {
+        binding.btnImportArchive.isEnabled = false
+        binding.progressImportArchive.visibility = View.VISIBLE
+        binding.progressImportArchive.progress = 2
+        binding.tvImportStatus.text = "Đang chuẩn bị đọc ${uris.size} tệp đã chọn..."
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            val result = SandboxArchiveImporter.importUrisIntoSandbox(
+                context = applicationContext,
+                uris = uris,
+                sandboxRoot = sandboxRoot
+            ) { pct, msgVi ->
+                uiHandler.post {
+                    binding.progressImportArchive.progress = pct
+                    binding.tvImportStatus.text = msgVi
+                }
+            }
+
+            if (result.ok && NativeVmBridge.isNativeLoaded) {
+                NativeVmBridge.nativeInitSandbox(sandboxRoot.absolutePath)
+            }
+
+            withContext(Dispatchers.Main) {
+                binding.btnImportArchive.isEnabled = true
+                binding.progressImportArchive.visibility = View.GONE
+                binding.tvImportStatus.text = result.summaryVi
+                binding.tvSelfTestReport.text = result.summaryVi
+                inspectSandboxFirmwareState()
+                refreshMiniConsole()
+            }
         }
     }
 
     private fun bindButtons(initRc: Int) {
-        if (initRc != 0) {
+        if (initRc != 0 && NativeVmBridge.isNativeLoaded) {
             binding.tvSelfTestReport.text = "Cảnh báo khởi tạo Sandbox VFS: mã lỗi $initRc"
         }
 
+        binding.btnImportArchive.setOnClickListener {
+            importArchiveLauncher.launch(arrayOf("*/*"))
+        }
+
         binding.btnBootXnu.setOnClickListener {
+            if (!NativeVmBridge.isNativeLoaded) {
+                binding.tvSelfTestReport.text = "Không thể khởi chạy VM: ${NativeVmBridge.nativeLoadError}"
+                return@setOnClickListener
+            }
             val s = settingsStore.load()
             binding.btnBootXnu.isEnabled = false
             binding.tvSelfTestReport.text = "Đang khởi tạo máy ảo D10AP (1.5GB mmap, AIC, UART0, libslirp)..."
@@ -155,6 +258,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnStopVm.setOnClickListener {
+            if (!NativeVmBridge.isNativeLoaded) return@setOnClickListener
             NativeVmBridge.nativeStopD10ApVm()
             binding.tvSelfTestReport.text = "Đã dừng máy ảo D10AP và giải phóng RAM 1.5GB an toàn."
             refreshTelemetryAndWatchdog()
@@ -162,6 +266,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnRunSelfTest.setOnClickListener {
+            if (!NativeVmBridge.isNativeLoaded) {
+                binding.tvSelfTestReport.text = "Native library chưa sẵn sàng: ${NativeVmBridge.nativeLoadError}"
+                return@setOnClickListener
+            }
             binding.btnRunSelfTest.isEnabled = false
             binding.tvSelfTestReport.text =
                 "Đang kiểm tra phần cứng HTC U11+ (AHardwareBuffer, GLES 3.1, mmap 1.5GB, libslirp, Rust VFS)..."
@@ -177,10 +285,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnOpenDisplay.setOnClickListener {
+            if (!NativeVmBridge.isNativeLoaded) {
+                binding.tvSelfTestReport.text = "Native library chưa sẵn sàng: ${NativeVmBridge.nativeLoadError}"
+                return@setOnClickListener
+            }
             startActivity(Intent(this, VmDisplayActivity::class.java))
         }
 
         binding.btnTestSlirp.setOnClickListener {
+            if (!NativeVmBridge.isNativeLoaded) return@setOnClickListener
             lifecycleScope.launch(Dispatchers.Default) {
                 val res = NativeVmBridge.nativeTestSlirpNat()
                 withContext(Dispatchers.Main) {
@@ -191,6 +304,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnSaveSnapshot.setOnClickListener {
+            if (!NativeVmBridge.isNativeLoaded) return@setOnClickListener
             val snapFile = File(sandboxRoot, "snapshot.vm")
             binding.btnSaveSnapshot.isEnabled = false
             binding.tvSelfTestReport.text = "Đang đóng băng trạng thái CPU + RAM + Framebuffer xuống snapshot.vm..."
@@ -208,6 +322,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnLoadSnapshot.setOnClickListener {
+            if (!NativeVmBridge.isNativeLoaded) return@setOnClickListener
             val snapFile = File(sandboxRoot, "snapshot.vm")
             val s = settingsStore.load()
             binding.btnLoadSnapshot.isEnabled = false
@@ -234,6 +349,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnTestWatchdog.setOnClickListener {
+            if (!NativeVmBridge.isNativeLoaded) return@setOnClickListener
             NativeVmBridge.nativeStartWatchdog(2000L, 4000L, 3000L)
             NativeVmBridge.nativeFeedUartLine("iBoot-4076.60.16 D10AP Watchdog heartbeat test")
             binding.tvWatchdogBanner.text =
@@ -291,6 +407,11 @@ class MainActivity : AppCompatActivity() {
             t.deviceTempCelsius,
             if (s.vsyncEnabled) "VSync 60Hz" else "Unlocked"
         )
+
+        if (!NativeVmBridge.isNativeLoaded) {
+            binding.tvVmRuntimeBanner.text = "Native Engine: Chưa nạp (${NativeVmBridge.nativeLoadError ?: "unknown"})"
+            return
+        }
 
         try {
             val vmObj = JSONObject(NativeVmBridge.nativeGetD10ApStatusJson())
@@ -351,6 +472,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshMiniConsole() {
+        if (!NativeVmBridge.isNativeLoaded) {
+            binding.tvMiniConsole.text = "[Native Engine chưa sẵn sàng: ${NativeVmBridge.nativeLoadError}]"
+            return
+        }
         val uartLogs = NativeVmBridge.nativeGetRecentLogs(0, 14)
         val gpuLogs = NativeVmBridge.nativeGetRecentLogs(1, 6)
         val combined = buildString {

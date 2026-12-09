@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   prepare-ipsw-release-pack:
-    name: Download, Decrypt, Patch & Split IPSW Sandbox Pack (<1.9GB ZIPs)
+    name: Download, Decrypt, Patch & Split IPSW Pack (.7z.part <1.9GB)
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -89,66 +89,61 @@ jobs:
           test -f ios11_sandbox/sandbox_manifest.json
           ls -lh ios11_sandbox/ ios11_sandbox/firmware/
 
-      - name: Package & split Sandbox Pack into <1.9GB .zip chunks
+      - name: Package & split Sandbox Pack into <1.9GB .7z.part volumes
         run: |
           mkdir -p release_pack
-          MAX_BYTES=1900000000
 
-          # 1. Pack small core files (firmware + Dummy Mach-O Stubs + manifest)
-          (cd ios11_sandbox && zip -r -9 ../release_pack/ios11_sandbox_core.zip \
-            firmware rootfs logs shader_cache snapshots sandbox_manifest.json)
+          # Compress full ios11_sandbox directory into multi-volume 7z (<1.9GB per volume)
+          (cd ios11_sandbox && 7z a -t7z -mx=3 -mmt=on -v1850m \
+            "${GITHUB_WORKSPACE}/release_pack/ios11_sandbox_pack.7z" \
+            firmware rootfs ios11_rootfs.img logs shader_cache snapshots sandbox_manifest.json)
 
-          # 2. Compress ios11_rootfs.img; split into standalone <1.9GB .zip chunks if needed
-          (cd ios11_sandbox && zip -6 ../release_pack/ios11_rootfs.img.zip ios11_rootfs.img)
-          ROOTFS_ZIP_SIZE=$(stat -c%s release_pack/ios11_rootfs.img.zip)
-          echo "Compressed ios11_rootfs.img.zip size: ${ROOTFS_ZIP_SIZE} bytes"
-
-          if [ "$ROOTFS_ZIP_SIZE" -gt "$MAX_BYTES" ]; then
-            echo "ios11_rootfs.img.zip exceeds 1.9GB limit — splitting into standalone 1.6GiB .zip parts..."
-            rm -f release_pack/ios11_rootfs.img.zip
-            mkdir -p /tmp/rootfs_parts
-            split -b 1600M -d --suffix-length=2 ios11_sandbox/ios11_rootfs.img /tmp/rootfs_parts/ios11_rootfs.img.part
-            for part in /tmp/rootfs_parts/ios11_rootfs.img.part*; do
-              part_base="$(basename "$part")"
-              part_idx="${part_base#ios11_rootfs.img.}"
-              (cd /tmp/rootfs_parts && zip -6 "${GITHUB_WORKSPACE}/release_pack/ios11_rootfs_${part_idx}.zip" "$part_base")
-              rm -f "$part"
-            done
-            rm -rf /tmp/rootfs_parts
-          fi
-
-          # Free workspace copy of raw sandbox before release upload
+          # Free workspace copy of raw sandbox immediately before verification & release upload
           rm -rf ios11_sandbox
 
-          # Validate every .zip asset is strictly under 1.9GB (GitHub limit is 2GB)
-          for zf in release_pack/*.zip; do
-            zsize=$(stat -c%s "$zf")
-            echo "Asset check: $zf -> $zsize bytes"
-            if [ "$zsize" -ge 1950000000 ]; then
-              echo "ERROR: $zf ($zsize bytes) exceeds 1.95GB safety threshold!"
+          # Normalize 7z volume names: .7z.001/.002 -> .7z.part01/.7z.part02
+          shopt -s nullglob
+          if [ -f release_pack/ios11_sandbox_pack.7z ]; then
+            mv release_pack/ios11_sandbox_pack.7z release_pack/ios11_sandbox_pack.7z.part01
+          fi
+          for vol in release_pack/ios11_sandbox_pack.7z.[0-9]*; do
+            idx="${vol##*.7z.}"
+            num=$((10#$idx))
+            part_name=$(printf "ios11_sandbox_pack.7z.part%02d" "$num")
+            mv "$vol" "release_pack/${part_name}"
+          done
+
+          parts=(release_pack/*.7z.part*)
+          if [ "${#parts[@]}" -eq 0 ]; then
+            echo "ERROR: No .7z.part* volumes generated!"
+            exit 1
+          fi
+
+          # Validate every .7z.part asset is strictly under 1.95GB (GitHub Release cap is 2GB)
+          for pf in "${parts[@]}"; do
+            psize=$(stat -c%s "$pf")
+            echo "Asset check: $pf -> $psize bytes"
+            if [ "$psize" -ge 1950000000 ]; then
+              echo "ERROR: $pf ($psize bytes) exceeds 1.95GB safety threshold!"
               exit 1
             fi
           done
 
-          (cd release_pack && sha256sum *.zip > SHA256SUMS.txt)
+          (cd release_pack && sha256sum *.7z.part* > SHA256SUMS.txt)
 
           cat <<'EOF' > release_pack/RELEASE_NOTES.md
-          ## iOS 11.4.1 (15G77 · D10AP) Cloud-Prepared Sandbox Pack
+          ## iOS 11.4.1 (15G77 · D10AP) Cloud-Prepared Sandbox Pack (.7z.part)
 
           Gói dữ liệu này đã được giải nén, vá KTRR/AMFI, chèn 4 ARM64 Dummy Mach-O Stubs (`CommCenter`, `locationd`, `biometrickitd`, `cloudd`) và xuất `ios11_rootfs.img` hoàn chỉnh trên GitHub Runner từ gói IPSW gốc Apple (`SHA-256: 898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116`).
 
-          ### Cách cài vào HTC U11+ (100% Non-Root):
-          1. Tải toàn bộ các tệp `.zip` trong Release này và đối chiếu `SHA256SUMS.txt`.
-          2. Giải nén `ios11_sandbox_core.zip` thẳng vào thư mục Sandbox trên điện thoại:
-             ```text
-             Internal Storage/Android/data/com.iosvm.u11plus/files/ios11_sandbox/
-             ```
-          3. Với `ios11_rootfs`:
-             - Nếu Release chỉ có `ios11_rootfs.img.zip`: giải nén để lấy `ios11_rootfs.img` đặt vào `ios11_sandbox/ios11_rootfs.img`.
-             - Nếu Release chia nhỏ thành `ios11_rootfs_part00.zip`, `ios11_rootfs_part01.zip`, ...: giải nén tất cả rồi ghép lại thành `ios11_rootfs.img`:
-               - Linux / macOS / Termux: `cat ios11_rootfs.img.part* > ios11_rootfs.img`
-               - Windows CMD: `copy /b ios11_rootfs.img.part00 + ios11_rootfs.img.part01 ios11_rootfs.img`
-          4. Mở app **iOS 11 VM** trên HTC U11+ và nhấn **Khởi Động Nhân XNU (D10AP)**.
+          ### Cách 1 — Nhập trực tiếp trong app iOS 11 VM (Khuyên dùng, KHÔNG cần cài app ngoài):
+          1. Tải toàn bộ các tệp `ios11_sandbox_pack.7z.part01`, `ios11_sandbox_pack.7z.part02`, ... về máy HTC U11+ và đối chiếu `SHA256SUMS.txt`.
+          2. Mở app **iOS 11 VM** trên HTC U11+ → nhấn nút **Nhập Gói IPSW (.7z.part / .part / .zip)**.
+          3. Chọn **tất cả các tệp `.7z.part*`** cùng lúc trong trình quản lý tệp Android. Ứng dụng sẽ tự động ghép phần theo thứ tự, giải nén `.7z` trực tiếp vào `Android/data/com.iosvm.u11plus/files/ios11_sandbox/` và nạp sẵn `kernelcache.raw` + `ios11_rootfs.img`.
+          4. Nhấn **Khởi Động Nhân XNU (D10AP)**.
+
+          ### Cách 2 — Giải nén thủ công bằng 7-Zip / ZArchiver trên PC:
+          - Đổi tên `.7z.part01` → `.7z.001`, `.7z.part02` → `.7z.002` rồi dùng **7-Zip** / **ZArchiver** mở `.7z.001` và giải nén vào `Internal Storage/Android/data/com.iosvm.u11plus/files/ios11_sandbox/`.
           EOF
 
           ls -lh release_pack/
@@ -165,5 +160,5 @@ jobs:
           prerelease: false
           fail_on_unmatched_files: true
           files: |
-            release_pack/*.zip
+            release_pack/*.7z.part*
             release_pack/SHA256SUMS.txt

@@ -16,24 +16,40 @@ data class HostTelemetry(
 
 object HostTelemetryReader {
     fun read(context: Context): HostTelemetry {
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val memInfo = ActivityManager.MemoryInfo()
-        am.getMemoryInfo(memInfo)
+        val appUsedMiB = try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val pids = intArrayOf(Process.myPid())
+            val procMem = am?.getProcessMemoryInfo(pids)
+            val totalPssKb = if (procMem != null && procMem.isNotEmpty()) {
+                procMem[0].totalPss.toLong()
+            } else {
+                0L
+            }
+            val nativeHeapMiB = Debug.getNativeHeapAllocatedSize() / (1024L * 1024L)
+            maxOf(totalPssKb / 1024L, nativeHeapMiB)
+        } catch (_: Throwable) {
+            0L
+        }
 
-        val pids = intArrayOf(Process.myPid())
-        val procMem = am.getProcessMemoryInfo(pids)
-        val totalPssKb = if (procMem.isNotEmpty()) procMem[0].totalPss.toLong() else 0L
-        val nativeHeapMiB = Debug.getNativeHeapAllocatedSize() / (1024L * 1024L)
-        val appUsedMiB = maxOf(totalPssKb / 1024L, nativeHeapMiB)
+        val availMiB = try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val memInfo = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(memInfo)
+            memInfo.availMem / (1024L * 1024L)
+        } catch (_: Throwable) {
+            0L
+        }
 
-        val availMiB = memInfo.availMem / (1024L * 1024L)
-
-        val batteryIntent = context.registerReceiver(
-            null,
-            IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        )
-        val tenthsC = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 320) ?: 320
-        val tempC = tenthsC / 10.0f
+        val tempC = try {
+            val batteryIntent = context.registerReceiver(
+                null,
+                IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            )
+            val tenthsC = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 320) ?: 320
+            tenthsC / 10.0f
+        } catch (_: Throwable) {
+            32.0f
+        }
 
         return HostTelemetry(
             appUsedRamMiB = appUsedMiB,

@@ -95,7 +95,7 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
     dirtyBlocks_.assign(guestRamSize_ / kSnapshotBlockSize, 0U);
 
     // Load XNU kernelcache (or diagnostic D10AP boot probe if IPSW isn't copied yet)
-    loadedKernel_ = loadXnuKernelIntoGuestRam(
+    LoadedXnuImage stagedKernel = loadXnuKernelIntoGuestRam(
         cfg.sandboxRoot,
         guestRam_,
         guestRamSize_,
@@ -103,8 +103,9 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
         cfg.verboseBoot,
         cfg.safeMode);
 
-    if (!loadedKernel_.ok) {
+    if (!stagedKernel.ok) {
         std::lock_guard<std::mutex> lock(stateMutex_);
+        loadedKernel_ = std::move(stagedKernel);
         lastError_ = loadedKernel_.errorMessage;
         munmap(guestRam_, guestRamSize_);
         guestRam_ = nullptr;
@@ -113,15 +114,19 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
         return false;
     }
 
-    if (loadedKernel_.kernelPhysBase >= kGuestDramBase) {
-        const uint64_t kOff = loadedKernel_.kernelPhysBase - kGuestDramBase;
-        const size_t kSpan = loadedKernel_.topOfKernelPhys > loadedKernel_.kernelPhysBase
-            ? static_cast<size_t>(loadedKernel_.topOfKernelPhys - loadedKernel_.kernelPhysBase)
-            : 0x20000U;
-        markRamDirty(kOff, kSpan);
-    }
-    if (loadedKernel_.bootArgsPhys >= kGuestDramBase) {
-        markRamDirty(loadedKernel_.bootArgsPhys - kGuestDramBase, 0x4000U);
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        loadedKernel_ = std::move(stagedKernel);
+        if (loadedKernel_.kernelPhysBase >= kGuestDramBase) {
+            const uint64_t kOff = loadedKernel_.kernelPhysBase - kGuestDramBase;
+            const size_t kSpan = loadedKernel_.topOfKernelPhys > loadedKernel_.kernelPhysBase
+                ? static_cast<size_t>(loadedKernel_.topOfKernelPhys - loadedKernel_.kernelPhysBase)
+                : 0x20000U;
+            markRamDirty(kOff, kSpan);
+        }
+        if (loadedKernel_.bootArgsPhys >= kGuestDramBase) {
+            markRamDirty(loadedKernel_.bootArgsPhys - kGuestDramBase, 0x4000U);
+        }
     }
 
     // Bind virtual NVMe disk to sandboxed ramdisk if present
@@ -177,8 +182,9 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
         updateGuestFramebufferLocked(0);
     }
 
-    running_.store(true);
     const uint32_t threads = std::clamp(cfg.vcpuCount, 1U, 4U);
+    activeVcpuCount_.store(threads);
+    running_.store(true);
     vcpuWorkers_.reserve(threads);
     for (uint32_t i = 0; i < threads; ++i) {
         vcpuWorkers_.emplace_back(&D10ApMachine::runCpuLoop, this, i);
@@ -193,13 +199,17 @@ void D10ApMachine::stop() {
         if (t.joinable()) t.join();
     }
     vcpuWorkers_.clear();
+    activeVcpuCount_.store(0);
     if (netWorker_.joinable()) {
         netWorker_.join();
     }
     watchdog_.stop();
 
-    if (!uartLineBuf_.empty()) {
-        flushUartChar('\n');
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (!uartLineBuf_.empty()) {
+            flushUartChar('\n');
+        }
     }
     DualLogger::instance().flush();
 
@@ -537,8 +547,9 @@ SnapshotResult D10ApMachine::loadSnapshot(const std::string& snapshotPath, const
         }
     }
 
-    running_.store(true);
     const uint32_t threads = std::clamp(cfg.vcpuCount, 1U, 4U);
+    activeVcpuCount_.store(threads);
+    running_.store(true);
     vcpuWorkers_.reserve(threads);
     for (uint32_t i = 0; i < threads; ++i) {
         vcpuWorkers_.emplace_back(&D10ApMachine::runCpuLoop, this, i);
@@ -633,7 +644,7 @@ VmRuntimeStatus D10ApMachine::status() const {
         restoredUptimeOffsetMs_ + (bootStartSteadyMs_ > 0 ? (steadyNowMs() - bootStartSteadyMs_) : 0),
         uartLinesCount_,
         gpuFramesPresented_.load(),
-        static_cast<uint32_t>(vcpuWorkers_.size()),
+        activeVcpuCount_.load(),
         springBoardReady_.load(),
         reduceShaderLoad_.load(),
         slirp_.stats(),

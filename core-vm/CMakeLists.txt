@@ -25,6 +25,7 @@ set(SANDBOX_SO_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../app/src/main/jniLibs/${ANDRO
 add_library(core_sandbox SHARED IMPORTED)
 set_target_properties(core_sandbox PROPERTIES
     IMPORTED_LOCATION "${SANDBOX_SO_PATH}"
+    IMPORTED_SONAME "libcore_sandbox.so"
 )
 
 # Optional Khronos SPIRV-Cross static compilation (fetched & cached by CI/CD)

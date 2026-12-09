@@ -166,6 +166,36 @@
                 android:text="Đang kiểm tra tệp firmware D10AP..."
                 android:textColor="@color/miui_text_primary"
                 android:textSize="13sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnImportArchive"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="10dp"
+                android:text="@string/btn_import_archive"
+                android:textAllCaps="false"
+                android:textColor="@color/miui_accent_blue"
+                android:textSize="13sp"
+                app:cornerRadius="16dp" />
+
+            <ProgressBar
+                android:id="@+id/progressImportArchive"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:max="100"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tvImportStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="@string/hint_import_archive"
+                android:textColor="@color/miui_text_secondary"
+                android:textSize="12sp" />
         </LinearLayout>
 
         <!-- Widget 3: MIUI 14 Settings Toggles -->

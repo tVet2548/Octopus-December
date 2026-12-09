@@ -10,6 +10,8 @@ import {
   formatLogZipFilename,
   lookupShaderCacheBin,
   mapTouchToGuest,
+  normalizeSandboxArchiveEntryPath,
+  planSplitArchiveImport,
   runSlirpNatSimulation,
   translateMetalBlurStub,
   VM_CONSTANTS,
@@ -145,4 +147,28 @@ test('Phase 4 sparse snapshot metadata, log zip name, and 2-way clipboard work w
   const huge = 'a'.repeat(70000);
   const clipped = computeClipboardPayloadMeta('ios_to_android', huge);
   assert.equal(clipped.clippedText.length, 65536);
+});
+
+test('planSplitArchiveImport naturally sorts .7z.part & .part volumes and blocks traversal paths', () => {
+  const plan = planSplitArchiveImport([
+    'ios11_sandbox_pack.7z.part10',
+    'ios11_sandbox_pack.7z.part2',
+    'ios11_sandbox_pack.7z.part1',
+  ]);
+  assert.equal(plan.format, '7z.part');
+  assert.equal(plan.missingLeadingPart, false);
+  assert.deepEqual(plan.orderedFiles, [
+    'ios11_sandbox_pack.7z.part1',
+    'ios11_sandbox_pack.7z.part2',
+    'ios11_sandbox_pack.7z.part10',
+  ]);
+
+  const missingFirst = planSplitArchiveImport(['ios11_sandbox_pack.7z.part02']);
+  assert.equal(missingFirst.missingLeadingPart, true);
+
+  assert.equal(
+    normalizeSandboxArchiveEntryPath('ios11_sandbox/firmware/kernelcache.raw'),
+    'firmware/kernelcache.raw'
+  );
+  assert.throws(() => normalizeSandboxArchiveEntryPath('../etc/passwd'));
 });

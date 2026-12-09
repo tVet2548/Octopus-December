@@ -483,3 +483,99 @@ export function computeClipboardPayloadMeta(
   };
 }
 
+export interface SplitPartPlan {
+  groupKey: string;
+  format: '7z.part' | 'part' | '7z' | 'zip' | 'raw-file';
+  orderedFiles: string[];
+  missingLeadingPart: boolean;
+  summaryVi: string;
+}
+
+const SPLIT_PART_REGEX = /^(.+?)\.(?:part_?(\d+)|(\d{3,}))$/i;
+
+export function parseArchivePartFilename(fileName: string): {
+  groupKey: string;
+  partNumber: number | null;
+  cleanName: string;
+} {
+  const cleanName = fileName.trim();
+  const m = SPLIT_PART_REGEX.exec(cleanName);
+  if (m) {
+    const base = m[1];
+    const numStr = m[2] || m[3] || '';
+    const parsed = Number.parseInt(numStr, 10);
+    return {
+      groupKey: base.toLowerCase(),
+      partNumber: Number.isFinite(parsed) ? parsed : null,
+      cleanName,
+    };
+  }
+  return {
+    groupKey: cleanName.toLowerCase(),
+    partNumber: null,
+    cleanName,
+  };
+}
+
+export function normalizeSandboxArchiveEntryPath(rawEntryName: string): string | null {
+  let rel = rawEntryName.replace(/\\/g, '/').trim().replace(/^\/+/, '');
+  if (rel.startsWith('ios11_sandbox/')) {
+    rel = rel.slice('ios11_sandbox/'.length);
+  }
+  if (!rel || rel === '.') return null;
+  const segments = rel.split('/');
+  for (const seg of segments) {
+    if (seg === '..' || seg.includes('\0')) {
+      throw new Error(`Unsafe sandbox path traversal blocked: ${rawEntryName}`);
+    }
+  }
+  return segments.filter((s) => s.length > 0 && s !== '.').join('/');
+}
+
+export function planSplitArchiveImport(fileNames: string[]): SplitPartPlan {
+  if (fileNames.length === 0) {
+    return {
+      groupKey: '',
+      format: 'raw-file',
+      orderedFiles: [],
+      missingLeadingPart: false,
+      summaryVi: 'Chưa chọn tệp .7z.part / .part / .zip nào.',
+    };
+  }
+
+  const parsed = fileNames.map((n) => parseArchivePartFilename(n));
+  parsed.sort((a, b) => {
+    const pa = a.partNumber ?? Number.MAX_SAFE_INTEGER;
+    const pb = b.partNumber ?? Number.MAX_SAFE_INTEGER;
+    if (pa !== pb) return pa - pb;
+    return a.cleanName.localeCompare(b.cleanName);
+  });
+
+  const first = parsed[0];
+  const isSplit = parsed.length > 1 || first.partNumber !== null;
+  const missingLeadingPart = isSplit && first.partNumber !== null && first.partNumber > 1;
+
+  let format: SplitPartPlan['format'] = 'raw-file';
+  if (isSplit) {
+    format = first.groupKey.endsWith('.7z') ? '7z.part' : 'part';
+  } else if (first.groupKey.endsWith('.7z')) {
+    format = '7z';
+  } else if (first.groupKey.endsWith('.zip')) {
+    format = 'zip';
+  }
+
+  const orderedFiles = parsed.map((p) => p.cleanName);
+  const summaryVi = missingLeadingPart
+    ? `Thiếu phần đầu (.part01 / .part0)! Hiện chỉ có từ phần ${first.partNumber}.`
+    : `Sẵn sàng ghép ${orderedFiles.length} phần (${format}): ${orderedFiles.join(' -> ')}`;
+
+  return {
+    groupKey: first.groupKey,
+    format,
+    orderedFiles,
+    missingLeadingPart,
+    summaryVi,
+  };
+}
+
+

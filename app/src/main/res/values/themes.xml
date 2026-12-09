@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Ios11VmMiui" parent="Theme.MaterialComponents.Light.NoActionBar">
+        <item name="colorPrimary">@color/miui_accent_blue</item>
+        <item name="colorPrimaryVariant">@color/miui_accent_blue</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="android:windowBackground">@color/miui_bg_canvas</item>
+        <item name="android:statusBarColor">@color/miui_bg_canvas</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
+    <style name="Theme.Ios11VmDisplay" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="colorPrimary">@color/miui_accent_blue</item>
+        <item name="android:windowBackground">@color/vm_bezel_dark</item>
+        <item name="android:statusBarColor">@color/vm_bezel_dark</item>
+        <item name="android:navigationBarColor">@color/vm_bezel_bar</item>
+    </style>
+</resources>

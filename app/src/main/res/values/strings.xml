@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">iOS 11 VM</string>
+    <string name="miui_header_title">iOS 11.4.1 Userspace</string>
+    <string name="miui_header_subtitle">HTC U11+ · Adreno 540 · Non-Root</string>
+    <string name="switch_verbose_boot">Hiện dòng chữ khi khởi động (Verbose Boot -v)</string>
+    <string name="switch_host_wifi">Dùng chung Wi-Fi máy chủ (libslirp 10.0.2.15)</string>
+    <string name="switch_dummy_stubs">Giảm tải dịch vụ nền an toàn (Dummy Stubs)</string>
+    <string name="switch_watchdog_30s">Tự động ngắt nếu treo quá 30 giây (Watchdog)</string>
+    <string name="btn_run_selftest">Chạy Kiểm Tra Phần Cứng Ảo</string>
+    <string name="btn_open_display">Mở Khung Hình 750×1334 &amp; 3D Touch</string>
+    <string name="btn_snapshot">Lưu / Khôi Phục Trạng Thái (3s)</string>
+    <string name="btn_test_watchdog">Thử Nghiệm Watchdog (15s / 30s)</string>
+    <string name="btn_home_ios">Home iOS 11</string>
+    <string name="btn_close_display">Đóng</string>
+</resources>

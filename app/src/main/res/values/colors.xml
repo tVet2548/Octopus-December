@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="miui_bg_canvas">#F2F4F8</color>
+    <color name="miui_card_surface">#FFFFFF</color>
+    <color name="miui_card_stroke">#E5E8EF</color>
+    <color name="miui_text_primary">#141821</color>
+    <color name="miui_text_secondary">#61697A</color>
+    <color name="miui_accent_blue">#0D84FF</color>
+    <color name="miui_accent_blue_soft">#EBF4FF</color>
+    <color name="miui_status_ok">#159947</color>
+    <color name="miui_status_warn">#D97706</color>
+    <color name="miui_status_err">#DC2626</color>
+    <color name="vm_bezel_dark">#090C12</color>
+    <color name="vm_bezel_bar">#121722</color>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "iOS 11.4.1 Userspace VM — Phase 1 Console",
+  "description": "MIUI 14 companion console and TouchMapper/Watchdog verification workspace for the non-root iOS 11.4.1 (D10AP) Userspace VM on HTC U11+.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

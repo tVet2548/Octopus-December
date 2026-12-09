@@ -40,11 +40,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y curl zip unzip dmg2img p7zip-full cmake build-essential python3
           git clone --depth 1 https://github.com/lzfse/lzfse.git /tmp/lzfse-src
-          cmake -S /tmp/lzfse-src -B /tmp/lzfse-build -DCMAKE_BUILD_TYPE=Release
+          cmake -S /tmp/lzfse-src -B /tmp/lzfse-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_C_STANDARD=99 \
+            -DBUILD_SHARED_LIBS=OFF
           cmake --build /tmp/lzfse-build -j"$(nproc)"
           sudo cmake --install /tmp/lzfse-build
+          sudo ldconfig
           rm -rf /tmp/lzfse-src /tmp/lzfse-build
-          lzfse -h || true
+          command -v lzfse
+          echo "lzfse_ok" | lzfse -encode | lzfse -decode
           dmg2img -h || true
 
       - name: Run tools/prepare_ipsw.py self-test

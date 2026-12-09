@@ -44,6 +44,8 @@ jobs:
 
       - name: Setup Android SDK & NDK r25b
         uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
 
       - name: Cache Android SDK & NDK r25b packages
         id: cache-android-sdk

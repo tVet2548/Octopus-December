@@ -6,3 +6,4 @@ coverage/
 *.log
 .env*
 !.env.example
+core-vm/third_party/

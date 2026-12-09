@@ -35,3 +35,10 @@
 2. **Memory Safety:** Explicit `munmap`, `AHardwareBuffer_release`, `eglDestroyImageKHR`, RAII wrappers in C++17, zero `unwrap()` panics across FFI boundaries in Rust (`catch_unwind` + `repr(C)` error codes).
 3. **JNI Naming Contract:** Java/Kotlin class `com.iosvm.u11plus.NativeVmBridge` must match C++ `Java_com_iosvm_u11plus_NativeVmBridge_*` and Rust FFI `sandbox_*` symbols identically.
 4. **First-Build Guarantee:** Phase 1 must compile cleanly on GitHub Actions (`app-debug.apk`) and run full Hardware Self-Test on HTC U11+ even before an IPSW image is copied into `ios11_sandbox/`.
+
+## 5. Stage Milestone Docs (Mandatory Reading for Next Agent)
+- `docs/PHASE1_MILESTONE.md`: Phase 1 foundation, Rust VFS, NDK Self-Test, CI/CD.
+- `docs/PHASE2_MILESTONE.md`: Phase 2 `D10AP` memory/MMIO map, XNU `complzss` loader, `libslirp` NAT, **critical crash dangers**, and Phase 3/4 TODOs.
+- `docs/PHASE3_MILESTONE.md`: Phase 3 Early Boot Apple Logo Linear FB, `Metal2GLES` (`SPIRV-Cross` + `shader_cache.bin`), `AHardwareBuffer` stride rules, VSync toggle, **critical crash dangers**, and Phase 4 TODOs.
+- `docs/PHASE4_MILESTONE.md`: Phase 4 (FINAL) MIUI Game Turbo in-Activity overlay, 2-way Clipboard (`IRQ 44`), Send Input (`IRQ 24/25/41`), Edge Sense trigger, 3s sparse `snapshot.vm` binary spec, `fbMutex_` concurrency guards, and Pre-Flight CI audit.
+- `README.md`: Step-by-step Vietnamese user & deployment guide (GitHub Actions APK build -> PC `prepare_ipsw.py` -> HTC U11+ Sandbox & Game Turbo).

@@ -10,7 +10,21 @@ inline constexpr const char* kGuestBoard = "D10AP";
 inline constexpr const char* kGuestIosVersion = "11.4.1 (15G77)";
 inline constexpr uint32_t kGuestChipId = 0x8010;
 inline constexpr uint32_t kGuestBoardId = 0x08;
+inline constexpr uint64_t kGuestMidrEl1 = 0x610F0020ULL; // Apple Hurricane/Zephyr A10
+inline constexpr uint64_t kGuestCntFrqHz = 24000000ULL; // 24 MHz Apple A10 System Timer
 inline constexpr uint64_t kGuestDramBase = 0x800000000ULL; // 40-bit PA Apple A10 DRAM base
+
+// D10AP Physical MMIO Aperture
+inline constexpr uint64_t kD10ApUart0Base = 0x20A0C0000ULL;
+inline constexpr uint64_t kD10ApUart0Size = 0x1000ULL;
+inline constexpr uint64_t kD10ApNvmeDiskBase = 0x20C000000ULL;
+inline constexpr uint64_t kD10ApNvmeDiskSize = 0x10000ULL;
+inline constexpr uint64_t kD10ApSlirpNicBase = 0x20D000000ULL;
+inline constexpr uint64_t kD10ApSlirpNicSize = 0x10000ULL;
+inline constexpr uint64_t kD10ApAicBase = 0x20E000000ULL;
+inline constexpr uint64_t kD10ApAicSize = 0x10000ULL;
+inline constexpr uint64_t kD10ApTimerBase = 0x20E100000ULL;
+inline constexpr uint64_t kD10ApTimerSize = 0x1000ULL;
 
 // Hard RAM Cap for HTC U11+ (Snapdragon 835, Android 9 LMKD safe ceiling)
 inline constexpr uint64_t kVmMaxGuestRamBytes = 1536ULL * 1024ULL * 1024ULL; // 1.5 GiB

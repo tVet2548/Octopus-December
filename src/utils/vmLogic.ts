@@ -259,3 +259,227 @@ export function buildPhase1SelfTestChecks(hasIpswInSandbox: boolean): SelfTestCh
     },
   ];
 }
+
+export interface D10ApBootLine {
+  delayMs: number;
+  line: string;
+}
+
+export function buildD10ApBootSequence(options: {
+  verboseBoot: boolean;
+  hostWifiSlirp: boolean;
+  dummyStubs: boolean;
+  safeMode: boolean;
+  hasKernelCacheRaw: boolean;
+}): D10ApBootLine[] {
+  const format = options.hasKernelCacheRaw ? 'macho-raw' : 'diagnostic-d10ap';
+  const bootArgs = [
+    options.verboseBoot ? '-v' : '',
+    options.safeMode ? '-x' : '',
+    'serial=3',
+    'debug=0x14e',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const lines: D10ApBootLine[] = [
+    {
+      delayMs: 120,
+      line: `D10AP MTTCG started | Format=${format} | EntryPA=0x801000000 | vCPU=2`,
+    },
+    {
+      delayMs: 280,
+      line: '[iBoot-4076.60.16] Board: D10AP (iPhone9,1) Chip: 0x8010 A10 Fusion',
+    },
+    {
+      delayMs: 460,
+      line: 'Darwin Kernel Version 17.7.0: XNU-4570.70.24 ARM64_T8010',
+    },
+    {
+      delayMs: 650,
+      line: `AppleARMPE: memSize=1536MiB physBase=0x800000000 boot-args="${bootArgs}"`,
+    },
+    {
+      delayMs: 840,
+      line: 'AppleInterruptController (AIC) @ 0x20E000000 · Timer 24MHz online',
+    },
+    {
+      delayMs: 1020,
+      line: options.hostWifiSlirp
+        ? 'libslirp userspace NAT: DHCP lease 10.0.2.15 gw 10.0.2.2 dns 10.0.2.3'
+        : 'libslirp userspace NAT: Đang tắt theo cấu hình người dùng',
+    },
+    {
+      delayMs: 1200,
+      line: options.dummyStubs
+        ? 'launchd[1]: Dummy Stubs active (CommCenter, locationd, biometrickitd, cloudd ~32KB)'
+        : 'launchd[1]: Standard daemon startup (full memory footprint)',
+    },
+  ];
+  return lines;
+}
+
+export function runSlirpNatSimulation(hostWifiEnabled: boolean): {
+  ok: boolean;
+  summary: string;
+} {
+  if (!hostWifiEnabled) {
+    return {
+      ok: false,
+      summary: 'libslirp đang tắt. Bật "Dùng chung Wi-Fi máy chủ" để cấp IP 10.0.2.15.',
+    };
+  }
+  return {
+    ok: true,
+    summary: 'libslirp NAT: ARP=OK · DHCP=10.0.2.15 OK · DNS 10.0.2.3->1.1.1.1 · TX=2 RX=2',
+  };
+}
+
+export interface BlurStubResult {
+  ok: boolean;
+  blurStubbed: boolean;
+  glslVersion: '310 es';
+  diagnostic: string;
+}
+
+export function translateMetalBlurStub(tag: string, reduceBlur: boolean): BlurStubResult {
+  const lower = tag.toLowerCase();
+  const isHeavyBlur =
+    lower.includes('gaussian') ||
+    lower.includes('cabackdroplayer') ||
+    lower.includes('cafilter') ||
+    lower.includes('backdrop') ||
+    lower.includes('boxblur') ||
+    lower.includes('blur');
+
+  if (reduceBlur && isHeavyBlur) {
+    return {
+      ok: true,
+      blurStubbed: true,
+      glslVersion: '310 es',
+      diagnostic: `Stubbed heavy SpringBoard blur (${tag}) -> 1-tap GLSL ES 3.10 pass`,
+    };
+  }
+  return {
+    ok: true,
+    blurStubbed: false,
+    glslVersion: '310 es',
+    diagnostic: `SPIRV-Cross compiled ${tag} -> GLSL ES 3.10`,
+  };
+}
+
+export function lookupShaderCacheBin(
+  key: string,
+  cacheEntries: Readonly<Record<string, string>>
+): {
+  hit: boolean;
+  cacheEntriesCount: number;
+  compileTimeMs: number;
+} {
+  const keys = Object.keys(cacheEntries);
+  const hit = Object.prototype.hasOwnProperty.call(cacheEntries, key);
+  return {
+    hit,
+    cacheEntriesCount: hit ? keys.length : keys.length + 1,
+    compileTimeMs: hit ? 0.4 : 18.5,
+  };
+}
+
+export function computeVsyncFrameBudget(vsyncEnabled: boolean): {
+  swapInterval: 0 | 1;
+  targetFpsLabel: string;
+  frameBudgetMs: number;
+} {
+  if (vsyncEnabled) {
+    return {
+      swapInterval: 1,
+      targetFpsLabel: '60 Hz VSync',
+      frameBudgetMs: 16.67,
+    };
+  }
+  return {
+    swapInterval: 0,
+    targetFpsLabel: 'Unlocked (Free)',
+    frameBudgetMs: 0,
+  };
+}
+
+export interface SnapshotSummary {
+  magic: 'SNP1';
+  dirtyBlocks: number;
+  blockSizeBytes: number;
+  fileBytes: number;
+  sizeMiB: number;
+  restoreTimeMs: number;
+  springBoardReady: boolean;
+  hasKernelCacheRaw: boolean;
+}
+
+/**
+ * Mirrors C++ D10ApMachine::saveSnapshot() sparse 64 KiB block accounting
+ * so snapshot.vm never touches unallocated lazy 1.5 GiB mmap pages.
+ */
+export function createSnapshotMetadata(params: {
+  bootProgress: number;
+  springBoardReady: boolean;
+  insnCount: number;
+  hasKernelCacheRaw: boolean;
+}): SnapshotSummary {
+  const blockSizeBytes = 65536;
+  const headerBytes = 272;
+  const fbBlocks = Math.ceil((VM_CONSTANTS.FB_WIDTH * VM_CONSTANTS.FB_HEIGHT * 4) / blockSizeBytes); // 62 blocks
+  const kernelBaseBlocks = params.hasKernelCacheRaw ? 210 : 32;
+  const runtimeDirtyBlocks = params.springBoardReady
+    ? 96 + Math.min(64, Math.floor(params.insnCount / 5000))
+    : Math.max(12, Math.round(params.bootProgress * 48));
+  const dirtyBlocks = fbBlocks + kernelBaseBlocks + runtimeDirtyBlocks;
+  const fileBytes = headerBytes + dirtyBlocks * (4 + blockSizeBytes);
+  const sizeMiB = Math.round((fileBytes / (1024 * 1024)) * 10) / 10;
+  const restoreTimeMs = Math.max(18, Math.min(2850, Math.round(25 + sizeMiB * 11)));
+
+  return {
+    magic: 'SNP1',
+    dirtyBlocks,
+    blockSizeBytes,
+    fileBytes,
+    sizeMiB,
+    restoreTimeMs,
+    springBoardReady: params.springBoardReady,
+    hasKernelCacheRaw: params.hasKernelCacheRaw,
+  };
+}
+
+export function formatLogZipFilename(date: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const y = date.getFullYear();
+  const mo = pad(date.getMonth() + 1);
+  const d = pad(date.getDate());
+  const h = pad(date.getHours());
+  const mi = pad(date.getMinutes());
+  const s = pad(date.getSeconds());
+  return `ios11_vm_logs_${y}${mo}${d}_${h}${mi}${s}.zip`;
+}
+
+export function computeClipboardPayloadMeta(
+  direction: 'android_to_ios' | 'ios_to_android',
+  text: string
+): {
+  clippedText: string;
+  byteLength: number;
+  aicIrq: 44;
+  summaryVi: string;
+} {
+  const clippedText = text.slice(0, 65536);
+  const byteLength = new TextEncoder().encode(clippedText).length;
+  const summaryVi =
+    direction === 'android_to_ios'
+      ? `Android -> iOS UIPasteboard (${byteLength} bytes · AIC IRQ 44)`
+      : `iOS UIPasteboard -> Android (${byteLength} bytes)`;
+  return {
+    clippedText,
+    byteLength,
+    aicIrq: 44,
+    summaryVi,
+  };
+}
+

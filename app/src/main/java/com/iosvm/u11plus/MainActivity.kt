@@ -4,7 +4,6 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.iosvm.u11plus.databinding.ActivityMainBinding
@@ -24,7 +23,8 @@ class MainActivity : AppCompatActivity() {
     private val telemetryRunnable = object : Runnable {
         override fun run() {
             refreshTelemetryAndWatchdog()
-            uiHandler.postDelayed(this, 1000L)
+            refreshMiniConsole()
+            uiHandler.postDelayed(this, 500L)
         }
     }
 
@@ -57,6 +57,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        NativeVmBridge.nativeStopD10ApVm()
         NativeVmBridge.nativeStopWatchdog()
     }
 
@@ -66,6 +67,9 @@ class MainActivity : AppCompatActivity() {
         binding.swHostWifi.isChecked = s.hostWifiSlirp
         binding.swDummyStubs.isChecked = s.dummyStubsEnabled
         binding.swWatchdog30s.isChecked = s.watchdogAutoAbort30s
+        binding.swVsyncEnabled.isChecked = s.vsyncEnabled
+        binding.swReduceShader.isChecked = s.reduceShaderLoad
+        binding.swEdgeSense.isChecked = s.edgeSenseHomeEnabled
 
         binding.swVerboseBoot.setOnCheckedChangeListener { _, checked ->
             settingsStore.saveVerboseBoot(checked)
@@ -79,17 +83,32 @@ class MainActivity : AppCompatActivity() {
         binding.swWatchdog30s.setOnCheckedChangeListener { _, checked ->
             settingsStore.saveWatchdog30s(checked)
         }
+        binding.swVsyncEnabled.setOnCheckedChangeListener { _, checked ->
+            settingsStore.saveVsyncEnabled(checked)
+            NativeVmBridge.nativeSetVsyncEnabled(checked)
+        }
+        binding.swReduceShader.setOnCheckedChangeListener { _, checked ->
+            settingsStore.saveReduceShaderLoad(checked)
+            NativeVmBridge.nativeSetReduceShaderLoad(checked)
+        }
+        binding.swEdgeSense.setOnCheckedChangeListener { _, checked ->
+            settingsStore.saveEdgeSenseHome(checked)
+        }
     }
 
     private fun inspectSandboxFirmwareState() {
         val manifestFile = File(sandboxRoot, "sandbox_manifest.json")
-        val kernelFile = File(sandboxRoot, "firmware/kernelcache.d10ap.im4p.payload")
+        val rawKernelFile = File(sandboxRoot, "firmware/kernelcache.raw")
+        val im4pKernelFile = File(sandboxRoot, "firmware/kernelcache.d10ap.im4p.payload")
         val dtFile = File(sandboxRoot, "firmware/devicetree.d10ap.raw")
 
-        binding.tvIpswStatus.text = if (manifestFile.exists() && kernelFile.exists() && dtFile.exists()) {
-            "Đã sẵn sàng firmware iOS 11.4.1 (D10AP) + Dummy Stubs trong Sandbox."
-        } else {
-            "Chưa chép dữ liệu IPSW vào Sandbox. Bạn vẫn có thể chạy Kiểm Tra Phần Cứng Ảo Phase 1 ngay bây giờ."
+        binding.tvIpswStatus.text = when {
+            rawKernelFile.exists() && dtFile.exists() ->
+                "Đã sẵn sàng kernelcache.raw + DeviceTree D10AP trong Sandbox."
+            manifestFile.exists() && im4pKernelFile.exists() ->
+                "Đã sẵn sàng gói firmware D10AP + Dummy Stubs trong Sandbox."
+            else ->
+                "Chưa chép IPSW vào Sandbox. Phase 2 sẽ dùng D10AP Diagnostic Kernel Probe để test UART/AIC/libslirp."
         }
     }
 
@@ -98,9 +117,54 @@ class MainActivity : AppCompatActivity() {
             binding.tvSelfTestReport.text = "Cảnh báo khởi tạo Sandbox VFS: mã lỗi $initRc"
         }
 
+        binding.btnBootXnu.setOnClickListener {
+            val s = settingsStore.load()
+            binding.btnBootXnu.isEnabled = false
+            binding.tvSelfTestReport.text = "Đang khởi tạo máy ảo D10AP (1.5GB mmap, AIC, UART0, libslirp)..."
+
+            lifecycleScope.launch(Dispatchers.Default) {
+                val started = NativeVmBridge.nativeStartD10ApVm(
+                    sandboxRoot = sandboxRoot.absolutePath,
+                    verboseBoot = s.verboseBoot,
+                    hostWifiSlirp = s.hostWifiSlirp,
+                    dummyStubs = s.dummyStubsEnabled,
+                    watchdog30s = s.watchdogAutoAbort30s,
+                    safeMode = s.safeModeNextBoot,
+                    reduceShaderLoad = s.reduceShaderLoad
+                )
+                withContext(Dispatchers.Main) {
+                    binding.btnBootXnu.isEnabled = true
+                    if (started) {
+                        if (s.safeModeNextBoot) {
+                            settingsStore.saveSafeModeNextBoot(false)
+                        }
+                        binding.tvSelfTestReport.text =
+                            if (s.verboseBoot) {
+                                "Đã khởi chạy D10AP MTTCG (-v)! Quan sát luồng UART Verbose Boot bên dưới hoặc mở Khung Hình."
+                            } else {
+                                "Đã khởi chạy D10AP MTTCG! Mở Khung Hình 750×1334 để xem Logo Apple Boot & SpringBoard."
+                            }
+                    } else {
+                        binding.tvSelfTestReport.text =
+                            "Không thể khởi chạy D10AP VM. Kiểm tra log lỗi trong Console."
+                    }
+                    refreshTelemetryAndWatchdog()
+                    refreshMiniConsole()
+                }
+            }
+        }
+
+        binding.btnStopVm.setOnClickListener {
+            NativeVmBridge.nativeStopD10ApVm()
+            binding.tvSelfTestReport.text = "Đã dừng máy ảo D10AP và giải phóng RAM 1.5GB an toàn."
+            refreshTelemetryAndWatchdog()
+            refreshMiniConsole()
+        }
+
         binding.btnRunSelfTest.setOnClickListener {
             binding.btnRunSelfTest.isEnabled = false
-            binding.tvSelfTestReport.text = "Đang kiểm tra phần cứng HTC U11+ (AHardwareBuffer, GLES 3.1, mmap 1.5GB, Rust VFS)..."
+            binding.tvSelfTestReport.text =
+                "Đang kiểm tra phần cứng HTC U11+ (AHardwareBuffer, GLES 3.1, mmap 1.5GB, libslirp, Rust VFS)..."
 
             lifecycleScope.launch(Dispatchers.Default) {
                 val jsonText = NativeVmBridge.nativeRunHardwareSelfTest(sandboxRoot.absolutePath)
@@ -116,22 +180,60 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(this, VmDisplayActivity::class.java))
         }
 
-        binding.btnSnapshot.setOnClickListener {
-            val snapDir = File(sandboxRoot, "snapshots").apply { mkdirs() }
-            val count = snapDir.listFiles()?.size ?: 0
-            AlertDialog.Builder(this)
-                .setTitle("Snapshot Trạng Thái VM (3 giây)")
-                .setMessage(
-                    "Thư mục snapshot đã sẵn sàng tại:\n${snapDir.absolutePath}\n" +
-                        "Số bản lưu hiện có: $count.\n" +
-                        "Ở Phase 4 (sau khi nối lõi QEMU-iOS ở Phase 2), nút này sẽ lưu/khôi phục trực tiếp RAM 1.5GB + VRAM vào thẳng SpringBoard iOS 11 trong ~3 giây."
+        binding.btnTestSlirp.setOnClickListener {
+            lifecycleScope.launch(Dispatchers.Default) {
+                val res = NativeVmBridge.nativeTestSlirpNat()
+                withContext(Dispatchers.Main) {
+                    binding.tvSelfTestReport.text = "Kiểm tra Wi-Fi Userspace: $res"
+                    refreshMiniConsole()
+                }
+            }
+        }
+
+        binding.btnSaveSnapshot.setOnClickListener {
+            val snapFile = File(sandboxRoot, "snapshot.vm")
+            binding.btnSaveSnapshot.isEnabled = false
+            binding.tvSelfTestReport.text = "Đang đóng băng trạng thái CPU + RAM + Framebuffer xuống snapshot.vm..."
+            lifecycleScope.launch(Dispatchers.IO) {
+                val res = NativeVmBridge.nativeSaveSnapshot(snapFile.absolutePath)
+                val parts = res.split("|", limit = 5)
+                val msg = if (parts.size == 5) parts[4] else res
+                withContext(Dispatchers.Main) {
+                    binding.btnSaveSnapshot.isEnabled = true
+                    binding.tvSelfTestReport.text = msg
+                    refreshTelemetryAndWatchdog()
+                    refreshMiniConsole()
+                }
+            }
+        }
+
+        binding.btnLoadSnapshot.setOnClickListener {
+            val snapFile = File(sandboxRoot, "snapshot.vm")
+            val s = settingsStore.load()
+            binding.btnLoadSnapshot.isEnabled = false
+            binding.tvSelfTestReport.text = "Đang khôi phục tức thì snapshot.vm vào iOS 11..."
+            lifecycleScope.launch(Dispatchers.IO) {
+                val res = NativeVmBridge.nativeLoadSnapshot(
+                    snapshotPath = snapFile.absolutePath,
+                    sandboxRoot = sandboxRoot.absolutePath,
+                    verboseBoot = s.verboseBoot,
+                    hostWifiSlirp = s.hostWifiSlirp,
+                    dummyStubs = s.dummyStubsEnabled,
+                    watchdog30s = s.watchdogAutoAbort30s,
+                    reduceShaderLoad = s.reduceShaderLoad
                 )
-                .setPositiveButton("Đóng", null)
-                .show()
+                val parts = res.split("|", limit = 5)
+                val msg = if (parts.size == 5) parts[4] else res
+                withContext(Dispatchers.Main) {
+                    binding.btnLoadSnapshot.isEnabled = true
+                    binding.tvSelfTestReport.text = msg
+                    refreshTelemetryAndWatchdog()
+                    refreshMiniConsole()
+                }
+            }
         }
 
         binding.btnTestWatchdog.setOnClickListener {
-            // Fast deterministic test using 2s warning / 4s hang thresholds to prove real Watchdog timer
             NativeVmBridge.nativeStartWatchdog(2000L, 4000L, 3000L)
             NativeVmBridge.nativeFeedUartLine("iBoot-4076.60.16 D10AP Watchdog heartbeat test")
             binding.tvWatchdogBanner.text =
@@ -153,6 +255,7 @@ class MainActivity : AppCompatActivity() {
             val renderer = obj.optString("glRenderer")
             val version = obj.optString("glVersion")
             val slirpOk = obj.optBoolean("slirpSocketOk")
+            val slirpDetail = obj.optString("slirpDetail")
             val rustOk = obj.optBoolean("rustSandboxOk")
             val wdOk = obj.optBoolean("watchdogOk")
             val touchOk = obj.optBoolean("touchMapperOk")
@@ -160,12 +263,12 @@ class MainActivity : AppCompatActivity() {
             fun tag(ok: Boolean) = if (ok) "ĐẠT" else "LỖI"
 
             binding.tvSelfTestReport.text = buildString {
-                appendLine("[${tag(ramOk)}] Giới hạn RAM 1.5GB (mmap): ${mmapMiB} MiB · Host trống ${availMiB} MiB")
+                appendLine("[${tag(ramOk)}] Giới hạn RAM 1.5GB (mmap): $mmapMiB MiB · Host trống $availMiB MiB")
                 appendLine("[${tag(ahbOk)}] AHardwareBuffer 750×1334 RGBA8888")
                 appendLine("[${tag(eglOk)}] EGLImage Zero-Copy -> GL Texture 2D")
                 appendLine("[${tag(glesOk)}] OpenGL ES 3.1 ($renderer · $version)")
                 appendLine("[${tag(cacheOk)}] Shader Binary Cache (glGetProgramBinary)")
-                appendLine("[${tag(slirpOk)}] Userspace Socket (libslirp 10.0.2.15)")
+                appendLine("[${tag(slirpOk)}] $slirpDetail")
                 appendLine("[${tag(rustOk)}] Rust VFS Sandbox & Mach-O 64-bit")
                 appendLine("[${tag(wdOk)}] Watchdog Timer & [${tag(touchOk)}] TouchMapper 3D Touch")
             }.trimEnd()
@@ -181,11 +284,44 @@ class MainActivity : AppCompatActivity() {
             "%d / 1536 MiB",
             t.appUsedRamMiB
         )
+        val s = settingsStore.load()
         binding.tvThermalFps.text = String.format(
             Locale.US,
-            "%.1f°C · 60 Hz",
-            t.deviceTempCelsius
+            "%.1f°C · %s",
+            t.deviceTempCelsius,
+            if (s.vsyncEnabled) "VSync 60Hz" else "Unlocked"
         )
+
+        try {
+            val vmObj = JSONObject(NativeVmBridge.nativeGetD10ApStatusJson())
+            val running = vmObj.optBoolean("running")
+            val insns = vmObj.optLong("instructionsExecuted")
+            val uartLines = vmObj.optLong("uartLinesEmitted")
+            val gpuFrames = vmObj.optLong("gpuFramesPresented")
+            val sbReady = vmObj.optBoolean("springBoardReady")
+            val vcpus = vmObj.optInt("vcpuThreads")
+            val fmt = vmObj.optString("sourceFormat")
+            val slirpIp = vmObj.optString("slirpGuestIp")
+            val tx = vmObj.optLong("slirpTxFrames")
+            val rx = vmObj.optLong("slirpRxFrames")
+
+            binding.tvVmRuntimeBanner.text = if (running) {
+                val stage = if (sbReady) "SpringBoard" else "AppleLogo/XNU"
+                String.format(
+                    Locale.US,
+                    "D10AP (%d vCPU · %s · %s): %d insns · GPU %dF · NAT %s",
+                    vcpus, fmt, stage, insns, gpuFrames, slirpIp
+                )
+            } else {
+                String.format(
+                    Locale.US,
+                    "D10AP MTTCG: Đang tắt · %d UART · libslirp %s (TX:%d RX:%d)",
+                    uartLines, slirpIp, tx, rx
+                )
+            }
+        } catch (_: Exception) {
+            // Keep prior banner if JSON not yet populated
+        }
 
         val wdRaw = NativeVmBridge.nativeGetWatchdogStatus()
         val parts = wdRaw.split("|", limit = 5)
@@ -215,7 +351,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshMiniConsole() {
-        val uartLogs = NativeVmBridge.nativeGetRecentLogs(0, 8)
+        val uartLogs = NativeVmBridge.nativeGetRecentLogs(0, 14)
         val gpuLogs = NativeVmBridge.nativeGetRecentLogs(1, 6)
         val combined = buildString {
             if (uartLogs.isNotBlank()) {

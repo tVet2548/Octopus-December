@@ -7,10 +7,24 @@
     <string name="switch_host_wifi">Dùng chung Wi-Fi máy chủ (libslirp 10.0.2.15)</string>
     <string name="switch_dummy_stubs">Giảm tải dịch vụ nền an toàn (Dummy Stubs)</string>
     <string name="switch_watchdog_30s">Tự động ngắt nếu treo quá 30 giây (Watchdog)</string>
+    <string name="switch_vsync_60hz">Đồng bộ VSync 60Hz (Chống xé hình)</string>
+    <string name="switch_reduce_shader">Giảm tải GPU Adreno (Stub làm mờ SpringBoard)</string>
+    <string name="switch_edge_sense">Cảm ứng viền HTC U11+ (Edge Sense → Home iOS)</string>
+    <string name="btn_boot_xnu">Khởi Động Nhân XNU (D10AP)</string>
+    <string name="btn_stop_vm">Dừng VM An Toàn</string>
     <string name="btn_run_selftest">Chạy Kiểm Tra Phần Cứng Ảo</string>
     <string name="btn_open_display">Mở Khung Hình 750×1334 &amp; 3D Touch</string>
-    <string name="btn_snapshot">Lưu / Khôi Phục Trạng Thái (3s)</string>
+    <string name="btn_save_snapshot">Lưu Trạng Thái (Save)</string>
+    <string name="btn_load_snapshot">Khôi Phục Nhanh (3s)</string>
     <string name="btn_test_watchdog">Thử Nghiệm Watchdog (15s / 30s)</string>
+    <string name="btn_test_slirp">Kiểm Tra Wi-Fi libslirp</string>
     <string name="btn_home_ios">Home iOS 11</string>
+    <string name="btn_vsync_on">VSync: BẬT</string>
+    <string name="btn_vsync_off">VSync: TẮT</string>
     <string name="btn_close_display">Đóng</string>
+    <string name="gt_title">MIUI Game Turbo · iOS 11</string>
+    <string name="gt_paste_android_ios">Dán từ Android sang iOS</string>
+    <string name="gt_copy_ios_android">Chép từ iOS sang Android</string>
+    <string name="gt_export_zip">Xuất gói Log (.zip)</string>
+    <string name="gt_mini_log_toggle">Cửa sổ Log nổi (Mini-Console)</string>
 </resources>

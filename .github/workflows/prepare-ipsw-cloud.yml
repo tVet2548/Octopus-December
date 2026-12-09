@@ -1,0 +1,163 @@
+name: Cloud Prepare IPSW Sandbox Pack (D10AP 15G77)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipsw_url:
+        description: "Apple CDN URL for iOS 11.4.1 (15G77) iPhone9,1 IPSW"
+        required: false
+        default: "https://updates.cdn-apple.com/2018/ios/091-74947-20180709-8142FEBA-7C1C-11E8-B207-AC5B544C24EB/iPhone_4.7_P3_11.0_11.4.1_15G77_Restore.ipsw"
+      expected_sha256:
+        description: "Expected SHA-256 checksum of the downloaded IPSW"
+        required: false
+        default: "898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116"
+      release_tag:
+        description: "Draft Release tag name"
+        required: false
+        default: "ipsw-sandbox-pack"
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-ipsw-release-pack:
+    name: Download, Decrypt, Patch & Split IPSW Sandbox Pack (<1.9GB ZIPs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Reclaim runner disk space for multi-GB IPSW & RootFS image
+        run: |
+          df -h .
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h .
+
+      - name: Install IPSW unpacking tools (curl, dmg2img, p7zip, zip, lzfse)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl zip unzip dmg2img p7zip-full cmake build-essential python3
+          git clone --depth 1 https://github.com/lzfse/lzfse.git /tmp/lzfse-src
+          cmake -S /tmp/lzfse-src -B /tmp/lzfse-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/lzfse-build -j"$(nproc)"
+          sudo cmake --install /tmp/lzfse-build
+          rm -rf /tmp/lzfse-src /tmp/lzfse-build
+          lzfse -h || true
+          dmg2img -h || true
+
+      - name: Run tools/prepare_ipsw.py self-test
+        run: |
+          python3 -m py_compile tools/prepare_ipsw.py
+          python3 tools/prepare_ipsw.py --self-test
+
+      - name: Download Apple 15G77 IPSW & verify SHA-256 checksum
+        env:
+          IPSW_URL: ${{ inputs.ipsw_url || 'https://updates.cdn-apple.com/2018/ios/091-74947-20180709-8142FEBA-7C1C-11E8-B207-AC5B544C24EB/iPhone_4.7_P3_11.0_11.4.1_15G77_Restore.ipsw' }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 || '898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116' }}
+        run: |
+          IPSW_FILE="iPhone_4.7_P3_11.0_11.4.1_15G77_Restore.ipsw"
+          echo "Downloading $IPSW_URL ..."
+          curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 -o "$IPSW_FILE" "$IPSW_URL"
+          ls -lh "$IPSW_FILE"
+          echo "${EXPECTED_SHA256}  ${IPSW_FILE}" | sha256sum -c -
+
+      - name: Extract, decrypt kernelcache.raw & devicetree.raw, patch KTRR/AMFI, inject Dummy Stubs & unpack ios11_rootfs.img
+        env:
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 || '898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116' }}
+        run: |
+          IPSW_FILE="iPhone_4.7_P3_11.0_11.4.1_15G77_Restore.ipsw"
+          python3 tools/prepare_ipsw.py \
+            --ipsw "$IPSW_FILE" \
+            --sha256 "$EXPECTED_SHA256" \
+            --out ./ios11_sandbox
+
+          # Reclaim 2.7GB immediately before packaging zip chunks
+          rm -f "$IPSW_FILE"
+
+          test -f ios11_sandbox/firmware/kernelcache.raw
+          test -f ios11_sandbox/firmware/devicetree.raw
+          test -f ios11_sandbox/firmware/devicetree.d10ap.raw
+          test -f ios11_sandbox/ios11_rootfs.img
+          test -f ios11_sandbox/sandbox_manifest.json
+          ls -lh ios11_sandbox/ ios11_sandbox/firmware/
+
+      - name: Package & split Sandbox Pack into <1.9GB .zip chunks
+        run: |
+          mkdir -p release_pack
+          MAX_BYTES=1900000000
+
+          # 1. Pack small core files (firmware + Dummy Mach-O Stubs + manifest)
+          (cd ios11_sandbox && zip -r -9 ../release_pack/ios11_sandbox_core.zip \
+            firmware rootfs logs shader_cache snapshots sandbox_manifest.json)
+
+          # 2. Compress ios11_rootfs.img; split into standalone <1.9GB .zip chunks if needed
+          (cd ios11_sandbox && zip -6 ../release_pack/ios11_rootfs.img.zip ios11_rootfs.img)
+          ROOTFS_ZIP_SIZE=$(stat -c%s release_pack/ios11_rootfs.img.zip)
+          echo "Compressed ios11_rootfs.img.zip size: ${ROOTFS_ZIP_SIZE} bytes"
+
+          if [ "$ROOTFS_ZIP_SIZE" -gt "$MAX_BYTES" ]; then
+            echo "ios11_rootfs.img.zip exceeds 1.9GB limit — splitting into standalone 1.6GiB .zip parts..."
+            rm -f release_pack/ios11_rootfs.img.zip
+            mkdir -p /tmp/rootfs_parts
+            split -b 1600M -d --suffix-length=2 ios11_sandbox/ios11_rootfs.img /tmp/rootfs_parts/ios11_rootfs.img.part
+            for part in /tmp/rootfs_parts/ios11_rootfs.img.part*; do
+              part_base="$(basename "$part")"
+              part_idx="${part_base#ios11_rootfs.img.}"
+              (cd /tmp/rootfs_parts && zip -6 "${GITHUB_WORKSPACE}/release_pack/ios11_rootfs_${part_idx}.zip" "$part_base")
+              rm -f "$part"
+            done
+            rm -rf /tmp/rootfs_parts
+          fi
+
+          # Free workspace copy of raw sandbox before release upload
+          rm -rf ios11_sandbox
+
+          # Validate every .zip asset is strictly under 1.9GB (GitHub limit is 2GB)
+          for zf in release_pack/*.zip; do
+            zsize=$(stat -c%s "$zf")
+            echo "Asset check: $zf -> $zsize bytes"
+            if [ "$zsize" -ge 1950000000 ]; then
+              echo "ERROR: $zf ($zsize bytes) exceeds 1.95GB safety threshold!"
+              exit 1
+            fi
+          done
+
+          (cd release_pack && sha256sum *.zip > SHA256SUMS.txt)
+
+          cat <<'EOF' > release_pack/RELEASE_NOTES.md
+          ## iOS 11.4.1 (15G77 · D10AP) Cloud-Prepared Sandbox Pack
+
+          Gói dữ liệu này đã được giải nén, vá KTRR/AMFI, chèn 4 ARM64 Dummy Mach-O Stubs (`CommCenter`, `locationd`, `biometrickitd`, `cloudd`) và xuất `ios11_rootfs.img` hoàn chỉnh trên GitHub Runner từ gói IPSW gốc Apple (`SHA-256: 898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116`).
+
+          ### Cách cài vào HTC U11+ (100% Non-Root):
+          1. Tải toàn bộ các tệp `.zip` trong Release này và đối chiếu `SHA256SUMS.txt`.
+          2. Giải nén `ios11_sandbox_core.zip` thẳng vào thư mục Sandbox trên điện thoại:
+             ```text
+             Internal Storage/Android/data/com.iosvm.u11plus/files/ios11_sandbox/
+             ```
+          3. Với `ios11_rootfs`:
+             - Nếu Release chỉ có `ios11_rootfs.img.zip`: giải nén để lấy `ios11_rootfs.img` đặt vào `ios11_sandbox/ios11_rootfs.img`.
+             - Nếu Release chia nhỏ thành `ios11_rootfs_part00.zip`, `ios11_rootfs_part01.zip`, ...: giải nén tất cả rồi ghép lại thành `ios11_rootfs.img`:
+               - Linux / macOS / Termux: `cat ios11_rootfs.img.part* > ios11_rootfs.img`
+               - Windows CMD: `copy /b ios11_rootfs.img.part00 + ios11_rootfs.img.part01 ios11_rootfs.img`
+          4. Mở app **iOS 11 VM** trên HTC U11+ và nhấn **Khởi Động Nhân XNU (D10AP)**.
+          EOF
+
+          ls -lh release_pack/
+
+      - name: Upload Draft Release (ipsw-sandbox-pack)
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ inputs.release_tag || 'ipsw-sandbox-pack' }}
+          name: "iOS 11.4.1 (15G77 D10AP) Sandbox Pack"
+          body_path: release_pack/RELEASE_NOTES.md
+          draft: true
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: |
+            release_pack/*.zip
+            release_pack/SHA256SUMS.txt

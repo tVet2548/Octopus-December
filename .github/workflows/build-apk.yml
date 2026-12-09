@@ -14,20 +14,22 @@ env:
   ANDROID_CMAKE_VERSION: "3.22.1"
   RUST_TARGET: "aarch64-linux-android"
   API_LEVEL: "28"
+  CCACHE_DIR: "${{ github.workspace }}/.ccache"
 
 jobs:
   build-android-apk:
     name: Cross-Compile Rust + C++17 NDK + Kotlin APK
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build prerequisites (Ninja, Python3)
+      - name: Install build prerequisites (Ninja, ccache, Python3)
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build pkg-config python3
+          sudo apt-get install -y ninja-build ccache pkg-config python3
 
       - name: Verify Python tooling syntax
         run: |
@@ -43,7 +45,19 @@ jobs:
       - name: Setup Android SDK & NDK r25b
         uses: android-actions/setup-android@v3
 
+      - name: Cache Android SDK & NDK r25b packages
+        id: cache-android-sdk
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/platforms/android-34
+            ${{ env.ANDROID_HOME }}/build-tools/34.0.0
+            ${{ env.ANDROID_HOME }}/ndk/25.2.9519653
+            ${{ env.ANDROID_HOME }}/cmake/3.22.1
+          key: ${{ runner.os }}-android-sdk-ndk25b-api34
+
       - name: Install Android SDK components, NDK r25b, and CMake
+        if: steps.cache-android-sdk.outputs.cache-hit != 'true'
         run: |
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager \
@@ -68,6 +82,33 @@ jobs:
             core-sandbox/target/
           key: ${{ runner.os }}-cargo-${{ hashFiles('core-sandbox/Cargo.toml', 'core-sandbox/src/**') }}
 
+      - name: Cache SPIRV-Cross (KhronosGroup/SPIRV-Cross)
+        id: cache-spirv-cross
+        uses: actions/cache@v4
+        with:
+          path: core-vm/third_party/SPIRV-Cross
+          key: spirv-cross-vulkan-sdk-1.3.280.0
+
+      - name: Fetch SPIRV-Cross if not cached
+        if: steps.cache-spirv-cross.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p core-vm/third_party
+          git clone --depth 1 --branch vulkan-sdk-1.3.280.0 \
+            https://github.com/KhronosGroup/SPIRV-Cross.git \
+            core-vm/third_party/SPIRV-Cross
+
+      - name: Cache C++17 NDK / QEMU-iOS / SPIRV-Cross ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ccache/
+            app/.cxx/
+            core-vm/prebuilt/arm64-v8a/
+          key: ${{ runner.os }}-ndk25b-p3-${{ hashFiles('core-vm/CMakeLists.txt', 'core-vm/include/**', 'core-vm/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-ndk25b-p3-
+            ${{ runner.os }}-ndk25b-ccache-
+
       - name: Cross-compile Rust core-sandbox to libcore_sandbox.so
         run: |
           NDK_TOOLCHAIN="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -89,9 +130,12 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build Debug APK (includes CMake/Ninja NDK C++17 build)
+      - name: Build Debug APK (C++17 NDK D10AP + Metal2GLES + SPIRV-Cross + libslirp)
         run: |
-          gradle assembleDebug --no-daemon --stacktrace
+          mkdir -p "${CCACHE_DIR}"
+          ccache --max-size=1G || true
+          gradle assembleDebug --no-daemon --stacktrace -Pandroid.cmake.ccache=true
+          ccache -s || true
 
       - name: Verify APK contents and arm64-v8a native libraries
         run: |

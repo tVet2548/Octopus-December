@@ -1,6 +1,7 @@
 #include "dual_logger.h"
 #include "gpu_self_test.h"
 #include "sandbox_ffi.h"
+#include "slirp_net.h"
 #include "touch_mapper.h"
 #include "vm_config.h"
 #include "watchdog.h"
@@ -27,6 +28,7 @@ struct HardwareSelfTestReport {
     GpuSelfTestResult gpu;
 
     bool slirpSocketOk = false;
+    std::string slirpDetail;
     bool rustSandboxOk = false;
     bool watchdogOk = false;
     bool touchMapperOk = false;
@@ -49,9 +51,6 @@ uint64_t readMemAvailableMiB() {
 }
 
 bool testGuestRamMmapCap(uint64_t& outTestedMiB) {
-    // Reserve exact 1.5 GiB virtual guest address space cleanly (lazy anonymous mapping)
-    // and touch 4 MiB sample stride pages to verify non-root userspace mmap capacity,
-    // then immediately munmap without leaking host RAM.
     const size_t capBytes = static_cast<size_t>(kVmMaxGuestRamBytes);
     void* region = mmap(nullptr, capBytes, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -61,7 +60,7 @@ bool testGuestRamMmapCap(uint64_t& outTestedMiB) {
     }
 
     auto* bytePtr = static_cast<volatile uint8_t*>(region);
-    const size_t stride = 64ULL * 1024ULL * 1024ULL; // Touch 1 page every 64 MiB
+    const size_t stride = 64ULL * 1024ULL * 1024ULL;
     for (size_t off = 0; off < capBytes; off += stride) {
         bytePtr[off] = 0xA1;
     }
@@ -71,22 +70,13 @@ bool testGuestRamMmapCap(uint64_t& outTestedMiB) {
     return verified;
 }
 
-bool testUserspaceSlirpSockets() {
+bool testUserspaceSlirpSockets(std::string& outSummary) {
     int udpSock = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     if (udpSock < 0) return false;
     close(udpSock);
 
-    int pair[2] = {-1, -1};
-    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0) {
-        return false;
-    }
-    const char ping = 'S';
-    const ssize_t wrote = write(pair[0], &ping, 1);
-    char pong = 0;
-    const ssize_t got = read(pair[1], &pong, 1);
-    close(pair[0]);
-    close(pair[1]);
-    return (wrote == 1 && got == 1 && pong == 'S');
+    SlirpEngine slirp;
+    return slirp.runNatLoopbackProbe(outSummary);
 }
 
 bool testWatchdogStateMachine() {
@@ -100,7 +90,6 @@ bool testWatchdogStateMachine() {
 }
 
 bool testTouchMapperCalibration() {
-    // HTC U11+ 1440x2880 (18:9), reserve 140px bottom bezel toolbar
     const ViewportRect vp = computeCenteredGuestViewport(1440, 2880, 140);
     const MappedTouchPoint center = mapTouchToGuest(
         0, vp.x + vp.width * 0.5f, vp.y + vp.height * 0.5f, 0.30f, 380ULL, vp);
@@ -131,25 +120,16 @@ HardwareSelfTestReport executePhase1HardwareSelfTest(const std::string& sandboxR
 
     DualLogger::instance().initialize(sandboxRoot + "/logs");
     DualLogger::instance().log(LogStream::UartKernel,
-        "=== Phase 1 Hardware Self-Test Started (Target: HTC U11+ API 28 / Guest: D10AP iOS 11.4.1) ===");
+        "=== Phase 1+2 Hardware & Slirp Self-Test Started (HTC U11+ API 28 / D10AP) ===");
 
     report.hostMemAvailableMiB = readMemAvailableMiB();
     report.ramBudgetOk = testGuestRamMmapCap(report.testedGuestMmapMiB);
-    DualLogger::instance().log(LogStream::UartKernel,
-        "RAM Probe: HostAvailable=" + std::to_string(report.hostMemAvailableMiB) +
-        " MiB | ReservedCap=" + std::to_string(report.testedGuestMmapMiB) + " MiB");
 
     report.gpu = runAdrenoGpuSelfTest(sandboxRoot);
     report.gpuOk = report.gpu.hardwareBufferOk && report.gpu.eglImageZeroCopyOk && report.gpu.gles31Ok;
 
-    report.slirpSocketOk = testUserspaceSlirpSockets();
-    DualLogger::instance().log(LogStream::UartKernel,
-        std::string("Userspace libslirp socket probe: ") + (report.slirpSocketOk ? "PASS" : "FAIL"));
-
+    report.slirpSocketOk = testUserspaceSlirpSockets(report.slirpDetail);
     report.rustSandboxOk = (sandbox_self_test(sandboxRoot.c_str()) == 0);
-    DualLogger::instance().log(LogStream::UartKernel,
-        std::string("Rust core-sandbox VFS & Mach-O probe: ") + (report.rustSandboxOk ? "PASS" : "FAIL"));
-
     report.watchdogOk = testWatchdogStateMachine();
     report.touchMapperOk = testTouchMapperCalibration();
     DualLogger::instance().flush();
@@ -166,6 +146,7 @@ HardwareSelfTestReport executePhase1HardwareSelfTest(const std::string& sandboxR
        << "\"glRenderer\":\"" << jsonEscape(report.gpu.glRenderer) << "\","
        << "\"glVersion\":\"" << jsonEscape(report.gpu.glVersion) << "\","
        << "\"slirpSocketOk\":" << (report.slirpSocketOk ? "true" : "false") << ","
+       << "\"slirpDetail\":\"" << jsonEscape(report.slirpDetail) << "\","
        << "\"rustSandboxOk\":" << (report.rustSandboxOk ? "true" : "false") << ","
        << "\"watchdogOk\":" << (report.watchdogOk ? "true" : "false") << ","
        << "\"touchMapperOk\":" << (report.touchMapperOk ? "true" : "false")

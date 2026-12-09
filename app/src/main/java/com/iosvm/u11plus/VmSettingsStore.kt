@@ -8,7 +8,9 @@ data class VmBootSettings(
     val dummyStubsEnabled: Boolean,
     val watchdogAutoAbort30s: Boolean,
     val safeModeNextBoot: Boolean,
-    val reduceShaderLoad: Boolean
+    val reduceShaderLoad: Boolean,
+    val vsyncEnabled: Boolean,
+    val edgeSenseHomeEnabled: Boolean
 )
 
 class VmSettingsStore(context: Context) {
@@ -21,7 +23,9 @@ class VmSettingsStore(context: Context) {
             dummyStubsEnabled = prefs.getBoolean(KEY_STUBS, true),
             watchdogAutoAbort30s = prefs.getBoolean(KEY_WATCHDOG, true),
             safeModeNextBoot = prefs.getBoolean(KEY_SAFE_MODE, false),
-            reduceShaderLoad = prefs.getBoolean(KEY_REDUCE_SHADER, false)
+            reduceShaderLoad = prefs.getBoolean(KEY_REDUCE_SHADER, true),
+            vsyncEnabled = prefs.getBoolean(KEY_VSYNC_ENABLED, true),
+            edgeSenseHomeEnabled = prefs.getBoolean(KEY_EDGE_SENSE_HOME, true)
         )
     }
 
@@ -31,6 +35,8 @@ class VmSettingsStore(context: Context) {
     fun saveWatchdog30s(enabled: Boolean) = prefs.edit().putBoolean(KEY_WATCHDOG, enabled).apply()
     fun saveSafeModeNextBoot(enabled: Boolean) = prefs.edit().putBoolean(KEY_SAFE_MODE, enabled).apply()
     fun saveReduceShaderLoad(enabled: Boolean) = prefs.edit().putBoolean(KEY_REDUCE_SHADER, enabled).apply()
+    fun saveVsyncEnabled(enabled: Boolean) = prefs.edit().putBoolean(KEY_VSYNC_ENABLED, enabled).apply()
+    fun saveEdgeSenseHome(enabled: Boolean) = prefs.edit().putBoolean(KEY_EDGE_SENSE_HOME, enabled).apply()
 
     companion object {
         private const val KEY_VERBOSE = "verbose_boot"
@@ -39,5 +45,7 @@ class VmSettingsStore(context: Context) {
         private const val KEY_WATCHDOG = "watchdog_30s"
         private const val KEY_SAFE_MODE = "safe_mode_next_boot"
         private const val KEY_REDUCE_SHADER = "reduce_shader_load"
+        private const val KEY_VSYNC_ENABLED = "vsync_enabled"
+        private const val KEY_EDGE_SENSE_HOME = "edge_sense_home"
     }
 }

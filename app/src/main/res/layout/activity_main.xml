@@ -31,7 +31,7 @@
             android:textColor="@color/miui_text_secondary"
             android:textSize="13sp" />
 
-        <!-- Widget 1: Live Telemetry (RAM, Temp, FPS, Watchdog) -->
+        <!-- Widget 1: Live Telemetry (RAM, Temp, FPS, Watchdog, D10AP State) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -112,10 +112,20 @@
             </LinearLayout>
 
             <TextView
+                android:id="@+id/tvVmRuntimeBanner"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:fontFamily="monospace"
+                android:text="D10AP MTTCG: Đang tắt · libslirp 10.0.2.15"
+                android:textColor="@color/miui_text_secondary"
+                android:textSize="12sp" />
+
+            <TextView
                 android:id="@+id/tvWatchdogBanner"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
+                android:layout_marginTop="6dp"
                 android:text="Watchdog: Sẵn sàng (15s cảnh báo · 30s ngắt treo)"
                 android:textColor="@color/miui_accent_blue"
                 android:textSize="13sp" />
@@ -211,9 +221,36 @@
                 android:text="@string/switch_watchdog_30s"
                 android:textColor="@color/miui_text_primary"
                 android:textSize="14sp" />
+
+            <com.google.android.material.switchmaterial.SwitchMaterial
+                android:id="@+id/swVsyncEnabled"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="@string/switch_vsync_60hz"
+                android:textColor="@color/miui_text_primary"
+                android:textSize="14sp" />
+
+            <com.google.android.material.switchmaterial.SwitchMaterial
+                android:id="@+id/swReduceShader"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="@string/switch_reduce_shader"
+                android:textColor="@color/miui_text_primary"
+                android:textSize="14sp" />
+
+            <com.google.android.material.switchmaterial.SwitchMaterial
+                android:id="@+id/swEdgeSense"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="@string/switch_edge_sense"
+                android:textColor="@color/miui_text_primary"
+                android:textSize="14sp" />
         </LinearLayout>
 
-        <!-- Widget 4: Phase 1 Hardware Self-Test & Quick Actions -->
+        <!-- Widget 4: Phase 2 XNU Boot & Hardware Self-Test -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -225,16 +262,49 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Kiểm tra phần cứng ảo &amp; Điều khiển"
+                android:text="Khởi động nhân XNU &amp; Kiểm tra phần cứng"
                 android:textColor="@color/miui_text_primary"
                 android:textSize="15sp"
                 android:textStyle="bold" />
 
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:orientation="horizontal"
+                android:weightSum="2">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnBootXnu"
+                    android:layout_width="0dp"
+                    android:layout_height="52dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1"
+                    android:text="@string/btn_boot_xnu"
+                    android:textAllCaps="false"
+                    android:textSize="13sp"
+                    app:cornerRadius="16dp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnStopVm"
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="52dp"
+                    android:layout_marginStart="4dp"
+                    android:layout_weight="1"
+                    android:text="@string/btn_stop_vm"
+                    android:textAllCaps="false"
+                    android:textColor="@color/miui_status_err"
+                    android:textSize="13sp"
+                    app:cornerRadius="16dp" />
+            </LinearLayout>
+
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnRunSelfTest"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                 android:layout_width="match_parent"
-                android:layout_height="52dp"
-                android:layout_marginTop="12dp"
+                android:layout_height="48dp"
+                android:layout_marginTop="8dp"
                 android:text="@string/btn_run_selftest"
                 android:textAllCaps="false"
                 app:cornerRadius="16dp" />
@@ -257,13 +327,13 @@
                 android:weightSum="2">
 
                 <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnSnapshot"
+                    android:id="@+id/btnTestSlirp"
                     style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                     android:layout_width="0dp"
                     android:layout_height="48dp"
                     android:layout_marginEnd="4dp"
                     android:layout_weight="1"
-                    android:text="@string/btn_snapshot"
+                    android:text="@string/btn_test_slirp"
                     android:textAllCaps="false"
                     android:textSize="12sp"
                     app:cornerRadius="16dp" />
@@ -281,13 +351,46 @@
                     app:cornerRadius="16dp" />
             </LinearLayout>
 
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="horizontal"
+                android:weightSum="2">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSaveSnapshot"
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1"
+                    android:text="@string/btn_save_snapshot"
+                    android:textAllCaps="false"
+                    android:textSize="12sp"
+                    app:cornerRadius="16dp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnLoadSnapshot"
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_marginStart="4dp"
+                    android:layout_weight="1"
+                    android:text="@string/btn_load_snapshot"
+                    android:textAllCaps="false"
+                    android:textColor="@color/miui_status_ok"
+                    android:textSize="12sp"
+                    app:cornerRadius="16dp" />
+            </LinearLayout>
+
             <TextView
                 android:id="@+id/tvSelfTestReport"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
                 android:fontFamily="monospace"
-                android:text="Nhấn 'Chạy Kiểm Tra Phần Cứng Ảo' để xác minh Adreno 540 GLES 3.1, AHardwareBuffer, mmap 1.5GB, libslirp socket và Rust VFS."
+                android:text="Nhấn 'Khởi Động Nhân XNU (D10AP)' để nạp kernelcache + bật Watchdog 30s hoặc 'Chạy Kiểm Tra Phần Cứng Ảo'."
                 android:textColor="@color/miui_text_secondary"
                 android:textSize="12sp" />
         </LinearLayout>
@@ -305,7 +408,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="DualLogger Console (UART &amp; Metal2GLES)"
+                android:text="Verbose Boot UART &amp; Metal2GLES Console"
                 android:textColor="@color/miui_text_primary"
                 android:textSize="15sp"
                 android:textStyle="bold" />

@@ -99,6 +99,7 @@ private:
 
     struct Arm64VcpuState {
         uint32_t cpuId = 0;
+        uint64_t mpidrEl1 = 0x80000000ULL;
         std::array<uint64_t, 31> x{}; // x0..x30 (x29=FP, x30=LR)
         std::array<uint64_t, 32> vLo{}; // SIMD/FP V0..V31 bits [63:0]
         std::array<uint64_t, 32> vHi{}; // SIMD/FP V0..V31 bits [127:64]
@@ -146,6 +147,10 @@ private:
         bool exclusiveValid = false;
         uint64_t exclusiveAddr = 0;
         uint32_t trapLogCount = 0;
+        bool inEarlyTrapDispatch = false;
+        uint64_t lastTrapPc = 0;
+        std::string lastTrapMsg;
+        std::string lastTrapPanic;
         bool wfiWaiting = false;
         bool halted = false;
     };

@@ -406,60 +406,41 @@ def inspect_macho_arm64(blob: bytes) -> MachOInspection:
     )
 
 
-def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
-    """
-    Parses the root node of an Apple DeviceTree (`n_properties`, `n_children`, followed by
-    properties with 32-byte name + 4-byte length + padded(4) value).
-    """
-    if len(blob) < 8:
-        return {"valid": False, "error": "DeviceTree < 8 bytes"}
+def _parse_adt_node(blob: bytes, pos: int, depth: int = 0) -> Tuple[Dict[str, Any], int]:
+    if depth > 32 or pos + 8 > len(blob):
+        raise ValueError("Truncated Apple DeviceTree node header")
+    n_props, n_children = struct.unpack_from("<II", blob, pos)
+    pos += 8
+    if (depth == 0 and n_props == 0) or n_props > 512 or n_children > 512:
+        raise ValueError(f"Invalid Apple DeviceTree node header (props={n_props}, children={n_children})")
 
-    n_props, n_children = struct.unpack_from("<II", blob, 0)
-    if n_props == 0 or n_props > 512 or n_children > 512:
-        return {
-            "valid": False,
-            "error": f"Invalid Apple DeviceTree root header (props={n_props}, children={n_children})",
-        }
-
-    pos = 8
-    props: Dict[str, Any] = {}
+    props: Dict[str, bytes] = {}
     for _ in range(n_props):
         if pos + 36 > len(blob):
-            return {"valid": False, "error": "Truncated DeviceTree property header"}
+            raise ValueError("Truncated DeviceTree property header")
         raw_name = blob[pos : pos + 32]
-        prop_name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        prop_name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="strict")
+        if not prop_name or any(ord(c) < 0x20 or ord(c) >= 0x7F for c in prop_name):
+            raise ValueError("Non-ASCII DeviceTree property name")
         prop_len = struct.unpack_from("<I", blob, pos + 32)[0] & 0x7FFFFFFF
         pos += 36
         padded_len = (prop_len + 3) & ~3
         if pos + padded_len > len(blob):
-            return {"valid": False, "error": f"Truncated DeviceTree property value for '{prop_name}'"}
-        val = blob[pos : pos + prop_len]
+            raise ValueError(f"Truncated DeviceTree property value for '{prop_name}'")
+        props[prop_name] = blob[pos : pos + prop_len]
         pos += padded_len
-        if prop_name in ("model", "compatible", "target-type", "platform-name"):
-            parts = [p.decode("ascii", errors="replace") for p in val.split(b"\x00") if p]
-            props[prop_name] = parts if len(parts) > 1 else (parts[0] if parts else "")
-        elif prop_name in ("chip-id", "board-id") and len(val) >= 4:
-            props[prop_name] = hex(struct.unpack_from("<I", val, 0)[0])
 
-    return {
-        "valid": True,
-        "root_properties": n_props,
-        "root_children": n_children,
-        "metadata": props,
-    }
+    children: List[Dict[str, Any]] = []
+    for _ in range(n_children):
+        child_node, pos = _parse_adt_node(blob, pos, depth + 1)
+        children.append(child_node)
+
+    return {"props": props, "children": children}, pos
 
 
-def build_synthetic_devicetree(model: str = "iPhone9,1", compatible: str = "D10AP") -> bytes:
-    """Builds a real binary Apple DeviceTree node (used by self-tests)."""
-    entries: List[Tuple[str, bytes]] = [
-        ("model", model.encode("ascii") + b"\x00"),
-        ("compatible", (compatible + "\x00AppleARM64").encode("ascii") + b"\x00"),
-        ("target-type", compatible.encode("ascii") + b"\x00"),
-        ("board-id", struct.pack("<I", 0x08)),
-        ("chip-id", struct.pack("<I", 0x8010)),
-    ]
-    buf = bytearray(struct.pack("<II", len(entries), 0))
-    for k, v in entries:
+def _serialize_adt_node(props: List[Tuple[str, bytes]], children: List[bytes]) -> bytes:
+    buf = bytearray(struct.pack("<II", len(props), len(children)))
+    for k, v in props:
         name_field = k.encode("ascii")[:31].ljust(32, b"\x00")
         buf.extend(name_field)
         buf.extend(struct.pack("<I", len(v)))
@@ -467,7 +448,100 @@ def build_synthetic_devicetree(model: str = "iPhone9,1", compatible: str = "D10A
         rem = len(v) % 4
         if rem:
             buf.extend(b"\x00" * (4 - rem))
+    for ch in children:
+        buf.extend(ch)
     return bytes(buf)
+
+
+def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
+    """
+    Recursively parses an Apple DeviceTree (`n_properties`, `n_children`, followed by
+    properties and preorder DFS children), validating root metadata and `/cpus/cpu0`.
+    """
+    if len(blob) < 8:
+        return {"valid": False, "error": "DeviceTree < 8 bytes"}
+    if blob[0] == 0x30 and (b"IM4P" in blob[:32] or b"IMG4" in blob[:32]):
+        return {"valid": False, "error": "DeviceTree still wrapped in ASN.1 IM4P/IMG4 container"}
+
+    try:
+        root, _ = _parse_adt_node(blob, 0, 0)
+    except Exception as exc:
+        return {"valid": False, "error": str(exc)}
+
+    raw_props: Dict[str, bytes] = root["props"]
+    props: Dict[str, Any] = {}
+    for prop_name, val in raw_props.items():
+        if prop_name in ("model", "compatible", "target-type", "platform-name"):
+            parts = [p.decode("ascii", errors="replace") for p in val.split(b"\x00") if p]
+            props[prop_name] = parts if len(parts) > 1 else (parts[0] if parts else "")
+        elif prop_name in ("chip-id", "board-id") and len(val) >= 4:
+            props[prop_name] = hex(struct.unpack_from("<I", val, 0)[0])
+
+    cpus_count = 0
+    cpu0_found = False
+    cpu0_reg: Optional[int] = None
+    cpu0_id: Optional[int] = None
+    cpu0_state = ""
+
+    for child in root["children"]:
+        cname = child["props"].get("name", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        if cname != "cpus":
+            continue
+        for cpu in child["children"]:
+            cprops = cpu["props"]
+            n_str = cprops.get("name", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            t_str = cprops.get("device_type", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            if t_str == "cpu" or n_str.startswith("cpu"):
+                cpus_count += 1
+                if not cpu0_found or n_str == "cpu0":
+                    cpu0_found = True
+                    reg_b = cprops.get("reg", b"")
+                    if len(reg_b) >= 8:
+                        cpu0_reg = struct.unpack_from("<Q", reg_b, 0)[0]
+                    elif len(reg_b) >= 4:
+                        cpu0_reg = struct.unpack_from("<I", reg_b, 0)[0]
+                    id_b = cprops.get("cpu-id", b"")
+                    if len(id_b) >= 4:
+                        cpu0_id = struct.unpack_from("<I", id_b, 0)[0]
+                    cpu0_state = cprops.get("state", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        break
+
+    return {
+        "valid": True,
+        "root_properties": len(raw_props),
+        "root_children": len(root["children"]),
+        "metadata": props,
+        "cpus_count": cpus_count,
+        "cpu0_found": cpu0_found,
+        "cpu0_reg": cpu0_reg,
+        "cpu0_id": cpu0_id,
+        "cpu0_state": cpu0_state,
+    }
+
+
+def build_synthetic_devicetree(model: str = "iPhone9,1", compatible: str = "D10AP") -> bytes:
+    """Builds a real binary Apple DeviceTree with `/cpus/cpu0` topology (used by self-tests)."""
+    cpu0_blob = _serialize_adt_node(
+        [
+            ("name", b"cpu0\x00"),
+            ("device_type", b"cpu\x00"),
+            ("reg", struct.pack("<I", 0)),
+            ("cpu-id", struct.pack("<I", 0)),
+            ("state", b"running\x00"),
+            ("timebase-frequency", struct.pack("<I", 24000000)),
+        ],
+        [],
+    )
+    cpus_blob = _serialize_adt_node([("name", b"cpus\x00")], [cpu0_blob])
+    root_entries: List[Tuple[str, bytes]] = [
+        ("name", b"device-tree\x00"),
+        ("model", model.encode("ascii") + b"\x00"),
+        ("compatible", (compatible + "\x00AppleARM64").encode("ascii") + b"\x00"),
+        ("target-type", compatible.encode("ascii") + b"\x00"),
+        ("board-id", struct.pack("<I", 0x08)),
+        ("chip-id", struct.pack("<I", 0x8010)),
+    ]
+    return _serialize_adt_node(root_entries, [cpus_blob])
 
 
 def build_dummy_arm64_macho_stub(service_name: str) -> bytes:
@@ -1003,6 +1077,10 @@ def run_self_test() -> None:
         assert result["kernel_patch_report"]["patch_count"] == 1
         assert result["devicetree_verification"]["valid"] is True
         assert result["devicetree_verification"]["metadata"]["model"] == "iPhone9,1"
+        assert result["devicetree_verification"]["cpus_count"] == 1
+        assert result["devicetree_verification"]["cpu0_found"] is True
+        assert result["devicetree_verification"]["cpu0_reg"] == 0
+        assert result["devicetree_verification"]["cpu0_state"] == "running"
         assert result["rootfs_is_raw_block_device"] is True
         assert result["rootfs_image_format"] == "raw-gpt-disk"
         assert result["setup_wizard_skipped"] is True
@@ -1011,6 +1089,7 @@ def run_self_test() -> None:
             "kernel_entry": result["kernel_macho_verification"]["entry_pc_virt"],
             "patch_count": result["kernel_patch_report"]["patch_count"],
             "devicetree_model": result["devicetree_verification"]["metadata"]["model"],
+            "cpu0_reg": result["devicetree_verification"]["cpu0_reg"],
             "rootfs_format": result["rootfs_image_format"],
         }))
 

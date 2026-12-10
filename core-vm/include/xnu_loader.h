@@ -48,7 +48,16 @@ struct LoadedXnuImage {
     uint64_t topOfKernelPhys = 0;
     uint32_t segmentsMapped = 0;
     bool hasDeviceTree = false;
+    uint64_t deviceTreeVirt = 0;
+    uint64_t deviceTreePhys = 0;
+    uint32_t deviceTreeBytes = 0;
     std::string deviceTreeModel;
+    bool hasCpu0Node = false;
+    uint32_t cpuNodeCount = 0;
+    uint64_t bootCpuReg = 0;
+    uint32_t bootCpuId = 0;
+    std::string bootCpuState;
+    bool cpu0StatePatched = false;
     std::string errorMessage;
 };
 
@@ -68,6 +77,8 @@ struct IosSandboxInspection {
     std::string deviceTreeFormat;
     std::string deviceTreeModel;
     std::string deviceTreeCompatible;
+    uint32_t deviceTreeCpuCount = 0;
+    bool deviceTreeCpu0Valid = false;
 
     bool rootfsPresent = false;
     bool rootfsRawReady = false;

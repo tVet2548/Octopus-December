@@ -202,55 +202,262 @@ MachoSummary inspectArm64Macho(const std::vector<uint8_t>& blob) {
     return s;
 }
 
+struct DtProperty {
+    char name[32]{};
+    uint32_t rawLengthFlags = 0;
+    std::vector<uint8_t> value;
+};
+
+struct DtNode {
+    std::vector<DtProperty> props;
+    std::vector<DtNode> children;
+};
+
 struct DeviceTreeSummary {
     bool valid = false;
     std::string model;
     std::string compatible;
+    bool hasCpusNode = false;
+    uint32_t cpuCount = 0;
+    bool hasCpu0 = false;
+    uint64_t cpu0Reg = 0;
+    uint32_t cpu0Id = 0;
+    std::string cpu0State;
+    bool cpu0StatePatched = false;
 };
 
-DeviceTreeSummary inspectAppleDeviceTree(const std::vector<uint8_t>& blob) {
+bool looksLikeAsn1Container(const std::vector<uint8_t>& blob) {
+    if (blob.size() < 8 || blob[0] != 0x30) return false;
+    if ((blob[1] & 0x80U) != 0U) {
+        const size_t nBytes = blob[1] & 0x7FU;
+        if (nBytes >= 1 && nBytes <= 4 && 2 + nBytes < blob.size()) {
+            const size_t scan = std::min<size_t>(blob.size(), 32);
+            for (size_t i = 2; i + 4 <= scan; ++i) {
+                if (std::memcmp(blob.data() + i, "IM4P", 4) == 0 ||
+                    std::memcmp(blob.data() + i, "IMG4", 4) == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+std::string readDtCString(const std::vector<uint8_t>& val) {
+    if (val.empty()) return {};
+    const char* s = reinterpret_cast<const char*>(val.data());
+    return std::string(s, ::strnlen(s, val.size()));
+}
+
+const DtProperty* findDtProp(const DtNode& node, const char* key) {
+    for (const auto& p : node.props) {
+        if (std::strncmp(p.name, key, 32) == 0) {
+            return &p;
+        }
+    }
+    return nullptr;
+}
+
+DtProperty* findDtPropMut(DtNode& node, const char* key) {
+    for (auto& p : node.props) {
+        if (std::strncmp(p.name, key, 32) == 0) {
+            return &p;
+        }
+    }
+    return nullptr;
+}
+
+void setDtPropValue(DtNode& node, const char* key, const std::vector<uint8_t>& val) {
+    if (DtProperty* existing = findDtPropMut(node, key)) {
+        existing->value = val;
+        existing->rawLengthFlags = static_cast<uint32_t>(val.size() & 0x7FFFFFFFU);
+        return;
+    }
+    DtProperty prop{};
+    std::strncpy(prop.name, key, 31);
+    prop.name[31] = '\0';
+    prop.rawLengthFlags = static_cast<uint32_t>(val.size() & 0x7FFFFFFFU);
+    prop.value = val;
+    node.props.push_back(std::move(prop));
+}
+
+bool parseAppleDtNodeRec(const uint8_t* data, size_t len, size_t& pos, uint32_t depth, DtNode& outNode) {
+    if (depth > 32U || pos + 8U > len) return false;
+    const uint32_t nProps = readLe32(data + pos);
+    const uint32_t nChildren = readLe32(data + pos + 4);
+    pos += 8U;
+
+    if (depth == 0U && nProps == 0U) return false;
+    if (nProps > 512U || nChildren > 512U) return false;
+
+    outNode.props.reserve(nProps);
+    for (uint32_t i = 0; i < nProps; ++i) {
+        if (pos + 36U > len) return false;
+        DtProperty prop{};
+        std::memcpy(prop.name, data + pos, 32U);
+        // Validate printable ASCII property name up to first NUL
+        size_t nameLen = 0;
+        while (nameLen < 32U && prop.name[nameLen] != '\0') {
+            const unsigned char ch = static_cast<unsigned char>(prop.name[nameLen]);
+            if (ch < 0x20U || ch >= 0x7FU) return false;
+            nameLen++;
+        }
+        if (nameLen == 0U) return false;
+
+        prop.rawLengthFlags = readLe32(data + pos + 32U);
+        const uint32_t propLen = prop.rawLengthFlags & 0x7FFFFFFFU;
+        pos += 36U;
+        const size_t aligned = (static_cast<size_t>(propLen) + 3ULL) & ~3ULL;
+        if (propLen > 16U * 1024U * 1024U || pos + aligned > len) return false;
+        prop.value.assign(data + pos, data + pos + propLen);
+        pos += aligned;
+        outNode.props.push_back(std::move(prop));
+    }
+
+    outNode.children.resize(nChildren);
+    for (uint32_t c = 0; c < nChildren; ++c) {
+        if (!parseAppleDtNodeRec(data, len, pos, depth + 1U, outNode.children[c])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void serializeAppleDtNodeRec(const DtNode& node, std::vector<uint8_t>& out) {
+    auto pushLe32 = [&](uint32_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xFFU));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFU));
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFU));
+    };
+
+    pushLe32(static_cast<uint32_t>(node.props.size()));
+    pushLe32(static_cast<uint32_t>(node.children.size()));
+    for (const auto& prop : node.props) {
+        out.insert(out.end(), prop.name, prop.name + 32U);
+        const uint32_t lenWord = static_cast<uint32_t>(prop.value.size() & 0x7FFFFFFFU) |
+                                 (prop.rawLengthFlags & 0x80000000U);
+        pushLe32(lenWord);
+        out.insert(out.end(), prop.value.begin(), prop.value.end());
+        const size_t pad = (4ULL - (prop.value.size() & 3ULL)) & 3ULL;
+        for (size_t k = 0; k < pad; ++k) {
+            out.push_back(0U);
+        }
+    }
+    for (const auto& child : node.children) {
+        serializeAppleDtNodeRec(child, out);
+    }
+}
+
+DeviceTreeSummary inspectAndPrepareAppleDeviceTree(std::vector<uint8_t>& blob, bool prepareForBoot) {
     DeviceTreeSummary out;
-    if (blob.size() < 44) return out;
-    const uint32_t nProps = readLe32(blob.data());
-    const uint32_t nChildren = readLe32(blob.data() + 4);
-    if (nProps == 0 || nProps > 256 || nChildren > 256) {
+    if (blob.size() < 44U || looksLikeAsn1Container(blob)) {
         return out;
     }
 
-    size_t pos = 8;
-    for (uint32_t i = 0; i < nProps; ++i) {
-        if (pos + 36 > blob.size()) return out;
-        char nameBuf[33]{};
-        std::memcpy(nameBuf, blob.data() + pos, 32);
-        const uint32_t propLen = readLe32(blob.data() + pos + 32) & 0x7FFFFFFFU;
-        pos += 36;
-        if (pos + propLen > blob.size()) return out;
-
-        const std::string propName(nameBuf);
-        if (propName == "model" && propLen > 0) {
-            const char* s = reinterpret_cast<const char*>(blob.data() + pos);
-            out.model = std::string(s, ::strnlen(s, propLen));
-        } else if (propName == "compatible" && propLen > 0) {
-            const char* s = reinterpret_cast<const char*>(blob.data() + pos);
-            std::string comp;
-            size_t k = 0;
-            while (k < propLen) {
-                const size_t sl = ::strnlen(s + k, propLen - k);
-                if (sl > 0) {
-                    if (!comp.empty()) comp += ", ";
-                    comp.append(s + k, sl);
-                }
-                k += sl + 1;
-            }
-            out.compatible = comp;
-        }
-        const size_t aligned = (propLen + 3U) & ~3U;
-        if (pos + aligned > blob.size()) return out;
-        pos += aligned;
+    DtNode root;
+    size_t pos = 0;
+    if (!parseAppleDtNodeRec(blob.data(), blob.size(), pos, 0U, root)) {
+        return out;
     }
 
-    out.valid = !out.model.empty() || !out.compatible.empty() || nProps >= 2;
+    if (const DtProperty* pModel = findDtProp(root, "model")) {
+        out.model = readDtCString(pModel->value);
+    }
+    if (const DtProperty* pComp = findDtProp(root, "compatible")) {
+        const char* s = reinterpret_cast<const char*>(pComp->value.data());
+        std::string comp;
+        size_t k = 0;
+        while (k < pComp->value.size()) {
+            const size_t sl = ::strnlen(s + k, pComp->value.size() - k);
+            if (sl > 0) {
+                if (!comp.empty()) comp += ", ";
+                comp.append(s + k, sl);
+            }
+            k += sl + 1;
+        }
+        out.compatible = comp;
+    }
+
+    out.valid = !out.model.empty() || !out.compatible.empty() || root.props.size() >= 2U;
+    if (!out.valid) return out;
+
+    // Locate `/cpus` node and inspect / normalize `cpu0` for XNU ml_parse_cpu_topology()
+    for (auto& child : root.children) {
+        const DtProperty* pName = findDtProp(child, "name");
+        if (!pName || readDtCString(pName->value) != "cpus") {
+            continue;
+        }
+        out.hasCpusNode = true;
+        DtNode* cpu0Ptr = nullptr;
+        for (auto& cpuNode : child.children) {
+            const DtProperty* cType = findDtProp(cpuNode, "device_type");
+            const DtProperty* cName = findDtProp(cpuNode, "name");
+            const std::string cNameStr = cName ? readDtCString(cName->value) : std::string();
+            const std::string cTypeStr = cType ? readDtCString(cType->value) : std::string();
+            const bool isCpu = (cTypeStr == "cpu") || (cNameStr.rfind("cpu", 0) == 0);
+            if (!isCpu) continue;
+
+            if (cpu0Ptr == nullptr || cNameStr == "cpu0") {
+                cpu0Ptr = &cpuNode;
+            }
+            out.cpuCount++;
+        }
+
+        if (cpu0Ptr != nullptr) {
+            out.hasCpu0 = true;
+            if (const DtProperty* pReg = findDtProp(*cpu0Ptr, "reg")) {
+                if (pReg->value.size() >= 8U) {
+                    out.cpu0Reg = readLe64(pReg->value.data());
+                } else if (pReg->value.size() >= 4U) {
+                    out.cpu0Reg = readLe32(pReg->value.data());
+                }
+            }
+            if (const DtProperty* pCpuId = findDtProp(*cpu0Ptr, "cpu-id")) {
+                if (pCpuId->value.size() >= 4U) {
+                    out.cpu0Id = readLe32(pCpuId->value.data());
+                }
+            }
+            if (const DtProperty* pState = findDtProp(*cpu0Ptr, "state")) {
+                out.cpu0State = readDtCString(pState->value);
+            }
+
+            if (prepareForBoot) {
+                bool modified = false;
+                if (out.cpu0State != "running") {
+                    const char kRunning[] = "running";
+                    std::vector<uint8_t> runningVal(kRunning, kRunning + sizeof(kRunning)); // includes '\0' (8 bytes)
+                    setDtPropValue(*cpu0Ptr, "state", runningVal);
+                    if (DtProperty* st = findDtPropMut(*cpu0Ptr, "state")) {
+                        st->rawLengthFlags &= 0x7FFFFFFFU;
+                    }
+                    out.cpu0State = "running";
+                    out.cpu0StatePatched = true;
+                    modified = true;
+                }
+                if (!findDtProp(*cpu0Ptr, "device_type")) {
+                    const char kCpuType[] = "cpu";
+                    setDtPropValue(*cpu0Ptr, "device_type",
+                                   std::vector<uint8_t>(kCpuType, kCpuType + sizeof(kCpuType)));
+                    modified = true;
+                }
+                if (modified) {
+                    std::vector<uint8_t> rebuilt;
+                    rebuilt.reserve(blob.size() + 64U);
+                    serializeAppleDtNodeRec(root, rebuilt);
+                    blob = std::move(rebuilt);
+                }
+            }
+        }
+        break;
+    }
+
     return out;
+}
+
+DeviceTreeSummary inspectAppleDeviceTree(const std::vector<uint8_t>& blob) {
+    std::vector<uint8_t> copy = blob;
+    return inspectAndPrepareAppleDeviceTree(copy, false);
 }
 
 bool isKnownPayloadBlob(const std::vector<uint8_t>& blob) {
@@ -340,10 +547,24 @@ bool decodeAnyPayloadBytes(const std::vector<uint8_t>& input,
                            std::string& outFormat,
                            bool& outEncrypted,
                            std::string& outError) {
-    std::vector<uint8_t> unwrapped;
+    std::vector<uint8_t> unwrapped = input;
     std::string im4pTag;
     outEncrypted = false;
-    unwrapIm4pContainer(input, unwrapped, im4pTag, outEncrypted);
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<uint8_t> next;
+        std::string passTag;
+        bool passEnc = false;
+        if (!unwrapIm4pContainer(unwrapped, next, passTag, passEnc)) {
+            if (passEnc) outEncrypted = true;
+            break;
+        }
+        if (!passTag.empty()) im4pTag = passTag;
+        if (passEnc) outEncrypted = true;
+        unwrapped = std::move(next);
+        if (!looksLikeAsn1Container(unwrapped)) {
+            break;
+        }
+    }
 
     if (unwrapped.size() >= 8 && std::memcmp(unwrapped.data(), "complzss", 8) == 0) {
         if (!decodeAppleComplzss(unwrapped, outDecoded, outError)) {
@@ -508,6 +729,8 @@ std::string IosSandboxInspection::toJson() const {
        << "\"deviceTreeFormat\":\"" << jsonEscape(deviceTreeFormat) << "\","
        << "\"deviceTreeModel\":\"" << jsonEscape(deviceTreeModel) << "\","
        << "\"deviceTreeCompatible\":\"" << jsonEscape(deviceTreeCompatible) << "\","
+       << "\"deviceTreeCpuCount\":" << deviceTreeCpuCount << ","
+       << "\"deviceTreeCpu0Valid\":" << (deviceTreeCpu0Valid ? "true" : "false") << ","
        << "\"rootfsPresent\":" << (rootfsPresent ? "true" : "false") << ","
        << "\"rootfsRawReady\":" << (rootfsRawReady ? "true" : "false") << ","
        << "\"rootfsFormat\":\"" << jsonEscape(rootfsFormat) << "\","
@@ -780,20 +1003,18 @@ IosSandboxInspection inspectIosSandboxArtifacts(const std::string& sandboxRoot) 
         std::vector<uint8_t> dtBytes;
         if (readFileBytes(dtCand, dtBytes, 16ULL * 1024ULL * 1024ULL)) {
             std::vector<uint8_t> unwrapped;
-            std::string tag;
+            std::string fmt, err;
             bool enc = false;
-            unwrapIm4pContainer(dtBytes, unwrapped, tag, enc);
-            if (enc) {
-                res.deviceTreeFormat = "im4p-encrypted";
-            } else if (isLzfseBlockMagic(unwrapped.data(), unwrapped.size()) ||
-                       (unwrapped.size() >= 8 && std::memcmp(unwrapped.data(), "complzss", 8) == 0)) {
-                res.deviceTreeFormat = "compressed";
+            if (!decodeAnyPayloadBytes(dtBytes, unwrapped, fmt, enc, err)) {
+                res.deviceTreeFormat = enc ? "im4p-encrypted" : fmt;
             } else {
                 const auto dtSum = inspectAppleDeviceTree(unwrapped);
                 res.deviceTreeValid = dtSum.valid;
                 res.deviceTreeFormat = dtSum.valid ? "apple-dt-raw" : "invalid";
                 res.deviceTreeModel = dtSum.model;
                 res.deviceTreeCompatible = dtSum.compatible;
+                res.deviceTreeCpuCount = dtSum.cpuCount;
+                res.deviceTreeCpu0Valid = dtSum.hasCpu0;
             }
         }
     }
@@ -990,7 +1211,7 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
         return result;
     }
 
-    // Map real DeviceTree right after kernel image if available
+    // Map real DeviceTree right after kernel image (inside [physBase .. topOfKernelData))
     uint64_t topOff = (kernelLoadOffset + totalKernelSpan + 0x3FFFULL) & ~0x3FFFULL;
     uint64_t dtPhys = 0;
     uint32_t dtLen = 0;
@@ -1002,25 +1223,42 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
             std::string dtFmt, dtErr;
             bool dtEnc = false;
             if (decodeAnyPayloadBytes(dtRaw, dtDecoded, dtFmt, dtEnc, dtErr)) {
-                const auto dtSum = inspectAppleDeviceTree(dtDecoded);
+                const auto dtSum = inspectAndPrepareAppleDeviceTree(dtDecoded, true);
                 if (dtSum.valid && topOff + dtDecoded.size() + 0x20000ULL < guestRamSize) {
                     std::memcpy(guestRam + topOff, dtDecoded.data(), dtDecoded.size());
                     dtPhys = guestPhysBase + topOff;
                     dtLen = static_cast<uint32_t>(dtDecoded.size());
                     topOff = (topOff + dtDecoded.size() + 0x3FFFULL) & ~0x3FFFULL;
                     result.hasDeviceTree = true;
+                    result.deviceTreePhys = dtPhys;
+                    result.deviceTreeBytes = dtLen;
                     result.deviceTreeModel = dtSum.model;
+                    result.hasCpu0Node = dtSum.hasCpu0;
+                    result.cpuNodeCount = dtSum.cpuCount;
+                    result.bootCpuReg = dtSum.cpu0Reg;
+                    result.bootCpuId = dtSum.cpu0Id;
+                    result.bootCpuState = dtSum.cpu0State;
+                    result.cpu0StatePatched = dtSum.cpu0StatePatched;
+                } else if (!dtSum.valid) {
+                    DualLogger::instance().log(
+                        LogStream::UartKernel,
+                        "[XNU_LOADER] CẢNH BÁO: DeviceTree không hợp lệ (còn header ASN.1/IMG4 hoặc hỏng cấu trúc node).");
                 }
             }
         }
     }
 
     // Write AppleArm64BootArgs at 16K-aligned topOff
+    // NOTE: On ARM64 XNU, boot_args.deviceTreeP is the KERNEL VIRTUAL ADDRESS mapped via TTBR1
+    // (virtBase + (dtPhys - physBase)), NOT the raw physical address.
+    const uint64_t physBase = guestPhysBase + kernelLoadOffset;
+    const uint64_t dtVirt = (dtPhys != 0ULL) ? (minVirt + (dtPhys - physBase)) : 0ULL;
+
     AppleArm64BootArgs args{};
     args.revision = 2;
     args.version = 2;
     args.virtBase = minVirt;
-    args.physBase = guestPhysBase + kernelLoadOffset;
+    args.physBase = physBase;
     args.memSize = guestRamSize;
     args.topOfKernelData = guestPhysBase + topOff + 0x4000ULL;
     args.video.v_baseAddr = guestPhysBase + 0x50000000ULL;
@@ -1030,7 +1268,7 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
     args.video.v_height = kGuestFbHeight;
     args.video.v_depth = 32;
     args.machineType = kGuestChipId;
-    args.deviceTreeP = dtPhys;
+    args.deviceTreeP = dtVirt;
     args.deviceTreeLength = dtLen;
     std::snprintf(args.commandLine, sizeof(args.commandLine), "%s",
                   verboseBoot ? (safeMode ? "-v -x serial=3" : "-v serial=3 debug=0x14e")
@@ -1040,19 +1278,36 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
 
     result.ok = true;
     result.kernelVirtBase = minVirt;
-    result.kernelPhysBase = guestPhysBase + kernelLoadOffset;
+    result.kernelPhysBase = physBase;
     result.entryPcVirt = entryPcVirt;
-    result.entryPcPhys = guestPhysBase + kernelLoadOffset + (entryPcVirt - minVirt);
+    result.entryPcPhys = physBase + (entryPcVirt - minVirt);
     result.bootArgsPhys = guestPhysBase + topOff;
     result.topOfKernelPhys = args.topOfKernelData;
+    result.deviceTreeVirt = dtVirt;
     result.segmentsMapped = mapped;
+
+    char dtLogBuf[256];
+    if (result.hasDeviceTree) {
+        std::snprintf(dtLogBuf, sizeof(dtLogBuf),
+                      "DT=%s VA=0x%llx PA=0x%llx len=%u cpus=%u cpu0=%s reg=0x%llx id=%u state=\"%s\"%s",
+                      result.deviceTreeModel.c_str(),
+                      static_cast<unsigned long long>(dtVirt),
+                      static_cast<unsigned long long>(dtPhys),
+                      dtLen,
+                      result.cpuNodeCount,
+                      result.hasCpu0Node ? "OK" : "MISSING",
+                      static_cast<unsigned long long>(result.bootCpuReg),
+                      result.bootCpuId,
+                      result.bootCpuState.c_str(),
+                      result.cpu0StatePatched ? "(patched->running)" : "");
+    } else {
+        std::snprintf(dtLogBuf, sizeof(dtLogBuf), "no DT");
+    }
 
     DualLogger::instance().log(
         LogStream::UartKernel,
         "[XNU_LOADER] Loaded real ARM64 Mach-O (" + result.sourceFormat +
-        ", segs=" + std::to_string(mapped) +
-        (result.hasDeviceTree ? (", DT=" + result.deviceTreeModel) : ", no DT") +
-        ")");
+        ", segs=" + std::to_string(mapped) + ", " + dtLogBuf + ")");
     return result;
 }
 

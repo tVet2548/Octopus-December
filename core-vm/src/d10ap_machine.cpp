@@ -453,6 +453,7 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
     }
 
     const auto stubSummary = paravirtStubs_.summary();
+    const uint64_t cpu0Mpidr = 0x80000000ULL | (loadedKernel_.bootCpuReg & 0x00FFFFFFULL);
     DualLogger::instance().log(
         LogStream::UartKernel,
         "D10AP MTTCG started (NO FAKE FB) | Format=" + loadedKernel_.sourceFormat +
@@ -460,6 +461,12 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
             char b[32];
             std::snprintf(b, sizeof(b), "%llx",
                           static_cast<unsigned long long>(loadedKernel_.entryPcPhys));
+            return std::string(b);
+        }() +
+        " | MPIDR0=0x" + [&]() {
+            char b[32];
+            std::snprintf(b, sizeof(b), "%llx",
+                          static_cast<unsigned long long>(cpu0Mpidr));
             return std::string(b);
         }() +
         " | Slirp=" + (cfg.hostWifiSlirp ? "10.0.2.15" : "OFF") +
@@ -1537,6 +1544,7 @@ void D10ApMachine::runNetworkPollLoop() {
 void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
     Arm64VcpuState cpu{};
     cpu.cpuId = cpuIdx;
+    cpu.mpidrEl1 = 0x80000000ULL | static_cast<uint64_t>(cpuIdx);
 
     if (cpuIdx == 0) {
         std::lock_guard<std::mutex> lock(stateMutex_);
@@ -1548,6 +1556,7 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
             cpu.sp = kGuestDramBase + 0x00700000ULL;
             cpu.spEl0 = cpu.sp;
         }
+        cpu.mpidrEl1 = 0x80000000ULL | (loadedKernel_.bootCpuReg & 0x00FFFFFFULL);
     } else {
         cpu.halted = true;
     }
@@ -1692,14 +1701,51 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
 
     // 1. BR / BLR / RET
     if ((insn & 0xFF9FFC1FU) == 0xD61F0000U || (insn & 0xFFFFFC1FU) == 0xD65F0000U) {
-        const uint32_t op = (insn >> 21) & 0x3U;
+        const bool isRet = (insn & 0xFFFFFC1FU) == 0xD65F0000U;
+        const uint32_t op = isRet ? 2U : ((insn >> 21) & 0x3U);
         const uint32_t rn = (insn >> 5) & 0x1FU;
         const uint64_t target = readReg(rn);
         if (op == 1U) cpu.x[30] = nextPc;
         if (target == 0ULL) {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            haltReason_ = "Branch to 0x0";
-            lastError_ = haltReason_;
+            const char* branchKind = isRet ? "RET" : (op == 1U ? "BLR" : "BR");
+            char buf[512];
+            const bool fromEarlyTrap = cpu.inEarlyTrapDispatch ||
+                                       !cpu.lastTrapPanic.empty() ||
+                                       !cpu.lastTrapMsg.empty();
+            if (fromEarlyTrap) {
+                if (!cpu.lastTrapPanic.empty()) {
+                    std::snprintf(buf, sizeof(buf),
+                                  "XNU Early Panic (Clean Halt): %s | %s X%u -> 0x0 tại PC=0x%016llx (TrapPC=0x%016llx)",
+                                  cpu.lastTrapPanic.c_str(),
+                                  branchKind, rn,
+                                  static_cast<unsigned long long>(cpu.pc),
+                                  static_cast<unsigned long long>(cpu.lastTrapPc));
+                } else {
+                    std::snprintf(buf, sizeof(buf),
+                                  "XNU Early Trap [%s] (Clean Halt) | %s X%u -> 0x0 tại PC=0x%016llx (TrapPC=0x%016llx)",
+                                  cpu.lastTrapMsg.c_str(),
+                                  branchKind, rn,
+                                  static_cast<unsigned long long>(cpu.pc),
+                                  static_cast<unsigned long long>(cpu.lastTrapPc));
+                }
+            } else {
+                std::snprintf(buf, sizeof(buf),
+                              "Null %s X%u -> 0x0 tại PC=0x%016llx (LR=0x%016llx ESR=0x%llx)",
+                              branchKind, rn,
+                              static_cast<unsigned long long>(cpu.pc),
+                              static_cast<unsigned long long>(cpu.x[30]),
+                              static_cast<unsigned long long>(cpu.esrEl1));
+            }
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                haltReason_ = buf;
+                lastError_ = buf;
+                unhandledOpcode_ = insn;
+                unhandledOpcodePc_ = cpu.pc;
+            }
+            const std::string logLine = std::string(fromEarlyTrap ? "[CPU0 CLEAN HALT] " : "[CPU0 HALT] ") + buf;
+            DualLogger::instance().log(LogStream::UartKernel, logLine);
+            DualLogger::instance().flush();
             outFatalStop = true;
             return false;
         }
@@ -1713,6 +1759,7 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         cpu.daif = static_cast<uint32_t>(cpu.spsrEl1 & 0x000003C0ULL);
         cpu.spSel = static_cast<uint32_t>(cpu.spsrEl1 & 1ULL);
         cpu.exclusiveValid = false;
+        cpu.inEarlyTrapDispatch = false;
         cpu.pc = cpu.elrEl1 != 0ULL ? cpu.elrEl1 : nextPc;
         return true;
     }
@@ -1792,7 +1839,7 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         uint64_t val = 0;
         switch (sysEnc) {
             case encodeSysReg(3, 0, 0, 0, 0): val = kGuestMidrEl1; break;          // MIDR_EL1
-            case encodeSysReg(3, 0, 0, 0, 5): val = 0x80000000ULL | cpu.cpuId; break; // MPIDR_EL1 (RES1 bit 31)
+            case encodeSysReg(3, 0, 0, 0, 5): val = cpu.mpidrEl1; break;           // MPIDR_EL1 (matched to DT cpu0 reg)
             case encodeSysReg(3, 0, 0, 4, 0): val = 0x0000000000000101ULL; break;  // ID_AA64PFR0_EL1
             case encodeSysReg(3, 0, 0, 5, 0): val = 0x0000000010305406ULL; break;  // ID_AA64DFR0_EL1
             case encodeSysReg(3, 0, 0, 6, 0): val = 0x0000000000011120ULL; break;  // ID_AA64ISAR0_EL1
@@ -1997,6 +2044,10 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         }
 
         if (cpu.vbarEl1 != 0ULL) {
+            cpu.lastTrapPc = cpu.pc;
+            cpu.lastTrapMsg = msgStr;
+            cpu.lastTrapPanic = panicStr;
+            cpu.inEarlyTrapDispatch = true;
             if (isSvc) {
                 raiseSynchronousException(cpu, 0x15U, imm16, nextPc, 0ULL);
             } else if (isBrk) {

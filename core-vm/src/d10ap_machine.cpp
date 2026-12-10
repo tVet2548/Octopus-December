@@ -16,6 +16,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 
 namespace fs = std::filesystem;
 
@@ -2719,30 +2720,873 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         return true;
     }
 
-    // 12b. AdvSIMD Three Same Bitwise: AND / BIC / ORR (MOV) / ORN / EOR / BSL / BIT / BIF
-    if ((insn & 0x9F20FC00U) == 0x0E201C00U) {
+    auto readVecElem = [&](uint32_t vreg, uint32_t esizeLog2, uint32_t elemIdx) -> uint64_t {
+        const uint32_t ebits = 8U << esizeLog2;
+        const uint32_t bitOff = elemIdx * ebits;
+        const uint64_t word = (bitOff >= 64U) ? cpu.vHi[vreg] : cpu.vLo[vreg];
+        const uint64_t mask = (ebits == 64U) ? ~0ULL : ((1ULL << ebits) - 1ULL);
+        return (word >> (bitOff & 63U)) & mask;
+    };
+    auto writeVecElem = [&](uint32_t vreg, uint32_t esizeLog2, uint32_t elemIdx, uint64_t val) {
+        const uint32_t ebits = 8U << esizeLog2;
+        const uint32_t bitOff = elemIdx * ebits;
+        uint64_t& word = (bitOff >= 64U) ? cpu.vHi[vreg] : cpu.vLo[vreg];
+        const uint64_t mask = (ebits == 64U) ? ~0ULL : ((1ULL << ebits) - 1ULL);
+        const uint32_t sh = bitOff & 63U;
+        word = (word & ~(mask << sh)) | ((val & mask) << sh);
+    };
+
+    // 12a-2. AdvSIMD Shift by Immediate (immh != 0): SSHR, USHR, SSRA, USRA, SRSHR, URSHR, SRI, SHL, SLI, SHRN/2, RSHRN/2, SSHLL/2, USHLL/2
+    if ((insn & 0x9F800400U) == 0x0F000400U && ((insn >> 19) & 0xFU) != 0U) {
+        const bool q = ((insn >> 30) & 1U) != 0U;
+        const uint32_t u = (insn >> 29) & 1U;
+        const uint32_t immh = (insn >> 19) & 0xFU;
+        const uint32_t immb = (insn >> 16) & 0x7U;
+        const uint32_t opcode = (insn >> 11) & 0x1FU;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+
+        const uint32_t topBit = 31U - static_cast<uint32_t>(__builtin_clz(immh));
+        const uint32_t imm7 = (immh << 3) | immb;
+
+        if (topBit <= 3U) {
+            const uint32_t ebits = 8U << topBit;
+            const uint64_t mask = (ebits == 64U) ? ~0ULL : ((1ULL << ebits) - 1ULL);
+            const uint32_t lanes = (q ? 16U : 8U) >> topBit;
+            bool handledShift = true;
+
+            if (u == 0U && (opcode == 0x10U || opcode == 0x11U) && topBit <= 2U) {
+                // SHRN{2} (0x10) / RSHRN{2} (0x11): narrow 2*ebits -> ebits (always 8/4/2 elements into 64 bits)
+                const uint32_t narrowLanes = 8U >> topBit;
+                const uint32_t sh = std::clamp<uint32_t>((2U * ebits) - imm7, 1U, ebits);
+                const uint32_t baseIdx = q ? narrowLanes : 0U;
+                if (!q) {
+                    cpu.vLo[rd] = 0ULL;
+                    cpu.vHi[rd] = 0ULL;
+                } else {
+                    cpu.vHi[rd] = 0ULL;
+                }
+                for (uint32_t i = 0; i < narrowLanes; ++i) {
+                    uint64_t val = readVecElem(rn, topBit + 1U, i);
+                    if (opcode == 0x11U) {
+                        val += (1ULL << (sh - 1U));
+                    }
+                    writeVecElem(rd, topBit, baseIdx + i, (val >> sh) & mask);
+                }
+            } else if ((opcode == 0x14U) && topBit <= 2U) {
+                // SSHLL{2} (u=0) / USHLL{2} (u=1): widen ebits -> 2*ebits
+                const uint32_t wideLanes = 8U >> topBit;
+                const uint32_t sh = imm7 - ebits;
+                const uint32_t srcBase = q ? wideLanes : 0U;
+                const uint64_t wmask = (ebits * 2U == 64U) ? ~0ULL : ((1ULL << (ebits * 2U)) - 1ULL);
+                cpu.vLo[rd] = 0ULL;
+                cpu.vHi[rd] = 0ULL;
+                for (uint32_t i = 0; i < wideLanes; ++i) {
+                    uint64_t v = readVecElem(rn, topBit, srcBase + i);
+                    if (u == 0U) {
+                        v = static_cast<uint64_t>(signExtend(v, static_cast<int>(ebits)));
+                    }
+                    const uint64_t out = (sh >= 64U) ? 0ULL : ((v << sh) & wmask);
+                    writeVecElem(rd, topBit + 1U, i, out);
+                }
+            } else if (opcode == 0x00U || opcode == 0x02U || opcode == 0x04U || opcode == 0x08U || opcode == 0x0AU) {
+                if (!q) {
+                    cpu.vHi[rd] = 0ULL;
+                }
+                for (uint32_t i = 0; i < lanes; ++i) {
+                    const uint64_t raw = readVecElem(rn, topBit, i);
+                    const uint64_t old = readVecElem(rd, topBit, i);
+                    uint64_t res = 0ULL;
+                    if (opcode == 0x0AU) { // SHL (u=0) / SLI (u=1)
+                        const uint32_t sh = imm7 - ebits;
+                        const uint64_t shifted = (sh >= ebits) ? 0ULL : ((raw << sh) & mask);
+                        if (u == 1U) {
+                            const uint64_t keepMask = (sh == 0U) ? 0ULL : ((sh >= 64U) ? ~0ULL : ((1ULL << sh) - 1ULL));
+                            res = (old & keepMask) | shifted;
+                        } else {
+                            res = shifted;
+                        }
+                    } else { // Right shifts: SSHR/USHR (0x00), SSRA/USRA (0x02), SRSHR/URSHR (0x04), SRI (0x08, u=1)
+                        const uint32_t sh = (2U * ebits) - imm7;
+                        uint64_t shifted = 0ULL;
+                        if (u == 0U) {
+                            const int64_t sv = signExtend(raw, static_cast<int>(ebits));
+                            const uint64_t r = (opcode == 0x04U && sh > 0U && sh < 64U) ? (1ULL << (sh - 1U)) : 0ULL;
+                            const int64_t sadj = (sv + static_cast<int64_t>(r));
+                            shifted = (sh >= 64U) ? (sv < 0 ? mask : 0ULL) : (static_cast<uint64_t>(sadj >> sh) & mask);
+                        } else {
+                            const unsigned __int128 base = static_cast<unsigned __int128>(raw) +
+                                ((opcode == 0x04U && sh > 0U && sh < 64U) ? (static_cast<unsigned __int128>(1) << (sh - 1U)) : static_cast<unsigned __int128>(0));
+                            shifted = (sh >= 64U) ? 0ULL : (static_cast<uint64_t>(base >> sh) & mask);
+                        }
+                        if (opcode == 0x02U) { // SSRA / USRA
+                            res = (old + shifted) & mask;
+                        } else if (opcode == 0x08U && u == 1U) { // SRI
+                            const uint64_t keepHiMask = (sh == 0U) ? 0ULL : (mask & ~((sh >= ebits) ? 0ULL : ((1ULL << (ebits - sh)) - 1ULL)));
+                            res = (old & keepHiMask) | shifted;
+                        } else {
+                            res = shifted;
+                        }
+                    }
+                    writeVecElem(rd, topBit, i, res);
+                }
+            } else {
+                handledShift = false;
+            }
+            if (handledShift) {
+                cpu.pc = nextPc;
+                return true;
+            }
+        }
+    }
+
+    // 12b-1. AdvSIMD Across Lanes: SADDLV, UADDLV, SMAXV, UMAXV, SMINV (0x4E31A800), UMINV (0x6E31A801), ADDV, FMAXV, FMINV, FMAXNMV, FMINNMV
+    if ((insn & 0x9F3E0C00U) == 0x0E300800U) {
+        const bool q = ((insn >> 30) & 1U) != 0U;
+        const uint32_t u = (insn >> 29) & 1U;
+        const uint32_t size = (insn >> 22) & 0x3U;
+        const uint32_t opcode = (insn >> 12) & 0x1FU;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+        bool handledAcross = true;
+
+        if (opcode == 0x03U || opcode == 0x0AU || opcode == 0x1AU || (u == 0U && opcode == 0x1BU)) {
+            if (size <= 2U && !(size == 2U && !q)) {
+                const uint32_t ebits = 8U << size;
+                const uint64_t mask = (ebits == 64U) ? ~0ULL : ((1ULL << ebits) - 1ULL);
+                const uint32_t lanes = (q ? 16U : 8U) >> size;
+                uint64_t outVal = 0ULL;
+                if (opcode == 0x03U) { // SADDLV / UADDLV
+                    const uint32_t outBits = ebits * 2U;
+                    const uint64_t outMask = (outBits == 64U) ? ~0ULL : ((1ULL << outBits) - 1ULL);
+                    int64_t ssum = 0;
+                    uint64_t usum = 0;
+                    for (uint32_t i = 0; i < lanes; ++i) {
+                        const uint64_t v = readVecElem(rn, size, i);
+                        ssum += signExtend(v, static_cast<int>(ebits));
+                        usum += v;
+                    }
+                    outVal = (u == 0U ? static_cast<uint64_t>(ssum) : usum) & outMask;
+                } else if (opcode == 0x1BU) { // ADDV
+                    uint64_t sum = 0;
+                    for (uint32_t i = 0; i < lanes; ++i) sum += readVecElem(rn, size, i);
+                    outVal = sum & mask;
+                } else { // SMAXV / UMAXV (0x0A), SMINV / UMINV (0x1A)
+                    const bool isMin = (opcode == 0x1AU);
+                    if (u == 0U) {
+                        int64_t best = signExtend(readVecElem(rn, size, 0U), static_cast<int>(ebits));
+                        for (uint32_t i = 1; i < lanes; ++i) {
+                            const int64_t cur = signExtend(readVecElem(rn, size, i), static_cast<int>(ebits));
+                            best = isMin ? std::min(best, cur) : std::max(best, cur);
+                        }
+                        outVal = static_cast<uint64_t>(best) & mask;
+                    } else {
+                        uint64_t best = readVecElem(rn, size, 0U);
+                        for (uint32_t i = 1; i < lanes; ++i) {
+                            const uint64_t cur = readVecElem(rn, size, i);
+                            best = isMin ? std::min(best, cur) : std::max(best, cur);
+                        }
+                        outVal = best & mask;
+                    }
+                }
+                cpu.vLo[rd] = outVal;
+                cpu.vHi[rd] = 0ULL;
+            } else {
+                handledAcross = false;
+            }
+        } else if (q && (size == 2U) &&
+                   ((u == 1U && opcode == 0x0CU) || (u == 0U && opcode == 0x0FU) ||
+                    (u == 1U && opcode == 0x1CU) || (u == 0U && opcode == 0x1FU))) {
+            // FMAXNMV (u=1,0x0C), FMAXV (u=0,0x0F), FMINNMV (u=1,0x1C), FMINV (u=0,0x1F) on .4S
+            const bool isMin = (opcode == 0x1CU || opcode == 0x1FU);
+            const bool isNm = (opcode == 0x0CU || opcode == 0x1CU);
+            float best = bitsToFloat(static_cast<uint32_t>(readVecElem(rn, 2U, 0U)));
+            for (uint32_t i = 1; i < 4U; ++i) {
+                const float cur = bitsToFloat(static_cast<uint32_t>(readVecElem(rn, 2U, i)));
+                if (isNm) {
+                    best = isMin ? std::fmin(best, cur) : std::fmax(best, cur);
+                } else if (std::isnan(best) || std::isnan(cur)) {
+                    best = std::numeric_limits<float>::quiet_NaN();
+                } else {
+                    best = isMin ? ((cur < best) ? cur : best) : ((cur > best) ? cur : best);
+                }
+            }
+            cpu.vLo[rd] = floatToBits(best);
+            cpu.vHi[rd] = 0ULL;
+        } else {
+            handledAcross = false;
+        }
+        if (handledAcross) {
+            cpu.pc = nextPc;
+            return true;
+        }
+    }
+
+    // 12b-2. AdvSIMD Two-Register Miscellaneous: REV64, REV32, REV16, SADDLP, UADDLP, CLS, CLZ, CNT, NOT, RBIT, UADALP, CMGT/GE/EQ/LE/LT #0, ABS, NEG, XTN/2, SHLL/2, FP 2-reg
+    if ((insn & 0x9F3E0C00U) == 0x0E200800U) {
+        const bool q = ((insn >> 30) & 1U) != 0U;
+        const uint32_t u = (insn >> 29) & 1U;
+        const uint32_t size = (insn >> 22) & 0x3U;
+        const uint32_t opcode = (insn >> 12) & 0x1FU;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+        const uint32_t totalBytes = q ? 16U : 8U;
+        bool handledMisc = true;
+
+        if (opcode == 0x00U || opcode == 0x01U) {
+            // REV64 (u=0,0x00), REV32 (u=1,0x00), REV16 (u=0,0x01)
+            const uint32_t containerBytes = (opcode == 0x01U) ? 2U : (u == 0U ? 8U : 4U);
+            const uint32_t elemBytes = 1U << size;
+            if (elemBytes < containerBytes) {
+                const uint32_t elemsPerCont = containerBytes / elemBytes;
+                const uint32_t totalConts = totalBytes / containerBytes;
+                const uint64_t srcLo = cpu.vLo[rn];
+                const uint64_t srcHi = cpu.vHi[rn];
+                cpu.vLo[rd] = 0ULL;
+                cpu.vHi[rd] = 0ULL;
+                auto readSrc = [&](uint32_t idx) -> uint64_t {
+                    const uint32_t ebits = elemBytes * 8U;
+                    const uint32_t bitOff = idx * ebits;
+                    const uint64_t w = (bitOff >= 64U) ? srcHi : srcLo;
+                    const uint64_t m = (ebits == 64U) ? ~0ULL : ((1ULL << ebits) - 1ULL);
+                    return (w >> (bitOff & 63U)) & m;
+                };
+                for (uint32_t c = 0; c < totalConts; ++c) {
+                    for (uint32_t e = 0; e < elemsPerCont; ++e) {
+                        writeVecElem(rd, size, c * elemsPerCont + e, readSrc(c * elemsPerCont + (elemsPerCont - 1U - e)));
+                    }
+                }
+            } else {
+                handledMisc = false;
+            }
+        } else if (opcode == 0x05U && size == 0U) {
+            if (u == 0U) { // CNT
+                uint64_t lo = 0ULL, hi = 0ULL;
+                for (uint32_t i = 0; i < (q ? 16U : 8U); ++i) {
+                    const uint8_t b = static_cast<uint8_t>(readVecElem(rn, 0U, i));
+                    const uint64_t c = static_cast<uint64_t>(__builtin_popcount(b));
+                    if (i < 8U) lo |= (c << (i * 8U));
+                    else hi |= (c << ((i - 8U) * 8U));
+                }
+                cpu.vLo[rd] = lo;
+                cpu.vHi[rd] = hi;
+            } else { // NOT (MVN)
+                cpu.vLo[rd] = ~cpu.vLo[rn];
+                cpu.vHi[rd] = q ? ~cpu.vHi[rn] : 0ULL;
+            }
+        } else if (opcode == 0x06U && size == 0U && u == 0U) { // RBIT
+            uint64_t lo = 0ULL, hi = 0ULL;
+            for (uint32_t i = 0; i < (q ? 16U : 8U); ++i) {
+                const uint8_t b = static_cast<uint8_t>(readVecElem(rn, 0U, i));
+                uint8_t rb = 0U;
+                for (uint32_t k = 0; k < 8U; ++k) {
+                    if ((b >> k) & 1U) rb |= static_cast<uint8_t>(1U << (7U - k));
+                }
+                if (i < 8U) lo |= (static_cast<uint64_t>(rb) << (i * 8U));
+                else hi |= (static_cast<uint64_t>(rb) << ((i - 8U) * 8U));
+            }
+            cpu.vLo[rd] = lo;
+            cpu.vHi[rd] = hi;
+        } else if (opcode == 0x02U || (opcode == 0x06U && u == 1U)) { // SADDLP / UADDLP / UADALP
+            if (size <= 2U) {
+                const uint32_t srcLanes = totalBytes >> size;
+                const uint32_t outLanes = srcLanes / 2U;
+                const uint32_t inBits = 8U << size;
+                const uint64_t outMask = (inBits * 2U == 64U) ? ~0ULL : ((1ULL << (inBits * 2U)) - 1ULL);
+                const uint64_t srcLo = cpu.vLo[rn], srcHi = cpu.vHi[rn];
+                auto rdSrc = [&](uint32_t idx) -> uint64_t {
+                    const uint32_t bitOff = idx * inBits;
+                    const uint64_t w = (bitOff >= 64U) ? srcHi : srcLo;
+                    const uint64_t m = (1ULL << inBits) - 1ULL;
+                    return (w >> (bitOff & 63U)) & m;
+                };
+                if (!q && opcode != 0x06U) cpu.vHi[rd] = 0ULL;
+                if (opcode == 0x02U) { cpu.vLo[rd] = 0ULL; cpu.vHi[rd] = 0ULL; }
+                for (uint32_t i = 0; i < outLanes; ++i) {
+                    uint64_t sum = 0;
+                    if (u == 0U) {
+                        sum = static_cast<uint64_t>(signExtend(rdSrc(2U * i), static_cast<int>(inBits)) +
+                                                    signExtend(rdSrc(2U * i + 1U), static_cast<int>(inBits)));
+                    } else {
+                        sum = rdSrc(2U * i) + rdSrc(2U * i + 1U);
+                    }
+                    if (opcode == 0x06U) sum += readVecElem(rd, size + 1U, i);
+                    writeVecElem(rd, size + 1U, i, sum & outMask);
+                }
+                if (!q) cpu.vHi[rd] = 0ULL;
+            } else {
+                handledMisc = false;
+            }
+        } else if (opcode == 0x04U && size <= 2U) { // CLS (u=0) / CLZ (u=1)
+            const uint32_t lanes = totalBytes >> size;
+            const uint32_t ebits = 8U << size;
+            const uint64_t mask = (1ULL << ebits) - 1ULL;
+            const uint64_t srcLo = cpu.vLo[rn], srcHi = cpu.vHi[rn];
+            cpu.vLo[rd] = 0ULL;
+            cpu.vHi[rd] = 0ULL;
+            for (uint32_t i = 0; i < lanes; ++i) {
+                const uint32_t bitOff = i * ebits;
+                const uint64_t v = (((bitOff >= 64U) ? srcHi : srcLo) >> (bitOff & 63U)) & mask;
+                uint32_t c = 0U;
+                if (u == 1U) {
+                    c = (v == 0ULL) ? ebits : (static_cast<uint32_t>(__builtin_clzll(v)) - (64U - ebits));
+                } else {
+                    const bool signBit = ((v >> (ebits - 1U)) & 1ULL) != 0ULL;
+                    const uint64_t folded = (signBit ? (~v) : v) & ((1ULL << (ebits - 1U)) - 1ULL);
+                    c = (folded == 0ULL) ? (ebits - 1U) : (static_cast<uint32_t>(__builtin_clzll(folded)) - (65U - ebits));
+                }
+                writeVecElem(rd, size, i, c);
+            }
+        } else if (opcode == 0x08U || opcode == 0x09U || (u == 0U && opcode == 0x0AU) || opcode == 0x0BU) {
+            // CMGT#0(u=0,08), CMGE#0(u=1,08), CMEQ#0(u=0,09), CMLE#0(u=1,09), CMLT#0(u=0,0A), ABS(u=0,0B), NEG(u=1,0B)
+            const uint32_t lanes = totalBytes >> size;
+            const uint32_t ebits = 8U << size;
+            const uint64_t mask = (ebits == 64U) ? ~0ULL : ((1ULL << ebits) - 1ULL);
+            const uint64_t srcLo = cpu.vLo[rn], srcHi = cpu.vHi[rn];
+            cpu.vLo[rd] = 0ULL;
+            cpu.vHi[rd] = 0ULL;
+            for (uint32_t i = 0; i < lanes; ++i) {
+                const uint32_t bitOff = i * ebits;
+                const uint64_t raw = (((bitOff >= 64U) ? srcHi : srcLo) >> (bitOff & 63U)) & mask;
+                const int64_t sv = signExtend(raw, static_cast<int>(ebits));
+                uint64_t out = 0ULL;
+                if (opcode == 0x08U) out = ((u == 0U) ? (sv > 0) : (sv >= 0)) ? mask : 0ULL;
+                else if (opcode == 0x09U) out = ((u == 0U) ? (sv == 0) : (sv <= 0)) ? mask : 0ULL;
+                else if (opcode == 0x0AU) out = (sv < 0) ? mask : 0ULL;
+                else out = (u == 0U) ? static_cast<uint64_t>(sv < 0 ? -sv : sv) : static_cast<uint64_t>(-sv);
+                writeVecElem(rd, size, i, out & mask);
+            }
+        } else if ((opcode == 0x12U || opcode == 0x16U) && u == 0U && size <= 2U) {
+            if (opcode == 0x12U) { // XTN / XTN2
+                const uint32_t ebits = 8U << size;
+                const uint64_t mask = (1ULL << ebits) - 1ULL;
+                const uint32_t nlanes = 8U >> size;
+                const uint32_t dstBase = q ? nlanes : 0U;
+                const uint64_t srcLo = cpu.vLo[rn], srcHi = cpu.vHi[rn];
+                if (!q) { cpu.vLo[rd] = 0ULL; cpu.vHi[rd] = 0ULL; }
+                for (uint32_t i = 0; i < nlanes; ++i) {
+                    const uint32_t bitOff = i * (ebits * 2U);
+                    const uint64_t w = (bitOff >= 64U) ? srcHi : srcLo;
+                    const uint64_t val = (w >> (bitOff & 63U)) & mask;
+                    writeVecElem(rd, size, dstBase + i, val);
+                }
+            } else { // SHLL / SHLL2
+                const uint32_t ebits = 8U << size;
+                const uint64_t smask = (1ULL << ebits) - 1ULL;
+                const uint32_t wlanes = 8U >> size;
+                const uint32_t srcBase = q ? wlanes : 0U;
+                const uint64_t srcLo = cpu.vLo[rn], srcHi = cpu.vHi[rn];
+                cpu.vLo[rd] = 0ULL;
+                cpu.vHi[rd] = 0ULL;
+                for (uint32_t i = 0; i < wlanes; ++i) {
+                    const uint32_t bitOff = (srcBase + i) * ebits;
+                    const uint64_t v = (((bitOff >= 64U) ? srcHi : srcLo) >> (bitOff & 63U)) & smask;
+                    writeVecElem(rd, size + 1U, i, v << ebits);
+                }
+            }
+        } else if (opcode == 0x0FU && (size & 2U) != 0U) { // FABS / FNEG vector
+            const uint32_t sz = size & 1U;
+            if (sz == 0U) {
+                const uint32_t lanes = q ? 4U : 2U;
+                const uint64_t sLo = cpu.vLo[rn], sHi = cpu.vHi[rn];
+                cpu.vLo[rd] = 0ULL; cpu.vHi[rd] = 0ULL;
+                for (uint32_t i = 0; i < lanes; ++i) {
+                    const uint32_t bits = static_cast<uint32_t>(((i >= 2U ? sHi : sLo) >> ((i & 1U) * 32U)) & 0xFFFFFFFFULL);
+                    const float f = bitsToFloat(bits);
+                    writeVecElem(rd, 2U, i, floatToBits(u == 0U ? std::fabs(f) : -f));
+                }
+            } else if (q) {
+                const double d0 = bitsToDouble(cpu.vLo[rn]);
+                const double d1 = bitsToDouble(cpu.vHi[rn]);
+                cpu.vLo[rd] = doubleToBits(u == 0U ? std::fabs(d0) : -d0);
+                cpu.vHi[rd] = doubleToBits(u == 0U ? std::fabs(d1) : -d1);
+            } else {
+                handledMisc = false;
+            }
+        } else {
+            handledMisc = false;
+        }
+        if (handledMisc) {
+            cpu.pc = nextPc;
+            return true;
+        }
+    }
+
+    // 12b-3. AdvSIMD Three Same: Bitwise (AND/BIC/ORR/ORN/EOR/BSL/BIT/BIF), Integer Arith/Cmp/Pairwise (ADD/SUB/ADDP/CMEQ/CMTST/CMGT/CMHI/CMGE/CMHS/MUL/SMAX/UMAX/SMIN/UMIN/...), & Vector FP
+    if ((insn & 0x9F200400U) == 0x0E200400U) {
         const bool q = ((insn >> 30) & 1U) != 0U;
         const uint32_t u = (insn >> 29) & 1U;
         const uint32_t size = (insn >> 22) & 0x3U;
         const uint32_t rm = (insn >> 16) & 0x1FU;
+        const uint32_t opcode = (insn >> 11) & 0x1FU;
         const uint32_t rn = (insn >> 5) & 0x1FU;
         const uint32_t rd = insn & 0x1FU;
-        auto bitwiseVec = [&](uint64_t a, uint64_t b, uint64_t d) -> uint64_t {
-            if (u == 0U) {
-                if (size == 0U) return a & b;       // AND
-                if (size == 1U) return a & ~b;      // BIC
-                if (size == 2U) return a | b;       // ORR (MOV Vd, Vn)
-                return a | ~b;                      // ORN
+
+        if (opcode == 0x03U) {
+            auto bitwiseVec = [&](uint64_t a, uint64_t b, uint64_t d) -> uint64_t {
+                if (u == 0U) {
+                    if (size == 0U) return a & b;          // AND
+                    if (size == 1U) return a & ~b;         // BIC
+                    if (size == 2U) return a | b;          // ORR (MOV Vd, Vn)
+                    return a | ~b;                         // ORN
+                }
+                if (size == 0U) return a ^ b;              // EOR
+                if (size == 1U) return (a & d) | (b & ~d); // BSL
+                if (size == 2U) return d ^ ((a ^ d) & b);  // BIT
+                return d ^ ((a ^ d) & ~b);                 // BIF
+            };
+            cpu.vLo[rd] = bitwiseVec(cpu.vLo[rn], cpu.vLo[rm], cpu.vLo[rd]);
+            cpu.vHi[rd] = q ? bitwiseVec(cpu.vHi[rn], cpu.vHi[rm], cpu.vHi[rd]) : 0ULL;
+            cpu.pc = nextPc;
+            return true;
+        }
+
+        if (opcode <= 0x17U) {
+            const uint32_t totalBytes = q ? 16U : 8U;
+            const uint32_t lanes = totalBytes >> size;
+            const uint32_t ebits = 8U << size;
+            const uint64_t mask = (ebits == 64U) ? ~0ULL : ((1ULL << ebits) - 1ULL);
+            const uint64_t aLo = cpu.vLo[rn], aHi = cpu.vHi[rn];
+            const uint64_t bLo = cpu.vLo[rm], bHi = cpu.vHi[rm];
+            const uint64_t dLo = cpu.vLo[rd], dHi = cpu.vHi[rd];
+            auto rdVal = [&](uint64_t lo, uint64_t hi, uint32_t idx) -> uint64_t {
+                const uint32_t bitOff = idx * ebits;
+                const uint64_t w = (bitOff >= 64U) ? hi : lo;
+                return (w >> (bitOff & 63U)) & mask;
+            };
+            bool handled3 = true;
+            cpu.vLo[rd] = 0ULL;
+            cpu.vHi[rd] = 0ULL;
+
+            if (opcode == 0x14U || opcode == 0x15U || (opcode == 0x17U && u == 0U)) {
+                // Pairwise: SMAXP/UMAXP (0x14), SMINP/UMINP (0x15), ADDP (0x17, u=0)
+                const uint32_t half = lanes / 2U;
+                for (uint32_t i = 0; i < lanes; ++i) {
+                    const bool fromM = (i >= half);
+                    const uint32_t pairIdx = fromM ? (i - half) : i;
+                    const uint64_t v0 = rdVal(fromM ? bLo : aLo, fromM ? bHi : aHi, 2U * pairIdx);
+                    const uint64_t v1 = rdVal(fromM ? bLo : aLo, fromM ? bHi : aHi, 2U * pairIdx + 1U);
+                    uint64_t res = 0ULL;
+                    if (opcode == 0x17U) {
+                        res = (v0 + v1) & mask;
+                    } else if (u == 0U) {
+                        const int64_t s0 = signExtend(v0, static_cast<int>(ebits));
+                        const int64_t s1 = signExtend(v1, static_cast<int>(ebits));
+                        res = static_cast<uint64_t>((opcode == 0x14U) ? std::max(s0, s1) : std::min(s0, s1)) & mask;
+                    } else {
+                        res = (opcode == 0x14U) ? std::max(v0, v1) : std::min(v0, v1);
+                    }
+                    writeVecElem(rd, size, i, res);
+                }
+            } else {
+                for (uint32_t i = 0; i < lanes; ++i) {
+                    const uint64_t ua = rdVal(aLo, aHi, i);
+                    const uint64_t ub = rdVal(bLo, bHi, i);
+                    const uint64_t ud = rdVal(dLo, dHi, i);
+                    const int64_t sa = signExtend(ua, static_cast<int>(ebits));
+                    const int64_t sb = signExtend(ub, static_cast<int>(ebits));
+                    uint64_t res = 0ULL;
+                    switch (opcode) {
+                        case 0x00U: // SHADD / UHADD
+                        case 0x02U: { // SRHADD / URHADD
+                            const uint64_t round = (opcode == 0x02U) ? 1ULL : 0ULL;
+                            if (u == 0U) res = static_cast<uint64_t>((static_cast<__int128>(sa) + sb + static_cast<int64_t>(round)) >> 1);
+                            else res = static_cast<uint64_t>((static_cast<unsigned __int128>(ua) + ub + round) >> 1);
+                            break;
+                        }
+                        case 0x01U: // SQADD / UQADD
+                        case 0x05U: { // SQSUB / UQSUB
+                            const bool isSub = (opcode == 0x05U);
+                            if (u == 0U) {
+                                const __int128 loLim = -(static_cast<__int128>(1) << (ebits - 1U));
+                                const __int128 hiLim = (static_cast<__int128>(1) << (ebits - 1U)) - 1;
+                                const __int128 val = isSub ? (static_cast<__int128>(sa) - sb) : (static_cast<__int128>(sa) + sb);
+                                res = static_cast<uint64_t>(std::clamp(val, loLim, hiLim));
+                            } else {
+                                if (isSub) res = (ua >= ub) ? (ua - ub) : 0ULL;
+                                else {
+                                    const unsigned __int128 sum = static_cast<unsigned __int128>(ua) + ub;
+                                    res = (sum > mask) ? mask : static_cast<uint64_t>(sum);
+                                }
+                            }
+                            break;
+                        }
+                        case 0x04U: // SHSUB / UHSUB
+                            if (u == 0U) res = static_cast<uint64_t>((static_cast<__int128>(sa) - sb) >> 1);
+                            else res = static_cast<uint64_t>((static_cast<__int128>(ua) - static_cast<__int128>(ub)) >> 1);
+                            break;
+                        case 0x06U: // CMGT / CMHI
+                            res = ((u == 0U) ? (sa > sb) : (ua > ub)) ? mask : 0ULL;
+                            break;
+                        case 0x07U: // CMGE / CMHS
+                            res = ((u == 0U) ? (sa >= sb) : (ua >= ub)) ? mask : 0ULL;
+                            break;
+                        case 0x08U: { // SSHL / USHL
+                            const int8_t sh = static_cast<int8_t>(ub & 0xFFU);
+                            if (sh >= 0) {
+                                const uint32_t lsh = static_cast<uint32_t>(sh);
+                                res = (lsh >= ebits) ? 0ULL : (ua << lsh);
+                            } else {
+                                const uint32_t rsh = static_cast<uint32_t>(-sh);
+                                if (u == 0U) res = (rsh >= ebits) ? (sa < 0 ? mask : 0ULL) : static_cast<uint64_t>(sa >> rsh);
+                                else res = (rsh >= ebits) ? 0ULL : (ua >> rsh);
+                            }
+                            break;
+                        }
+                        case 0x0CU: // SMAX / UMAX
+                            res = (u == 0U) ? static_cast<uint64_t>(std::max(sa, sb)) : std::max(ua, ub);
+                            break;
+                        case 0x0DU: // SMIN / UMIN
+                            res = (u == 0U) ? static_cast<uint64_t>(std::min(sa, sb)) : std::min(ua, ub);
+                            break;
+                        case 0x0EU: // SABD / UABD
+                            if (u == 0U) res = static_cast<uint64_t>(sa >= sb ? (sa - sb) : (sb - sa));
+                            else res = (ua >= ub) ? (ua - ub) : (ub - ua);
+                            break;
+                        case 0x10U: // ADD / SUB
+                            res = (u == 0U) ? (ua + ub) : (ua - ub);
+                            break;
+                        case 0x11U: // CMTST / CMEQ
+                            res = ((u == 0U) ? ((ua & ub) != 0ULL) : (ua == ub)) ? mask : 0ULL;
+                            break;
+                        case 0x12U: // MLA / MLS
+                            res = (u == 0U) ? (ud + ua * ub) : (ud - ua * ub);
+                            break;
+                        case 0x13U: // MUL / PMUL
+                            if (u == 0U) {
+                                res = ua * ub;
+                            } else if (size == 0U) {
+                                uint64_t p = 0ULL;
+                                for (uint32_t k = 0; k < 8U; ++k) {
+                                    if ((ub >> k) & 1ULL) p ^= (ua << k);
+                                }
+                                res = p & 0xFFULL;
+                            } else {
+                                handled3 = false;
+                            }
+                            break;
+                        default:
+                            handled3 = false;
+                            break;
+                    }
+                    if (!handled3) break;
+                    writeVecElem(rd, size, i, res & mask);
+                }
             }
-            if (size == 0U) return a ^ b;           // EOR
-            if (size == 1U) return (a & d) | (b & ~d); // BSL
-            if (size == 2U) return d ^ ((a ^ d) & b);  // BIT
-            return d ^ ((a ^ d) & ~b);              // BIF
-        };
-        cpu.vLo[rd] = bitwiseVec(cpu.vLo[rn], cpu.vLo[rm], cpu.vLo[rd]);
-        cpu.vHi[rd] = q ? bitwiseVec(cpu.vHi[rn], cpu.vHi[rm], cpu.vHi[rd]) : 0ULL;
+            if (handled3) {
+                cpu.pc = nextPc;
+                return true;
+            }
+        } else {
+            // Vector Floating-Point 3-Same (.2S, .4S, .2D)
+            const uint32_t b23 = (size >> 1) & 1U;
+            const uint32_t sz = size & 1U;
+            if (!(sz == 1U && !q)) {
+                const uint32_t lanes = (sz == 1U) ? 2U : (q ? 4U : 2U);
+                const uint64_t aLo = cpu.vLo[rn], aHi = cpu.vHi[rn];
+                const uint64_t bLo = cpu.vLo[rm], bHi = cpu.vHi[rm];
+                const uint64_t dLo = cpu.vLo[rd], dHi = cpu.vHi[rd];
+                bool handledFp3 = true;
+                cpu.vLo[rd] = 0ULL;
+                cpu.vHi[rd] = 0ULL;
+                for (uint32_t i = 0; i < lanes; ++i) {
+                    const uint32_t eLog = (sz == 1U) ? 3U : 2U;
+                    const uint32_t ebits = 8U << eLog;
+                    const uint64_t emask = (ebits == 64U) ? ~0ULL : 0xFFFFFFFFULL;
+                    const uint32_t bitOff = i * ebits;
+                    const uint64_t rawA = (((bitOff >= 64U) ? aHi : aLo) >> (bitOff & 63U)) & emask;
+                    const uint64_t rawB = (((bitOff >= 64U) ? bHi : bLo) >> (bitOff & 63U)) & emask;
+                    const uint64_t rawD = (((bitOff >= 64U) ? dHi : dLo) >> (bitOff & 63U)) & emask;
+                    const double a = (sz == 1U) ? bitsToDouble(rawA) : static_cast<double>(bitsToFloat(static_cast<uint32_t>(rawA)));
+                    const double b = (sz == 1U) ? bitsToDouble(rawB) : static_cast<double>(bitsToFloat(static_cast<uint32_t>(rawB)));
+                    const double d = (sz == 1U) ? bitsToDouble(rawD) : static_cast<double>(bitsToFloat(static_cast<uint32_t>(rawD)));
+                    double r = 0.0;
+                    bool cmpMask = false;
+                    bool isCmp = false;
+                    if (u == 0U && b23 == 0U && opcode == 0x1BU) r = a + b;      // FADD
+                    else if (u == 0U && b23 == 1U && opcode == 0x1BU) r = a - b; // FSUB
+                    else if (u == 1U && b23 == 1U && opcode == 0x1BU) r = a * b; // FMUL
+                    else if (u == 1U && b23 == 0U && opcode == 0x1FU) r = a / b; // FDIV
+                    else if (u == 0U && b23 == 0U && opcode == 0x19U) r = d + a * b; // FMLA
+                    else if (u == 0U && b23 == 1U && opcode == 0x19U) r = d - a * b; // FMLS
+                    else if (u == 0U && b23 == 0U && opcode == 0x1EU) r = (a > b) ? a : b; // FMAX
+                    else if (u == 0U && b23 == 1U && opcode == 0x1EU) r = (a < b) ? a : b; // FMIN
+                    else if (u == 0U && b23 == 0U && opcode == 0x1DU) { isCmp = true; cmpMask = (a == b); } // FCMEQ
+                    else if (u == 1U && b23 == 0U && opcode == 0x1CU) { isCmp = true; cmpMask = (a >= b); } // FCMGE
+                    else if (u == 1U && b23 == 1U && opcode == 0x1CU) { isCmp = true; cmpMask = (a > b); }  // FCMGT
+                    else { handledFp3 = false; break; }
+                    uint64_t outBits = isCmp ? (cmpMask ? emask : 0ULL)
+                        : ((sz == 1U) ? doubleToBits(r) : floatToBits(static_cast<float>(r)));
+                    writeVecElem(rd, eLog, i, outBits);
+                }
+                if (handledFp3) {
+                    cpu.pc = nextPc;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 12b-4. AdvSIMD Permute: UZP1(1), TRN1(2), ZIP1(3), UZP2(5), TRN2(6), ZIP2(7)
+    if ((insn & 0xBF208C00U) == 0x0E000800U) {
+        const bool q = ((insn >> 30) & 1U) != 0U;
+        const uint32_t size = (insn >> 22) & 0x3U;
+        const uint32_t rm = (insn >> 16) & 0x1FU;
+        const uint32_t opcode = (insn >> 12) & 0x7U;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+        const uint32_t lanes = (q ? 16U : 8U) >> size;
+        if (opcode >= 1U && opcode <= 7U && opcode != 4U && !(size == 3U && !q)) {
+            const uint64_t aLo = cpu.vLo[rn], aHi = cpu.vHi[rn];
+            const uint64_t bLo = cpu.vLo[rm], bHi = cpu.vHi[rm];
+            const uint32_t ebits = 8U << size;
+            const uint64_t emask = (ebits == 64U) ? ~0ULL : ((1ULL << ebits) - 1ULL);
+            auto rdIn = [&](bool fromM, uint32_t idx) -> uint64_t {
+                const uint32_t bitOff = idx * ebits;
+                const uint64_t w = fromM ? ((bitOff >= 64U) ? bHi : bLo) : ((bitOff >= 64U) ? aHi : aLo);
+                return (w >> (bitOff & 63U)) & emask;
+            };
+            cpu.vLo[rd] = 0ULL;
+            cpu.vHi[rd] = 0ULL;
+            const uint32_t part = (opcode >= 4U) ? 1U : 0U;
+            const uint32_t kind = opcode & 3U; // 1=UZP, 2=TRN, 3=ZIP
+            for (uint32_t i = 0; i < lanes; ++i) {
+                uint64_t val = 0ULL;
+                if (kind == 1U) { // UZP1 / UZP2
+                    const uint32_t srcIdx = 2U * i + part;
+                    val = (srcIdx < lanes) ? rdIn(false, srcIdx) : rdIn(true, srcIdx - lanes);
+                } else if (kind == 2U) { // TRN1 / TRN2
+                    const uint32_t idx = (i & ~1U) + part;
+                    val = rdIn((i & 1U) != 0U, idx);
+                } else { // ZIP1 / ZIP2
+                    const uint32_t base = part * (lanes / 2U);
+                    val = rdIn((i & 1U) != 0U, base + (i >> 1));
+                }
+                writeVecElem(rd, size, i, val);
+            }
+            cpu.pc = nextPc;
+            return true;
+        }
+    }
+
+    // 12b-5. AdvSIMD EXT (0x2E000000) & Table Lookup TBL / TBX (0x0E000000)
+    if ((insn & 0xBFE08400U) == 0x2E000000U) { // EXT
+        const bool q = ((insn >> 30) & 1U) != 0U;
+        const uint32_t rm = (insn >> 16) & 0x1FU;
+        const uint32_t imm4 = (insn >> 11) & 0xFU;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+        const uint32_t bytes = q ? 16U : 8U;
+        const uint32_t shiftByte = q ? imm4 : (imm4 & 7U);
+        std::array<uint8_t, 32> concat{};
+        for (uint32_t i = 0; i < bytes; ++i) {
+            concat[i] = static_cast<uint8_t>(readVecElem(rn, 0U, i));
+            concat[bytes + i] = static_cast<uint8_t>(readVecElem(rm, 0U, i));
+        }
+        cpu.vLo[rd] = 0ULL;
+        cpu.vHi[rd] = 0ULL;
+        for (uint32_t i = 0; i < bytes; ++i) {
+            writeVecElem(rd, 0U, i, concat[shiftByte + i]);
+        }
         cpu.pc = nextPc;
         return true;
+    }
+    if ((insn & 0xBFE08C00U) == 0x0E000000U) { // TBL / TBX
+        const bool q = ((insn >> 30) & 1U) != 0U;
+        const uint32_t rm = (insn >> 16) & 0x1FU;
+        const uint32_t len = ((insn >> 13) & 0x3U) + 1U;
+        const bool isTbx = ((insn >> 12) & 1U) != 0U;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+        std::array<uint8_t, 64> table{};
+        for (uint32_t t = 0; t < len; ++t) {
+            const uint32_t reg = (rn + t) & 31U;
+            for (uint32_t b = 0; b < 16U; ++b) {
+                table[t * 16U + b] = static_cast<uint8_t>(readVecElem(reg, 0U, b));
+            }
+        }
+        const uint32_t bytes = q ? 16U : 8U;
+        std::array<uint8_t, 16> idxBytes{};
+        for (uint32_t i = 0; i < bytes; ++i) idxBytes[i] = static_cast<uint8_t>(readVecElem(rm, 0U, i));
+        const uint64_t origLo = cpu.vLo[rd], origHi = cpu.vHi[rd];
+        cpu.vLo[rd] = 0ULL;
+        cpu.vHi[rd] = 0ULL;
+        for (uint32_t i = 0; i < bytes; ++i) {
+            const uint8_t idx = idxBytes[i];
+            uint8_t outByte = 0U;
+            if (idx < len * 16U) {
+                outByte = table[idx];
+            } else if (isTbx) {
+                const uint64_t w = (i >= 8U) ? origHi : origLo;
+                outByte = static_cast<uint8_t>((w >> ((i & 7U) * 8U)) & 0xFFULL);
+            }
+            writeVecElem(rd, 0U, i, outByte);
+        }
+        cpu.pc = nextPc;
+        return true;
+    }
+
+    // 12b-6. AdvSIMD Load/Store Multiple Structures (LD1..LD4 / ST1..ST4) & LD1R Replicate
+    if ((insn & 0xBFA00000U) == 0x0C000000U || (insn & 0xBF800000U) == 0x0C800000U) {
+        const bool q = ((insn >> 30) & 1U) != 0U;
+        const bool postIdx = ((insn >> 23) & 1U) != 0U;
+        const bool isLoad = ((insn >> 22) & 1U) != 0U;
+        const uint32_t rm = (insn >> 16) & 0x1FU;
+        const uint32_t opcode = (insn >> 12) & 0xFU;
+        const uint32_t size = (insn >> 10) & 0x3U;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rt = insn & 0x1FU;
+
+        uint32_t selem = 0U;
+        uint32_t rpt = 0U;
+        switch (opcode) {
+            case 0x7U: selem = 1U; rpt = 1U; break; // LD1/ST1 (1 reg)
+            case 0xAU: selem = 1U; rpt = 2U; break; // LD1/ST1 (2 regs)
+            case 0x6U: selem = 1U; rpt = 3U; break; // LD1/ST1 (3 regs)
+            case 0x2U: selem = 1U; rpt = 4U; break; // LD1/ST1 (4 regs)
+            case 0x8U: selem = 2U; rpt = 1U; break; // LD2/ST2
+            case 0x4U: selem = 3U; rpt = 1U; break; // LD3/ST3
+            case 0x0U: selem = 4U; rpt = 1U; break; // LD4/ST4
+            default: break;
+        }
+        if (selem > 0U && !(size == 3U && !q)) {
+            const uint32_t regBytes = q ? 16U : 8U;
+            const uint32_t ebytes = 1U << size;
+            const uint32_t elems = regBytes / ebytes;
+            const uint64_t baseAddr = readReg(rn, true);
+            uint64_t offs = 0ULL;
+            if (selem == 1U) {
+                for (uint32_t r = 0; r < rpt; ++r) {
+                    const uint32_t vreg = (rt + r) & 31U;
+                    if (isLoad) {
+                        if (q) readPhysical128(baseAddr + offs, cpu.vLo[vreg], cpu.vHi[vreg], &cpu);
+                        else { cpu.vLo[vreg] = readPhysical(baseAddr + offs, 8, &cpu); cpu.vHi[vreg] = 0ULL; }
+                    } else {
+                        if (q) writePhysical128(baseAddr + offs, cpu.vLo[vreg], cpu.vHi[vreg], &cpu);
+                        else writePhysical(baseAddr + offs, cpu.vLo[vreg], 8, &cpu);
+                    }
+                    offs += regBytes;
+                }
+            } else {
+                if (isLoad) {
+                    for (uint32_t s = 0; s < selem; ++s) {
+                        const uint32_t vreg = (rt + s) & 31U;
+                        cpu.vLo[vreg] = 0ULL;
+                        cpu.vHi[vreg] = 0ULL;
+                    }
+                }
+                for (uint32_t e = 0; e < elems; ++e) {
+                    for (uint32_t s = 0; s < selem; ++s) {
+                        const uint32_t vreg = (rt + s) & 31U;
+                        if (isLoad) {
+                            writeVecElem(vreg, size, e, readPhysical(baseAddr + offs, static_cast<uint8_t>(ebytes), &cpu));
+                        } else {
+                            writePhysical(baseAddr + offs, readVecElem(vreg, size, e), static_cast<uint8_t>(ebytes), &cpu);
+                        }
+                        offs += ebytes;
+                    }
+                }
+            }
+            if (postIdx) {
+                const uint64_t wbInc = (rm == 31U) ? offs : readReg(rm);
+                writeReg(rn, baseAddr + wbInc, true);
+            }
+            cpu.pc = nextPc;
+            return true;
+        }
+    }
+    if ((insn & 0xBFC0E000U) == 0x0D40C000U || (insn & 0xBFC0E000U) == 0x0DC0C000U) { // LD1R replicate
+        const bool q = ((insn >> 30) & 1U) != 0U;
+        const bool postIdx = ((insn >> 23) & 1U) != 0U;
+        const uint32_t rm = (insn >> 16) & 0x1FU;
+        const uint32_t selem = ((insn >> 12) & 1U) + ((((insn >> 21) & 1U) != 0U) ? 2U : 0U) + 1U;
+        const uint32_t size = (insn >> 10) & 0x3U;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rt = insn & 0x1FU;
+        const uint32_t ebytes = 1U << size;
+        const uint32_t elems = (q ? 16U : 8U) / ebytes;
+        const uint64_t baseAddr = readReg(rn, true);
+        for (uint32_t s = 0; s < selem; ++s) {
+            const uint32_t vreg = (rt + s) & 31U;
+            const uint64_t val = readPhysical(baseAddr + static_cast<uint64_t>(s) * ebytes, static_cast<uint8_t>(ebytes), &cpu);
+            cpu.vLo[vreg] = 0ULL;
+            cpu.vHi[vreg] = 0ULL;
+            for (uint32_t e = 0; e < elems; ++e) writeVecElem(vreg, size, e, val);
+        }
+        if (postIdx) {
+            const uint64_t wbInc = (rm == 31U) ? (static_cast<uint64_t>(selem) * ebytes) : readReg(rm);
+            writeReg(rn, baseAddr + wbInc, true);
+        }
+        cpu.pc = nextPc;
+        return true;
+    }
+
+    // 12b-7. AdvSIMD Scalar-register operations (top byte 0x5E/0x7E): DUP scalar, ADDP Dd, Vn.2D, Scalar Two-reg & Three-same
+    if ((insn & 0xDF000000U) == 0x5E000000U) {
+        const uint32_t u = (insn >> 29) & 1U;
+        const uint32_t size = (insn >> 22) & 0x3U;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+        if (u == 0U && (insn & 0xFFE0FC00U) == 0x5E000400U) { // DUP scalar Rd, Vn.T[idx]
+            const uint32_t imm5 = (insn >> 16) & 0x1FU;
+            if (imm5 != 0U) {
+                const uint32_t esizeLog2 = static_cast<uint32_t>(__builtin_ctz(imm5));
+                if (esizeLog2 <= 3U) {
+                    const uint32_t idx = imm5 >> (esizeLog2 + 1U);
+                    cpu.vLo[rd] = readVecElem(rn, esizeLog2, idx);
+                    cpu.vHi[rd] = 0ULL;
+                    cpu.pc = nextPc;
+                    return true;
+                }
+            }
+        } else if ((insn & 0xFFFFFC00U) == 0x5EF1B800U) { // ADDP Dd, Vn.2D
+            cpu.vLo[rd] = cpu.vLo[rn] + cpu.vHi[rn];
+            cpu.vHi[rd] = 0ULL;
+            cpu.pc = nextPc;
+            return true;
+        } else if ((insn & 0xDF200400U) == 0x5E200400U && size == 3U) { // Scalar 3-same 64-bit: ADD/SUB/CMEQ/CMTST/CMGT/CMHI/CMGE/CMHS/USHL/SSHL
+            const uint32_t rm = (insn >> 16) & 0x1FU;
+            const uint32_t opcode = (insn >> 11) & 0x1FU;
+            const uint64_t a = cpu.vLo[rn], b = cpu.vLo[rm];
+            const int64_t sa = static_cast<int64_t>(a), sb = static_cast<int64_t>(b);
+            bool ok = true;
+            uint64_t res = 0ULL;
+            if (opcode == 0x10U) res = (u == 0U) ? (a + b) : (a - b);
+            else if (opcode == 0x11U) res = ((u == 0U) ? ((a & b) != 0ULL) : (a == b)) ? ~0ULL : 0ULL;
+            else if (opcode == 0x06U) res = ((u == 0U) ? (sa > sb) : (a > b)) ? ~0ULL : 0ULL;
+            else if (opcode == 0x07U) res = ((u == 0U) ? (sa >= sb) : (a >= b)) ? ~0ULL : 0ULL;
+            else if (opcode == 0x08U) {
+                const int8_t sh = static_cast<int8_t>(b & 0xFFU);
+                if (sh >= 0) res = (sh >= 64) ? 0ULL : (a << sh);
+                else {
+                    const int rsh = -sh;
+                    res = (u == 0U) ? ((rsh >= 64) ? (sa < 0 ? ~0ULL : 0ULL) : static_cast<uint64_t>(sa >> rsh))
+                                    : ((rsh >= 64) ? 0ULL : (a >> rsh));
+                }
+            } else ok = false;
+            if (ok) {
+                cpu.vLo[rd] = res;
+                cpu.vHi[rd] = 0ULL;
+                cpu.pc = nextPc;
+                return true;
+            }
+        } else if ((insn & 0xDF3E0C00U) == 0x5E200800U && size == 3U) { // Scalar 2-reg misc 64-bit: CMEQ/CMGT/CMGE/CMLE/CMLT #0, ABS, NEG
+            const uint32_t opcode = (insn >> 12) & 0x1FU;
+            const int64_t sa = static_cast<int64_t>(cpu.vLo[rn]);
+            bool ok = true;
+            uint64_t res = 0ULL;
+            if (opcode == 0x08U) res = ((u == 0U) ? (sa > 0) : (sa >= 0)) ? ~0ULL : 0ULL;
+            else if (opcode == 0x09U) res = ((u == 0U) ? (sa == 0) : (sa <= 0)) ? ~0ULL : 0ULL;
+            else if (opcode == 0x0AU && u == 0U) res = (sa < 0) ? ~0ULL : 0ULL;
+            else if (opcode == 0x0BU) res = static_cast<uint64_t>((u == 0U) ? (sa < 0 ? -sa : sa) : -sa);
+            else ok = false;
+            if (ok) {
+                cpu.vLo[rd] = res;
+                cpu.vHi[rd] = 0ULL;
+                cpu.pc = nextPc;
+                return true;
+            }
+        }
     }
 
     // 12c. AdvSIMD Copy: DUP (general & element), INS (general & element), UMOV, SMOV
@@ -2761,24 +3605,13 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
                 const uint32_t ebits = ebytes * 8U;
                 const uint32_t idx = imm5 >> (esizeLog2 + 1U);
                 const uint64_t mask = (ebits == 64U) ? ~0ULL : ((1ULL << ebits) - 1ULL);
-                auto readElem = [&](uint32_t vreg, uint32_t elemIdx) -> uint64_t {
-                    const uint32_t bitOff = elemIdx * ebits;
-                    const uint64_t word = (bitOff >= 64U) ? cpu.vHi[vreg] : cpu.vLo[vreg];
-                    return (word >> (bitOff & 63U)) & mask;
-                };
-                auto writeElem = [&](uint32_t vreg, uint32_t elemIdx, uint64_t val) {
-                    const uint32_t bitOff = elemIdx * ebits;
-                    uint64_t& word = (bitOff >= 64U) ? cpu.vHi[vreg] : cpu.vLo[vreg];
-                    const uint32_t sh = bitOff & 63U;
-                    word = (word & ~(mask << sh)) | ((val & mask) << sh);
-                };
 
                 if (op == 0U && imm4 == 0U) { // DUP Vd, Vn.T[idx]
-                    const uint64_t v = readElem(rn, idx);
+                    const uint64_t v = readVecElem(rn, esizeLog2, idx);
                     const uint32_t total = (q ? 16U : 8U) / ebytes;
                     cpu.vLo[rd] = 0ULL;
                     cpu.vHi[rd] = 0ULL;
-                    for (uint32_t i = 0; i < total; ++i) writeElem(rd, i, v);
+                    for (uint32_t i = 0; i < total; ++i) writeVecElem(rd, esizeLog2, i, v);
                     cpu.pc = nextPc;
                     return true;
                 } else if (op == 0U && imm4 == 1U) { // DUP Vd, Rn
@@ -2786,15 +3619,15 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
                     const uint32_t total = (q ? 16U : 8U) / ebytes;
                     cpu.vLo[rd] = 0ULL;
                     cpu.vHi[rd] = 0ULL;
-                    for (uint32_t i = 0; i < total; ++i) writeElem(rd, i, v);
+                    for (uint32_t i = 0; i < total; ++i) writeVecElem(rd, esizeLog2, i, v);
                     cpu.pc = nextPc;
                     return true;
                 } else if (op == 0U && imm4 == 3U) { // INS Vd.T[idx], Rn
-                    writeElem(rd, idx, readReg(rn) & mask);
+                    writeVecElem(rd, esizeLog2, idx, readReg(rn) & mask);
                     cpu.pc = nextPc;
                     return true;
                 } else if (op == 0U && (imm4 == 5U || imm4 == 7U)) { // SMOV / UMOV Rd, Vn.T[idx]
-                    uint64_t v = readElem(rn, idx);
+                    uint64_t v = readVecElem(rn, esizeLog2, idx);
                     if (imm4 == 5U) {
                         v = static_cast<uint64_t>(signExtend(v, static_cast<int>(ebits)));
                         if (!q) v &= 0xFFFFFFFFULL;
@@ -2804,7 +3637,7 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
                     return true;
                 } else if (op == 1U) { // INS Vd.T[idx], Vn.T[srcIdx]
                     const uint32_t srcIdx = imm4 >> esizeLog2;
-                    writeElem(rd, idx, readElem(rn, srcIdx));
+                    writeVecElem(rd, esizeLog2, idx, readVecElem(rn, esizeLog2, srcIdx));
                     cpu.pc = nextPc;
                     return true;
                 }

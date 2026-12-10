@@ -58,6 +58,7 @@ struct LoadedXnuImage {
     uint32_t bootCpuId = 0;
     std::string bootCpuState;
     bool cpu0StatePatched = false;
+    uint32_t dtClearedExternalFlags = 0;
     std::string errorMessage;
 };
 

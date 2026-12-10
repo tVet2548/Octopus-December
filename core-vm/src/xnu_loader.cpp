@@ -224,6 +224,7 @@ struct DeviceTreeSummary {
     uint32_t cpu0Id = 0;
     std::string cpu0State;
     bool cpu0StatePatched = false;
+    uint32_t clearedExternalFlags = 0;
 };
 
 bool looksLikeAsn1Container(const std::vector<uint8_t>& blob) {
@@ -323,7 +324,21 @@ bool parseAppleDtNodeRec(const uint8_t* data, size_t len, size_t& pos, uint32_t 
     return true;
 }
 
-void serializeAppleDtNodeRec(const DtNode& node, std::vector<uint8_t>& out) {
+uint32_t clearExternalFlagsRec(DtNode& node) {
+    uint32_t cleared = 0;
+    for (auto& prop : node.props) {
+        if ((prop.rawLengthFlags & 0x80000000U) != 0U) {
+            prop.rawLengthFlags &= 0x7FFFFFFFU;
+            cleared++;
+        }
+    }
+    for (auto& child : node.children) {
+        cleared += clearExternalFlagsRec(child);
+    }
+    return cleared;
+}
+
+void serializeAppleDtNodeRec(const DtNode& node, std::vector<uint8_t>& out, bool stripExternalFlags = true) {
     auto pushLe32 = [&](uint32_t v) {
         out.push_back(static_cast<uint8_t>(v & 0xFFU));
         out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
@@ -335,8 +350,8 @@ void serializeAppleDtNodeRec(const DtNode& node, std::vector<uint8_t>& out) {
     pushLe32(static_cast<uint32_t>(node.children.size()));
     for (const auto& prop : node.props) {
         out.insert(out.end(), prop.name, prop.name + 32U);
-        const uint32_t lenWord = static_cast<uint32_t>(prop.value.size() & 0x7FFFFFFFU) |
-                                 (prop.rawLengthFlags & 0x80000000U);
+        const uint32_t extFlag = stripExternalFlags ? 0U : (prop.rawLengthFlags & 0x80000000U);
+        const uint32_t lenWord = static_cast<uint32_t>(prop.value.size() & 0x7FFFFFFFU) | extFlag;
         pushLe32(lenWord);
         out.insert(out.end(), prop.value.begin(), prop.value.end());
         const size_t pad = (4ULL - (prop.value.size() & 3ULL)) & 3ULL;
@@ -345,7 +360,7 @@ void serializeAppleDtNodeRec(const DtNode& node, std::vector<uint8_t>& out) {
         }
     }
     for (const auto& child : node.children) {
-        serializeAppleDtNodeRec(child, out);
+        serializeAppleDtNodeRec(child, out, stripExternalFlags);
     }
 }
 
@@ -381,6 +396,17 @@ DeviceTreeSummary inspectAndPrepareAppleDeviceTree(std::vector<uint8_t>& blob, b
 
     out.valid = !out.model.empty() || !out.compatible.empty() || root.props.size() >= 2U;
     if (!out.valid) return out;
+
+    bool modified = false;
+    if (prepareForBoot) {
+        // Real iBoot clears bit 31 (0x80000000 external/placeholder flag) across all DeviceTree
+        // property lengths before booting XNU; XNU SecureDT adds prop->length unmasked!
+        const uint32_t clearedFlags = clearExternalFlagsRec(root);
+        if (clearedFlags > 0U) {
+            out.clearedExternalFlags = clearedFlags;
+            modified = true;
+        }
+    }
 
     // Locate `/cpus` node and inspect / normalize `cpu0` for XNU ml_parse_cpu_topology()
     for (auto& child : root.children) {
@@ -423,7 +449,6 @@ DeviceTreeSummary inspectAndPrepareAppleDeviceTree(std::vector<uint8_t>& blob, b
             }
 
             if (prepareForBoot) {
-                bool modified = false;
                 if (out.cpu0State != "running") {
                     const char kRunning[] = "running";
                     std::vector<uint8_t> runningVal(kRunning, kRunning + sizeof(kRunning)); // includes '\0' (8 bytes)
@@ -441,15 +466,16 @@ DeviceTreeSummary inspectAndPrepareAppleDeviceTree(std::vector<uint8_t>& blob, b
                                    std::vector<uint8_t>(kCpuType, kCpuType + sizeof(kCpuType)));
                     modified = true;
                 }
-                if (modified) {
-                    std::vector<uint8_t> rebuilt;
-                    rebuilt.reserve(blob.size() + 64U);
-                    serializeAppleDtNodeRec(root, rebuilt);
-                    blob = std::move(rebuilt);
-                }
             }
         }
         break;
+    }
+
+    if (prepareForBoot && modified) {
+        std::vector<uint8_t> rebuilt;
+        rebuilt.reserve(blob.size() + 64U);
+        serializeAppleDtNodeRec(root, rebuilt, true);
+        blob = std::move(rebuilt);
     }
 
     return out;
@@ -1093,12 +1119,13 @@ IosSandboxInspection processIosSandboxArtifacts(const std::string& sandboxRoot) 
             std::string fmt, err;
             bool encrypted = false;
             if (decodeAnyPayloadBytes(dtBytes, decoded, fmt, encrypted, err)) {
-                const auto dtSum = inspectAppleDeviceTree(decoded);
+                const auto dtSum = inspectAndPrepareAppleDeviceTree(decoded, true);
                 if (dtSum.valid) {
                     writeFileBytes(fwDir / "devicetree.d10ap.raw", decoded);
                     DualLogger::instance().log(
                         LogStream::UartKernel,
-                        "[PROCESS] Materialized firmware/devicetree.d10ap.raw (model=" + dtSum.model + ")");
+                        "[PROCESS] Materialized firmware/devicetree.d10ap.raw (model=" + dtSum.model +
+                        ", clearedExtFlags=" + std::to_string(dtSum.clearedExternalFlags) + ")");
                 }
             } else {
                 DualLogger::instance().log(LogStream::UartKernel, "[PROCESS] DeviceTree decode skipped: " + err);
@@ -1239,6 +1266,7 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     result.bootCpuId = dtSum.cpu0Id;
                     result.bootCpuState = dtSum.cpu0State;
                     result.cpu0StatePatched = dtSum.cpu0StatePatched;
+                    result.dtClearedExternalFlags = dtSum.clearedExternalFlags;
                 } else if (!dtSum.valid) {
                     DualLogger::instance().log(
                         LogStream::UartKernel,
@@ -1307,9 +1335,47 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     (result.bootArgsPhys >= argsReadBack.physBase) &&
                     (result.bootArgsPhys + sizeof(AppleArm64BootArgs) <= argsReadBack.topOfKernelData);
 
+                // Verify XNU SecureDT unmasked root property walk directly on Guest RAM bytes
+                bool unmaskedRootOk = false;
+                uint32_t unmaskedChild0Props = 0U;
+                const uint8_t* dtMem = guestRam + rbDtOff;
+                const uint32_t dtBytesLen = argsReadBack.deviceTreeLength;
+                if (dtBytesLen >= 8U) {
+                    const uint32_t rootPropCnt = readLe32(dtMem);
+                    const uint32_t rootChildCnt = readLe32(dtMem + 4U);
+                    size_t uPos = 8U;
+                    bool walkOk = (rootPropCnt > 0U);
+                    for (uint32_t pi = 0; pi < rootPropCnt && walkOk; ++pi) {
+                        if (uPos + 36U > dtBytesLen) {
+                            walkOk = false;
+                            break;
+                        }
+                        const uint32_t rawLen = readLe32(dtMem + uPos + 32U);
+                        if ((rawLen & 0x80000000U) != 0U) {
+                            walkOk = false;
+                            break;
+                        }
+                        const size_t aligned = (static_cast<size_t>(rawLen) + 3ULL) & ~3ULL;
+                        if (uPos + 36ULL + aligned > dtBytesLen) {
+                            walkOk = false;
+                            break;
+                        }
+                        uPos += 36ULL + aligned;
+                    }
+                    if (walkOk && rootChildCnt > 0U && uPos + 8U <= dtBytesLen) {
+                        unmaskedChild0Props = readLe32(dtMem + uPos);
+                        unmaskedRootOk = (unmaskedChild0Props > 0U);
+                    } else if (walkOk && rootChildCnt == 0U) {
+                        unmaskedRootOk = true;
+                    }
+                }
+
                 std::ostringstream oss;
                 oss << "ramParse=OK parsedBytes=" << parsePos << "/" << argsReadBack.deviceTreeLength
                     << " inTopOfKernel=" << (inTopBounds ? "YES" : "NO")
+                    << " clearedExtFlags=" << result.dtClearedExternalFlags
+                    << " unmaskedRootWalk=" << (unmaskedRootOk ? "OK" : "FAIL")
+                    << " child0Props=" << unmaskedChild0Props
                     << " rootProps=" << ramRoot.props.size()
                     << " rootChildren=" << ramRoot.children.size();
 
@@ -1358,11 +1424,12 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
     char dtLogBuf[256];
     if (result.hasDeviceTree) {
         std::snprintf(dtLogBuf, sizeof(dtLogBuf),
-                      "DT=%s VA=0x%llx PA=0x%llx len=%u cpus=%u cpu0=%s reg=0x%llx id=%u state=\"%s\"%s",
+                      "DT=%s VA=0x%llx PA=0x%llx len=%u extFlagsCleared=%u cpus=%u cpu0=%s reg=0x%llx id=%u state=\"%s\"%s",
                       result.deviceTreeModel.c_str(),
                       static_cast<unsigned long long>(argsReadBack.deviceTreeP),
                       static_cast<unsigned long long>(dtPhys),
                       argsReadBack.deviceTreeLength,
+                      result.dtClearedExternalFlags,
                       result.cpuNodeCount,
                       result.hasCpu0Node ? "OK" : "MISSING",
                       static_cast<unsigned long long>(result.bootCpuReg),

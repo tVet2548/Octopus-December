@@ -438,6 +438,43 @@ def _parse_adt_node(blob: bytes, pos: int, depth: int = 0) -> Tuple[Dict[str, An
     return {"props": props, "children": children}, pos
 
 
+def normalize_apple_devicetree_flags(blob: bytes) -> Tuple[bytes, int]:
+    """
+    Clears bit 31 (0x80000000 iBoot external/placeholder flag) from all DeviceTree
+    property lengths in place so XNU's unmasked SecureDT walker reads valid child offsets.
+    """
+    buf = bytearray(blob)
+    cleared = 0
+
+    def _walk(pos: int, depth: int) -> int:
+        nonlocal cleared
+        if depth > 32 or pos + 8 > len(buf):
+            raise ValueError("Truncated Apple DeviceTree node header")
+        n_props, n_children = struct.unpack_from("<II", buf, pos)
+        pos += 8
+        if (depth == 0 and n_props == 0) or n_props > 512 or n_children > 512:
+            raise ValueError(f"Invalid Apple DeviceTree node header (props={n_props}, children={n_children})")
+        for _ in range(n_props):
+            if pos + 36 > len(buf):
+                raise ValueError("Truncated DeviceTree property header")
+            raw_len = struct.unpack_from("<I", buf, pos + 32)[0]
+            if raw_len & 0x80000000:
+                struct.pack_into("<I", buf, pos + 32, raw_len & 0x7FFFFFFF)
+                cleared += 1
+            prop_len = raw_len & 0x7FFFFFFF
+            pos += 36
+            padded_len = (prop_len + 3) & ~3
+            if pos + padded_len > len(buf):
+                raise ValueError("Truncated DeviceTree property value")
+            pos += padded_len
+        for _ in range(n_children):
+            pos = _walk(pos, depth + 1)
+        return pos
+
+    _walk(0, 0)
+    return bytes(buf), cleared
+
+
 def _serialize_adt_node(props: List[Tuple[str, bytes]], children: List[bytes]) -> bytes:
     buf = bytearray(struct.pack("<II", len(props), len(children)))
     for k, v in props:
@@ -900,7 +937,9 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
         dt_raw = zf.read(paths["devicetree"])
         dt_im4p = parse_im4p_or_img4(dt_raw)
         dt_payload, dt_format = decompress_im4p_payload(dt_im4p, require_decompression=True)
+        dt_payload, dt_cleared_ext = normalize_apple_devicetree_flags(dt_payload)
         dt_info = parse_apple_devicetree(dt_payload)
+        dt_info["cleared_external_flags"] = dt_cleared_ext
         (firmware_dir / "devicetree.d10ap.raw").write_bytes(dt_payload)
         (firmware_dir / "devicetree.raw").write_bytes(dt_payload)
 
@@ -1045,7 +1084,11 @@ def run_self_test() -> None:
 
         synthetic_kernel = _build_test_arm64_macho_kernel()
         kernel_im4p = build_synthetic_im4p("krnl", "KernelCacheBuilder_release", synthetic_kernel)
-        dt_im4p = build_synthetic_im4p("dtre", "DeviceTree-d10ap", build_synthetic_devicetree())
+        dt_raw_test = bytearray(build_synthetic_devicetree())
+        # Inject iBoot bit-31 external flag on root property #0 to verify normalization
+        root_prop0_len = struct.unpack_from("<I", dt_raw_test, 8 + 32)[0]
+        struct.pack_into("<I", dt_raw_test, 8 + 32, root_prop0_len | 0x80000000)
+        dt_im4p = build_synthetic_im4p("dtre", "DeviceTree-d10ap", bytes(dt_raw_test))
         rd_im4p = build_synthetic_im4p("rdsk", "RamDisk-15G77", b"HFSJ_RAMDISK_PAYLOAD")
         os_dmg_payload = _build_test_udif_zlib_dmg()
 
@@ -1076,6 +1119,9 @@ def run_self_test() -> None:
         assert result["kernel_macho_verification"]["valid_arm64_macho"] is True
         assert result["kernel_patch_report"]["patch_count"] == 1
         assert result["devicetree_verification"]["valid"] is True
+        assert result["devicetree_verification"]["cleared_external_flags"] == 1
+        out_dt_bytes = (sandbox_out / "firmware" / "devicetree.d10ap.raw").read_bytes()
+        assert (struct.unpack_from("<I", out_dt_bytes, 8 + 32)[0] & 0x80000000) == 0
         assert result["devicetree_verification"]["metadata"]["model"] == "iPhone9,1"
         assert result["devicetree_verification"]["cpus_count"] == 1
         assert result["devicetree_verification"]["cpu0_found"] is True

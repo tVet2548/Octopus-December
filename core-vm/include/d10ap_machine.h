@@ -147,6 +147,7 @@ private:
         bool exclusiveValid = false;
         uint64_t exclusiveAddr = 0;
         uint32_t trapLogCount = 0;
+        uint32_t mmuFaultLogCount = 0;
         bool inEarlyTrapDispatch = false;
         uint64_t lastTrapPc = 0;
         std::string lastTrapMsg;
@@ -186,7 +187,23 @@ private:
     void writePhysical(uint64_t addr, uint64_t value, uint8_t sizeBytes, const Arm64VcpuState* cpu = nullptr);
     void readPhysical128(uint64_t addr, uint64_t& outLo, uint64_t& outHi, const Arm64VcpuState* cpu = nullptr);
     void writePhysical128(uint64_t addr, uint64_t lo, uint64_t hi, const Arm64VcpuState* cpu = nullptr);
-    uint64_t translateGuestAddress(uint64_t addr, const Arm64VcpuState* cpu = nullptr) const;
+
+    bool readPhysicalChecked(uint64_t addr, uint8_t sizeBytes, Arm64VcpuState& cpu,
+                             uint64_t& outVal, bool isIfetch, bool& outFaultRaised, bool& outFatalStop);
+    bool writePhysicalChecked(uint64_t addr, uint64_t value, uint8_t sizeBytes, Arm64VcpuState& cpu,
+                              bool& outFaultRaised, bool& outFatalStop);
+    bool readPhysical128Checked(uint64_t addr, uint64_t& outLo, uint64_t& outHi, Arm64VcpuState& cpu,
+                                bool& outFaultRaised, bool& outFatalStop);
+    bool writePhysical128Checked(uint64_t addr, uint64_t lo, uint64_t hi, Arm64VcpuState& cpu,
+                                 bool& outFaultRaised, bool& outFatalStop);
+    void reportTranslationFault(Arm64VcpuState& cpu, uint64_t faultAddr, bool isWrite, bool isIfetch,
+                                uint32_t fsc, bool& outFaultRaised, bool& outFatalStop);
+
+    uint64_t translateGuestAddress(uint64_t addr, const Arm64VcpuState* cpu = nullptr,
+                                   bool* outFault = nullptr, uint32_t* outFsc = nullptr) const;
+    bool walkPageTablesEx(uint64_t va, uint64_t ttbr, uint64_t tsz, uint32_t tgCode,
+                          bool isHighVa, bool epd, bool tbi,
+                          uint64_t& outPa, uint32_t& outFsc) const;
     bool walkPageTables(uint64_t va, uint64_t ttbr, uint64_t tsz, uint32_t tgCode, bool isHighVa, uint64_t& outPa) const;
 
     void handleUartWrite(uint64_t offset, uint32_t value);

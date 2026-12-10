@@ -170,7 +170,7 @@ class MainActivity : AppCompatActivity() {
             manifestFile.exists() && im4pKernelFile.exists() ->
                 "Đã sẵn sàng gói firmware D10AP + Dummy Stubs trong Sandbox."
             else ->
-                "Chưa có IPSW trong Sandbox. Bấm 'Nhập Gói IPSW (.7z.part / .part / .zip)' bên dưới hoặc chạy thử Diagnostic Probe."
+                "Chưa có IPSW trong Sandbox. Bấm 'Nhập Gói IPSW (.7z.part / .zip)' bên dưới hoặc chạy thử Diagnostic Probe."
         }
     }
 

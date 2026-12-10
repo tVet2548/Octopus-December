@@ -9,6 +9,8 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.nio.file.Files
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
@@ -29,6 +31,7 @@ internal data class ParsedPartDescriptor(
 
 object SandboxArchiveImporter {
     private val SPLIT_PART_REGEX = Regex("""^(.+?)\.(?:part_?(\d+)|(\d{3,}))$""", RegexOption.IGNORE_CASE)
+    private val PROGRESS_PCT_REGEX = Regex("""\b(\d{1,3})%""")
     private val SEVEN_Z_MAGIC = byteArrayOf(0x37, 0x7A, 0xBC.toByte(), 0xAF.toByte(), 0x27, 0x1C)
     private const val STREAM_BUFFER_BYTES = 1024 * 1024 // 1 MiB streaming buffer (low RAM usage)
 
@@ -219,7 +222,10 @@ object SandboxArchiveImporter {
                     isSevenZipMagic(magic) -> {
                         formatsUsed.add(if (isSplitGroup) "7z.part" else "7z")
                         val (cnt, bytes) = extractSevenZipFile(
+                            context = context,
                             sevenZSource = assembledFile,
+                            tmpStageParent = tmpDir,
+                            stageIndex = gIdx,
                             canonicalRoot = canonicalRoot,
                             onProgress = onProgress
                         )
@@ -296,6 +302,149 @@ object SandboxArchiveImporter {
     }
 
     private fun extractSevenZipFile(
+        context: Context,
+        sevenZSource: File,
+        tmpStageParent: File,
+        stageIndex: Int,
+        canonicalRoot: File,
+        onProgress: (percent: Int, statusVi: String) -> Unit
+    ): Pair<Int, Long> {
+        val nativeLibDir = context.applicationInfo.nativeLibraryDir
+        val sevenZExec = File(nativeLibDir, "lib7zz_exec.so")
+        if (sevenZExec.exists() && sevenZExec.canExecute()) {
+            return extractSevenZipNative7zz(
+                sevenZExec = sevenZExec,
+                nativeLibDir = nativeLibDir,
+                sevenZSource = sevenZSource,
+                tmpStageParent = tmpStageParent,
+                stageIndex = stageIndex,
+                canonicalRoot = canonicalRoot,
+                onProgress = onProgress
+            )
+        }
+
+        return extractSevenZipCommonsFallback(
+            sevenZSource = sevenZSource,
+            canonicalRoot = canonicalRoot,
+            onProgress = onProgress
+        )
+    }
+
+    private fun extractSevenZipNative7zz(
+        sevenZExec: File,
+        nativeLibDir: String,
+        sevenZSource: File,
+        tmpStageParent: File,
+        stageIndex: Int,
+        canonicalRoot: File,
+        onProgress: (percent: Int, statusVi: String) -> Unit
+    ): Pair<Int, Long> {
+        val stageDir = File(tmpStageParent, "extracted_7z_$stageIndex").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+
+        onProgress(46, "Đang giải nén 7z Native (hỗ trợ LZMA2 + ARM64 BCJ [10])...")
+        val pb = ProcessBuilder(
+            sevenZExec.absolutePath,
+            "x",
+            "-t7z",
+            "-y",
+            "-mmt=2",
+            "-bb1",
+            "-bsp1",
+            "-o${stageDir.absolutePath}",
+            sevenZSource.absolutePath
+        )
+        pb.redirectErrorStream(true)
+        pb.environment()["LD_LIBRARY_PATH"] = nativeLibDir
+
+        val proc = pb.start()
+        val recentLines = ArrayDeque<String>(16)
+        var lastReportedPct = 46
+
+        InputStreamReader(proc.inputStream, Charsets.UTF_8).use { reader ->
+            val tokenBuf = StringBuilder()
+            val charArr = CharArray(512)
+            while (true) {
+                val n = reader.read(charArr)
+                if (n < 0) break
+                for (i in 0 until n) {
+                    val ch = charArr[i]
+                    if (ch == '\r' || ch == '\n') {
+                        val line = tokenBuf.toString().trim()
+                        tokenBuf.setLength(0)
+                        if (line.isNotEmpty()) {
+                            if (recentLines.size >= 14) recentLines.removeFirst()
+                            recentLines.addLast(line)
+                            val pctMatch = PROGRESS_PCT_REGEX.find(line)
+                            if (pctMatch != null) {
+                                val rawPct = (pctMatch.groupValues[1].toIntOrNull() ?: 0).coerceIn(0, 100)
+                                val mapped = (46 + (rawPct * 48) / 100).coerceIn(46, 94)
+                                if (mapped > lastReportedPct) {
+                                    lastReportedPct = mapped
+                                    val detail = line.substringAfter('-', "").trim().ifEmpty { "đang xả dữ liệu" }
+                                    onProgress(mapped, "Đang giải nén 7z ($rawPct%): $detail")
+                                }
+                            } else if (line.startsWith("- ")) {
+                                val entryName = line.removePrefix("- ").trim()
+                                onProgress(lastReportedPct, "Đang giải nén 7z: $entryName")
+                            }
+                        }
+                    } else {
+                        if (tokenBuf.length < 320) tokenBuf.append(ch)
+                    }
+                }
+            }
+            val leftover = tokenBuf.toString().trim()
+            if (leftover.isNotEmpty()) {
+                if (recentLines.size >= 14) recentLines.removeFirst()
+                recentLines.addLast(leftover)
+            }
+        }
+
+        val exitCode = proc.waitFor()
+        if (exitCode != 0) {
+            val diag = recentLines.takeLast(4).joinToString(" | ")
+            error("7zz giải nén thất bại (mã $exitCode): $diag")
+        }
+
+        onProgress(95, "Đang kiểm tra bảo mật Sandbox & chuyển tệp vào ios11_sandbox/...")
+        var count = 0
+        var writtenTotal = 0L
+        val stageCanonical = stageDir.canonicalFile
+
+        stageDir.walkTopDown().forEach { item ->
+            if (item == stageDir) return@forEach
+            if (Files.isSymbolicLink(item.toPath())) {
+                throw SecurityException("Chặn symbolic link trong gói .7z: ${item.name}")
+            }
+            val relFromStage = item.canonicalFile.relativeTo(stageCanonical).path
+            val normalizedRel = normalizeSandboxRelativePath(relFromStage) ?: return@forEach
+            val dest = File(canonicalRoot, normalizedRel).canonicalFile
+            if (!dest.path.startsWith(canonicalRoot.path + File.separator) && dest != canonicalRoot) {
+                throw SecurityException("Chặn ghi ngoài Sandbox: $relFromStage")
+            }
+            if (item.isDirectory) {
+                dest.mkdirs()
+            } else {
+                dest.parentFile?.mkdirs()
+                if (dest.exists()) dest.delete()
+                val fileBytes = item.length()
+                if (!item.renameTo(dest)) {
+                    item.copyTo(dest, overwrite = true)
+                    item.delete()
+                }
+                count++
+                writtenTotal += fileBytes
+            }
+        }
+
+        stageDir.deleteRecursively()
+        return count to writtenTotal
+    }
+
+    private fun extractSevenZipCommonsFallback(
         sevenZSource: File,
         canonicalRoot: File,
         onProgress: (percent: Int, statusVi: String) -> Unit
@@ -304,50 +453,58 @@ object SandboxArchiveImporter {
         var writtenTotal = 0L
         var estimatedUncompressed = 0L
 
-        // Compute total uncompressed size for smooth percentage telemetry
-        SevenZFile.builder().setFile(sevenZSource).get().use { szScan ->
-            var e: SevenZArchiveEntry? = szScan.nextEntry
-            while (e != null) {
-                if (!e.isDirectory && e.size > 0L) {
-                    estimatedUncompressed += e.size
+        try {
+            // Compute total uncompressed size for smooth percentage telemetry
+            SevenZFile.builder().setFile(sevenZSource).get().use { szScan ->
+                var e: SevenZArchiveEntry? = szScan.nextEntry
+                while (e != null) {
+                    if (!e.isDirectory && e.size > 0L) {
+                        estimatedUncompressed += e.size
+                    }
+                    e = szScan.nextEntry
                 }
-                e = szScan.nextEntry
             }
-        }
 
-        val buf = ByteArray(256 * 1024)
-        SevenZFile.builder().setFile(sevenZSource).get().use { sz ->
-            var entry: SevenZArchiveEntry? = sz.nextEntry
-            while (entry != null) {
-                val rel = normalizeSandboxRelativePath(entry.name)
-                if (rel != null) {
-                    val dest = File(canonicalRoot, rel).canonicalFile
-                    if (!dest.path.startsWith(canonicalRoot.path + File.separator) && dest != canonicalRoot) {
-                        throw SecurityException("Chặn ghi ngoài Sandbox: ${entry.name}")
-                    }
-                    if (entry.isDirectory) {
-                        dest.mkdirs()
-                    } else {
-                        dest.parentFile?.mkdirs()
-                        FileOutputStream(dest).use { out ->
-                            while (true) {
-                                val read = sz.read(buf, 0, buf.size)
-                                if (read <= 0) break
-                                out.write(buf, 0, read)
-                                writtenTotal += read
-                                val pct = if (estimatedUncompressed > 0L) {
-                                    (45 + ((writtenTotal * 52L) / estimatedUncompressed)).toInt().coerceIn(45, 97)
-                                } else {
-                                    75
-                                }
-                                onProgress(pct, "Đang giải nén 7z: $rel (${writtenTotal / (1024 * 1024)} MiB)")
-                            }
+            val buf = ByteArray(256 * 1024)
+            SevenZFile.builder().setFile(sevenZSource).get().use { sz ->
+                var entry: SevenZArchiveEntry? = sz.nextEntry
+                while (entry != null) {
+                    val rel = normalizeSandboxRelativePath(entry.name)
+                    if (rel != null) {
+                        val dest = File(canonicalRoot, rel).canonicalFile
+                        if (!dest.path.startsWith(canonicalRoot.path + File.separator) && dest != canonicalRoot) {
+                            throw SecurityException("Chặn ghi ngoài Sandbox: ${entry.name}")
                         }
-                        count++
+                        if (entry.isDirectory) {
+                            dest.mkdirs()
+                        } else {
+                            dest.parentFile?.mkdirs()
+                            FileOutputStream(dest).use { out ->
+                                while (true) {
+                                    val read = sz.read(buf, 0, buf.size)
+                                    if (read <= 0) break
+                                    out.write(buf, 0, read)
+                                    writtenTotal += read
+                                    val pct = if (estimatedUncompressed > 0L) {
+                                        (45 + ((writtenTotal * 52L) / estimatedUncompressed)).toInt().coerceIn(45, 97)
+                                    } else {
+                                        75
+                                    }
+                                    onProgress(pct, "Đang giải nén 7z: $rel (${writtenTotal / (1024 * 1024)} MiB)")
+                                }
+                            }
+                            count++
+                        }
                     }
+                    entry = sz.nextEntry
                 }
-                entry = sz.nextEntry
             }
+        } catch (t: Throwable) {
+            val msg = t.message.orEmpty()
+            if (msg.contains("Unsupported compression method [10]", ignoreCase = true)) {
+                error("Gói .7z dùng bộ lọc ARM64 BCJ [10] và APK thiếu lib7zz_exec.so. Hãy cập nhật bản APK mới nhất hoặc giải nén bằng 7-Zip/ZArchiver.")
+            }
+            throw t
         }
         return count to writtenTotal
     }

@@ -94,7 +94,8 @@ jobs:
           mkdir -p release_pack
 
           # Compress full ios11_sandbox directory into multi-volume 7z (<1.9GB per volume)
-          (cd ios11_sandbox && 7z a -t7z -mx=3 -mmt=on -v1850m \
+          # Use pure LZMA2 (-m0=lzma2 -mf=off) for fast streaming extraction and max compatibility
+          (cd ios11_sandbox && 7z a -t7z -m0=lzma2 -mx=3 -mmt=on -mf=off -v1850m \
             "${GITHUB_WORKSPACE}/release_pack/ios11_sandbox_pack.7z" \
             firmware rootfs ios11_rootfs.img logs shader_cache snapshots sandbox_manifest.json)
 

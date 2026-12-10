@@ -99,6 +99,70 @@ jobs:
             https://github.com/KhronosGroup/SPIRV-Cross.git \
             core-vm/third_party/SPIRV-Cross
 
+      - name: Cache 7-Zip source (ip7z/7zip 24.09)
+        id: cache-7zip
+        uses: actions/cache@v4
+        with:
+          path: core-vm/third_party/7zip
+          key: 7zip-src-24.09
+
+      - name: Fetch 7-Zip 24.09 if not cached
+        if: steps.cache-7zip.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p core-vm/third_party
+          git clone --depth 1 --branch 24.09 \
+            https://github.com/ip7z/7zip.git \
+            core-vm/third_party/7zip
+
+      - name: Cross-compile native 7zz extractor (Bionic arm64-v8a lib7zz_exec.so)
+        run: |
+          NDK_TOOLCHAIN="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC_BIN="${NDK_TOOLCHAIN}/aarch64-linux-android${API_LEVEL}-clang"
+          CXX_BIN="${NDK_TOOLCHAIN}/aarch64-linux-android${API_LEVEL}-clang++"
+
+          python3 - <<'PYEOF'
+          import pathlib, re
+
+          tu = pathlib.Path("core-vm/third_party/7zip/CPP/Windows/TimeUtils.cpp")
+          txt = tu.read_text(encoding="utf-8", errors="replace")
+          txt2 = re.sub(r'#ifdef\s+TIME_UTC\b', '#if defined(TIME_UTC) && !defined(__ANDROID__)', txt)
+          txt2 = re.sub(
+              r'defined\s*\(\s*TIME_UTC\s*\)(?!\s*&&\s*!defined\(__ANDROID__\))',
+              '(defined(TIME_UTC) && !defined(__ANDROID__))',
+              txt2,
+          )
+          if txt2 != txt:
+              tu.write_text(txt2, encoding="utf-8")
+
+          mk = pathlib.Path("core-vm/third_party/7zip/CPP/7zip/7zip_gcc.mak")
+          mkt = mk.read_text(encoding="utf-8", errors="replace")
+          mkt2 = mkt.replace("-lpthread", "").replace("-Werror", "")
+          if mkt2 != mkt:
+              mk.write_text(mkt2, encoding="utf-8")
+          PYEOF
+
+          make -C core-vm/third_party/7zip/CPP/7zip/Bundles/Alone2 -f makefile.gcc clean || true
+          make -C core-vm/third_party/7zip/CPP/7zip/Bundles/Alone2 -j"$(nproc)" -f makefile.gcc \
+            CC="${CC_BIN}" \
+            CXX="${CXX_BIN}" \
+            MY_ARCH="-march=armv8-a+crc+crypto -fPIE -D_7ZIP_AFFINITY_DISABLE=1 -DZ7_AFFINITY_DISABLE=1" \
+            CFLAGS_WARN_WALL="-Wall" \
+            DISABLE_RAR_COMPRESS=1
+
+          SEVENZ_BIN=$(find core-vm/third_party/7zip/CPP/7zip/Bundles/Alone2 -maxdepth 3 -type f -name '7zz' | head -n 1)
+          test -n "${SEVENZ_BIN}" && test -f "${SEVENZ_BIN}"
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp "${SEVENZ_BIN}" app/src/main/jniLibs/arm64-v8a/lib7zz_exec.so
+          chmod 0755 app/src/main/jniLibs/arm64-v8a/lib7zz_exec.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/lib7zz_exec.so
+          file app/src/main/jniLibs/arm64-v8a/lib7zz_exec.so
+          "${NDK_TOOLCHAIN}/llvm-readelf" -d app/src/main/jniLibs/arm64-v8a/lib7zz_exec.so | tee /tmp/7zz_elf_needed.txt
+          if grep -E "glibc|ld-linux" /tmp/7zz_elf_needed.txt; then
+            echo "ERROR: lib7zz_exec.so depends on glibc instead of Android Bionic!"
+            exit 1
+          fi
+          grep -E "NEEDED.*\[libc\.so\]" /tmp/7zz_elf_needed.txt
+
       - name: Cache C++17 NDK / QEMU-iOS / SPIRV-Cross ccache
         uses: actions/cache@v4
         with:
@@ -147,7 +211,7 @@ jobs:
           NDK_TOOLCHAIN="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           test -f "$APK_PATH"
-          unzip -l "$APK_PATH" | grep -E "lib/arm64-v8a/(libcore_vm|libcore_sandbox|libc\+\+_shared)\.so"
+          unzip -l "$APK_PATH" | grep -E "lib/arm64-v8a/(libcore_vm|libcore_sandbox|lib7zz_exec|libc\+\+_shared)\.so"
           rm -rf /tmp/apk_elf_check && mkdir -p /tmp/apk_elf_check
           unzip -j -o "$APK_PATH" "lib/arm64-v8a/*.so" -d /tmp/apk_elf_check
           "${NDK_TOOLCHAIN}/llvm-readelf" -d /tmp/apk_elf_check/libcore_vm.so | tee /tmp/apk_elf_check/vm_needed.txt
@@ -156,6 +220,8 @@ jobs:
             echo "ERROR: libcore_vm.so DT_NEEDED contains an absolute build path!"
             exit 1
           fi
+          "${NDK_TOOLCHAIN}/llvm-readelf" -d /tmp/apk_elf_check/lib7zz_exec.so | tee /tmp/apk_elf_check/7zz_needed.txt
+          grep -E "NEEDED.*\[libc\.so\]" /tmp/apk_elf_check/7zz_needed.txt
           rm -rf /tmp/apk_elf_check
 
       - name: Upload app-debug.apk artifact

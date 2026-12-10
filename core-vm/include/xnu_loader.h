@@ -39,8 +39,7 @@ static_assert(sizeof(AppleArm64BootArgs) == 384, "XNU boot_args size mismatch");
 
 struct LoadedXnuImage {
     bool ok = false;
-    bool usedDiagnosticKernel = false;
-    std::string sourceFormat; // "macho-raw", "complzss-decoded", "diagnostic-d10ap"
+    std::string sourceFormat; // "macho-raw", "macho-patched", "complzss-decoded", "lzfse-decoded"
     uint64_t entryPcVirt = 0;
     uint64_t entryPcPhys = 0;
     uint64_t kernelVirtBase = 0;
@@ -48,18 +47,68 @@ struct LoadedXnuImage {
     uint64_t bootArgsPhys = 0;
     uint64_t topOfKernelPhys = 0;
     uint32_t segmentsMapped = 0;
+    bool hasDeviceTree = false;
+    std::string deviceTreeModel;
     std::string errorMessage;
 };
 
-/// Decodes Apple `complzss` compressed kernel payload into raw Mach-O bytes.
+struct IosSandboxInspection {
+    bool kernelPresent = false;
+    bool kernelRealMacho = false;
+    bool kernelNeedsProcessing = false;
+    std::string kernelSourceFile;
+    std::string kernelFormat; // "macho-raw", "complzss", "lzfse-bvx2", "im4p-encrypted", "invalid", "missing"
+    uint64_t kernelBytes = 0;
+    uint64_t kernelEntryVirt = 0;
+    uint32_t kernelSegmentsCount = 0;
+    std::string kernelDetail;
+
+    bool deviceTreePresent = false;
+    bool deviceTreeValid = false;
+    std::string deviceTreeFormat;
+    std::string deviceTreeModel;
+    std::string deviceTreeCompatible;
+
+    bool rootfsPresent = false;
+    bool rootfsRawReady = false;
+    std::string rootfsFormat; // "gpt-raw", "hfsplus-raw", "apfs-raw", "udif-koly-dmg", "unknown", "missing"
+    uint64_t rootfsBytes = 0;
+
+    bool setupBypassReady = false;
+    uint32_t paravirtOverridesCount = 0;
+    bool readyToBoot = false;
+    std::string summaryVi;
+
+    std::string toJson() const;
+};
+
+/// Unwraps ASN.1 DER IMG4/IM4P container if present.
+/// Sets outEncrypted=true if a KBAG / encrypted keybag header is detected alongside non-MachO ciphertext.
+bool unwrapIm4pContainer(const std::vector<uint8_t>& input,
+                         std::vector<uint8_t>& outPayload,
+                         std::string& outTag,
+                         bool& outEncrypted);
+
+/// Decodes Apple `complzss` compressed kernel payload into raw bytes.
 bool decodeAppleComplzss(const std::vector<uint8_t>& input,
                          std::vector<uint8_t>& outRaw,
                          std::string& outError);
 
-/// Loads kernelcache (`kernelcache.raw` or `kernelcache.d10ap.im4p.payload`) + DeviceTree
-/// into guest physical RAM (`guestRam`, `guestRamSize`), writing AppleArm64BootArgs.
-/// If no IPSW firmware exists yet, builds an in-memory D10AP ARM64 diagnostic boot image
-/// that exercises MMIO UART0, AIC, Timer, and libslirp probes cleanly.
+/// Decodes Apple LZFSE (`bvx2` / `bvx1` / `bvxn` / `bvx-`) payload when built with LZFSE.
+bool decodeAppleLzfse(const std::vector<uint8_t>& input,
+                      std::vector<uint8_t>& outRaw,
+                      std::string& outError);
+
+/// Inspects `ios11_sandbox` artifacts strictly without faking readiness.
+IosSandboxInspection inspectIosSandboxArtifacts(const std::string& sandboxRoot);
+
+/// Processes raw / IM4P / complzss / bvx2 firmware files in `ios11_sandbox/firmware/` into
+/// validated `kernelcache.raw` + `devicetree.d10ap.raw`, seeds Setup Wizard bypass plists,
+/// and returns updated honest inspection results.
+IosSandboxInspection processIosSandboxArtifacts(const std::string& sandboxRoot);
+
+/// Loads verified ARM64 Mach-O XNU kernelcache + DeviceTree into guest physical RAM (`guestRam`, `guestRamSize`).
+/// Fails with explicit diagnostic error if no valid real ARM64 Mach-O kernelcache can be decoded.
 LoadedXnuImage loadXnuKernelIntoGuestRam(
     const std::string& sandboxRoot,
     uint8_t* guestRam,

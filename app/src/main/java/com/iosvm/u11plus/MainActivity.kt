@@ -1,6 +1,7 @@
 package com.iosvm.u11plus
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -28,6 +29,13 @@ class MainActivity : AppCompatActivity() {
     ) { uris ->
         if (uris.isNullOrEmpty()) return@registerForActivityResult
         startArchiveImport(uris)
+    }
+
+    private val importFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri == null) return@registerForActivityResult
+        startFolderImport(treeUri)
     }
 
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -65,6 +73,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        inspectSandboxFirmwareState()
         uiHandler.post(telemetryRunnable)
     }
 
@@ -154,28 +163,67 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun inspectSandboxFirmwareState() {
-        val manifestFile = File(sandboxRoot, "sandbox_manifest.json")
-        val rawKernelFile = File(sandboxRoot, "firmware/kernelcache.raw")
-        val im4pKernelFile = File(sandboxRoot, "firmware/kernelcache.d10ap.im4p.payload")
-        val dtFile = File(sandboxRoot, "firmware/devicetree.d10ap.raw")
-        val rootfsFile = File(sandboxRoot, "ios11_rootfs.img")
+        if (!NativeVmBridge.isNativeLoaded) {
+            binding.tvIpswStatus.text =
+                "Native engine chưa sẵn sàng nên chưa thể xác thực Mach-O / DeviceTree / RootFS."
+            binding.tvIpswStatus.setTextColor(getColor(R.color.miui_status_err))
+            return
+        }
 
-        binding.tvIpswStatus.text = when {
-            rawKernelFile.exists() && dtFile.exists() && rootfsFile.exists() -> {
-                val rootfsMiB = rootfsFile.length() / (1024L * 1024L)
-                "Đã sẵn sàng kernelcache.raw + DeviceTree D10AP + ios11_rootfs.img ($rootfsMiB MiB)."
+        try {
+            val obj = JSONObject(NativeVmBridge.nativeInspectIosSandbox(sandboxRoot.absolutePath))
+            val kernelReal = obj.optBoolean("kernelRealMacho")
+            val kernelSrc = obj.optString("kernelSourceFile").ifBlank { "chưa có" }
+            val kernelDetail = obj.optString("kernelDetail")
+            val dtValid = obj.optBoolean("deviceTreeValid")
+            val dtModel = obj.optString("deviceTreeModel")
+            val dtFmt = obj.optString("deviceTreeFormat")
+            val rootfsPresent = obj.optBoolean("rootfsPresent")
+            val rootfsRaw = obj.optBoolean("rootfsRawReady")
+            val rootfsFmt = obj.optString("rootfsFormat")
+            val rootfsMiB = obj.optLong("rootfsBytes") / (1024L * 1024L)
+            val setupBypass = obj.optBoolean("setupBypassReady")
+            val overridesCount = obj.optInt("paravirtOverridesCount")
+            val readyToBoot = obj.optBoolean("readyToBoot")
+            val summary = obj.optString("summaryVi")
+
+            binding.tvIpswStatus.text = buildString {
+                appendLine(summary)
+                appendLine("• Kernel: $kernelSrc -> $kernelDetail")
+                appendLine(
+                    if (dtValid) "• DeviceTree: Hợp lệ (${dtModel.ifBlank { dtFmt }})"
+                    else "• DeviceTree: $dtFmt"
+                )
+                appendLine(
+                    when {
+                        !rootfsPresent -> "• RootFS: Chưa có ios11_rootfs.img"
+                        rootfsRaw -> "• RootFS: $rootfsFmt ($rootfsMiB MiB)"
+                        else -> "• RootFS: $rootfsFmt ($rootfsMiB MiB — cần xả DMG sang GPT/HFS+/APFS)"
+                    }
+                )
+                append(
+                    "• Setup Bypass (purplebuddy): ${if (setupBypass) "ĐÃ BẬT" else "Chưa"} · Paravirt Mach-O: $overridesCount"
+                )
             }
-            rawKernelFile.exists() && dtFile.exists() ->
-                "Đã sẵn sàng kernelcache.raw + DeviceTree D10AP trong Sandbox."
-            manifestFile.exists() && im4pKernelFile.exists() ->
-                "Đã sẵn sàng gói firmware D10AP + Dummy Stubs trong Sandbox."
-            else ->
-                "Chưa có IPSW trong Sandbox. Bấm 'Nhập Gói IPSW (.7z.part / .zip)' bên dưới hoặc chạy thử Diagnostic Probe."
+            val colorRes = when {
+                readyToBoot && kernelReal -> R.color.miui_status_ok
+                obj.optBoolean("kernelNeedsProcessing") || (rootfsPresent && !rootfsRaw) -> R.color.miui_status_warn
+                else -> R.color.miui_text_primary
+            }
+            binding.tvIpswStatus.setTextColor(getColor(colorRes))
+        } catch (e: Exception) {
+            binding.tvIpswStatus.text = "Lỗi kiểm tra Sandbox: ${e.message}"
         }
     }
 
-    private fun startArchiveImport(uris: List<android.net.Uri>) {
-        binding.btnImportArchive.isEnabled = false
+    private fun setImportButtonsEnabled(enabled: Boolean) {
+        binding.btnImportArchive.isEnabled = enabled
+        binding.btnImportFolder.isEnabled = enabled
+        binding.btnProcessIosFiles.isEnabled = enabled
+    }
+
+    private fun startArchiveImport(uris: List<Uri>) {
+        setImportButtonsEnabled(false)
         binding.progressImportArchive.visibility = View.VISIBLE
         binding.progressImportArchive.progress = 2
         binding.tvImportStatus.text = "Đang chuẩn bị đọc ${uris.size} tệp đã chọn..."
@@ -192,12 +240,37 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            if (result.ok && NativeVmBridge.isNativeLoaded) {
-                NativeVmBridge.nativeInitSandbox(sandboxRoot.absolutePath)
+            withContext(Dispatchers.Main) {
+                setImportButtonsEnabled(true)
+                binding.progressImportArchive.visibility = View.GONE
+                binding.tvImportStatus.text = result.summaryVi
+                binding.tvSelfTestReport.text = result.summaryVi
+                inspectSandboxFirmwareState()
+                refreshMiniConsole()
+            }
+        }
+    }
+
+    private fun startFolderImport(treeUri: Uri) {
+        setImportButtonsEnabled(false)
+        binding.progressImportArchive.visibility = View.VISIBLE
+        binding.progressImportArchive.progress = 4
+        binding.tvImportStatus.text = "Đang nhập thư mục iOS đã giải nén..."
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            val result = SandboxArchiveImporter.importTreeUriIntoSandbox(
+                context = applicationContext,
+                treeUri = treeUri,
+                sandboxRoot = sandboxRoot
+            ) { pct, msgVi ->
+                uiHandler.post {
+                    binding.progressImportArchive.progress = pct
+                    binding.tvImportStatus.text = msgVi
+                }
             }
 
             withContext(Dispatchers.Main) {
-                binding.btnImportArchive.isEnabled = true
+                setImportButtonsEnabled(true)
                 binding.progressImportArchive.visibility = View.GONE
                 binding.tvImportStatus.text = result.summaryVi
                 binding.tvSelfTestReport.text = result.summaryVi
@@ -216,6 +289,36 @@ class MainActivity : AppCompatActivity() {
             importArchiveLauncher.launch(arrayOf("*/*"))
         }
 
+        binding.btnImportFolder.setOnClickListener {
+            importFolderLauncher.launch(null)
+        }
+
+        binding.btnProcessIosFiles.setOnClickListener {
+            if (!NativeVmBridge.isNativeLoaded) {
+                binding.tvSelfTestReport.text = "Native library chưa sẵn sàng: ${NativeVmBridge.nativeLoadError}"
+                return@setOnClickListener
+            }
+            setImportButtonsEnabled(false)
+            binding.tvImportStatus.text = "Đang giải nén/kiểm tra Mach-O, DeviceTree và RootFS trong Sandbox..."
+
+            lifecycleScope.launch(Dispatchers.IO) {
+                NativeVmBridge.nativeInitSandbox(sandboxRoot.absolutePath)
+                val jsonText = NativeVmBridge.nativeProcessIosSandbox(sandboxRoot.absolutePath)
+                val summary = try {
+                    JSONObject(jsonText).optString("summaryVi").ifBlank { jsonText }
+                } catch (_: Throwable) {
+                    jsonText
+                }
+                withContext(Dispatchers.Main) {
+                    setImportButtonsEnabled(true)
+                    binding.tvImportStatus.text = summary
+                    binding.tvSelfTestReport.text = summary
+                    inspectSandboxFirmwareState()
+                    refreshMiniConsole()
+                }
+            }
+        }
+
         binding.btnBootXnu.setOnClickListener {
             if (!NativeVmBridge.isNativeLoaded) {
                 binding.tvSelfTestReport.text = "Không thể khởi chạy VM: ${NativeVmBridge.nativeLoadError}"
@@ -223,7 +326,7 @@ class MainActivity : AppCompatActivity() {
             }
             val s = settingsStore.load()
             binding.btnBootXnu.isEnabled = false
-            binding.tvSelfTestReport.text = "Đang khởi tạo máy ảo D10AP (1.5GB mmap, AIC, UART0, libslirp)..."
+            binding.tvSelfTestReport.text = "Đang nạp ARM64 Mach-O XNU kernelcache thật (1.5GB mmap, AIC, UART0, libslirp)..."
 
             lifecycleScope.launch(Dispatchers.Default) {
                 val started = NativeVmBridge.nativeStartD10ApVm(
@@ -235,6 +338,7 @@ class MainActivity : AppCompatActivity() {
                     safeMode = s.safeModeNextBoot,
                     reduceShaderLoad = s.reduceShaderLoad
                 )
+                val vmStatusJson = NativeVmBridge.nativeGetD10ApStatusJson()
                 withContext(Dispatchers.Main) {
                     binding.btnBootXnu.isEnabled = true
                     if (started) {
@@ -242,15 +346,15 @@ class MainActivity : AppCompatActivity() {
                             settingsStore.saveSafeModeNextBoot(false)
                         }
                         binding.tvSelfTestReport.text =
-                            if (s.verboseBoot) {
-                                "Đã khởi chạy D10AP MTTCG (-v)! Đang mở Khung Hình 750×1334 & luồng UART."
-                            } else {
-                                "Đã khởi chạy D10AP MTTCG! Đang mở Khung Hình 750×1334 để vẽ Logo Apple Boot."
-                            }
+                            "Đã nạp và khởi chạy nhân XNU thật (${if (s.verboseBoot) "-v" else "standard"}). Đang mở Khung Hình 750×1334 (hiển thị pixel thật từ 0x850000000)."
                         startActivity(Intent(this@MainActivity, VmDisplayActivity::class.java))
                     } else {
-                        binding.tvSelfTestReport.text =
-                            "Không thể khởi chạy D10AP VM. Kiểm tra log lỗi trong Console."
+                        val lastErr = try {
+                            JSONObject(vmStatusJson).optString("lastError")
+                        } catch (_: Throwable) {
+                            ""
+                        }.ifBlank { "Không nạp được ARM64 Mach-O XNU kernelcache hợp lệ." }
+                        binding.tvSelfTestReport.text = "Từ chối khởi chạy (không dùng kernel giả):\n$lastErr"
                     }
                     refreshTelemetryAndWatchdog()
                     refreshMiniConsole()
@@ -419,33 +523,33 @@ class MainActivity : AppCompatActivity() {
             val running = vmObj.optBoolean("running")
             val insns = vmObj.optLong("instructionsExecuted")
             val uartLines = vmObj.optLong("uartLinesEmitted")
-            val gpuFrames = vmObj.optLong("gpuFramesPresented")
-            val sbReady = vmObj.optBoolean("springBoardReady")
             val guestFb = vmObj.optBoolean("guestOwnsFramebuffer")
-            val vcpus = vmObj.optInt("vcpuThreads")
+            val fbWrites = vmObj.optLong("guestFbWrites")
+            val guestPc = vmObj.optString("guestPc")
+            val mmuOn = vmObj.optBoolean("mmuEnabled")
             val fmt = vmObj.optString("sourceFormat")
             val stubsCount = vmObj.optInt("stubbedServicesCount")
             val savedMiB = vmObj.optInt("estimatedRamSavedMiB")
             val slirpIp = vmObj.optString("slirpGuestIp")
-            val tx = vmObj.optLong("slirpTxFrames")
-            val rx = vmObj.optLong("slirpRxFrames")
+            val haltReason = vmObj.optString("haltReason")
+            val unOp = vmObj.optString("unhandledOpcode")
+            val unPc = vmObj.optString("unhandledOpcodePc")
 
             binding.tvVmRuntimeBanner.text = if (running) {
-                val stage = when {
-                    guestFb -> "Guest FB Active"
-                    sbReady -> "SpringBoard"
-                    else -> "AppleLogo/Boot"
-                }
+                val fbTag = if (guestFb) "GuestFB Active ($fbWrites W)" else "Chờ Guest FB"
                 String.format(
                     Locale.US,
-                    "D10AP (%d vCPU · %s · %s): %d insns · GPU %dF · Stubs:%d (-%dMiB) · Wi-Fi %s",
-                    vcpus, fmt, stage, insns, gpuFrames, stubsCount, savedMiB, slirpIp
+                    "D10AP (%s · PC=%s · MMU:%s): %d insns · %s · Stubs:%d (-%dMiB) · Wi-Fi %s",
+                    fmt, guestPc, if (mmuOn) "ON" else "OFF", insns, fbTag, stubsCount, savedMiB, slirpIp
                 )
+            } else if (haltReason.isNotBlank()) {
+                val opTag = if (unOp.isNotBlank()) " [$unOp @ $unPc]" else ""
+                "D10AP Dừng ($haltReason$opTag) · PC=$guestPc · $insns insns"
             } else {
                 String.format(
                     Locale.US,
-                    "D10AP MTTCG: Đang tắt · %d UART · libslirp %s (TX:%d RX:%d)",
-                    uartLines, slirpIp, tx, rx
+                    "D10AP CPU: Đang tắt · %d UART · libslirp %s",
+                    uartLines, slirpIp
                 )
             }
         } catch (_: Exception) {

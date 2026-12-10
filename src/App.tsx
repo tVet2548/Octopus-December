@@ -8,10 +8,13 @@ import {
   computePowerVolumeButtonState,
   computeVsyncFrameBudget,
   createSnapshotMetadata,
+  evaluateIosArtifactStatus,
   formatLogZipFilename,
   KEPT_ESSENTIAL_SERVICES,
+  KernelArtifactFormat,
   lookupShaderCacheBin,
   planSplitArchiveImport,
+  RootfsArtifactFormat,
   runSlirpNatSimulation,
   SelfTestCheckItem,
   SnapshotSummary,
@@ -30,10 +33,9 @@ export default function App() {
   const [reduceShaderLoad, setReduceShaderLoad] = useState(true);
   const [edgeSenseEnabled, setEdgeSenseEnabled] = useState(true);
   const [safeModeNextBoot, setSafeModeNextBoot] = useState(false);
-  const [hasIpswInSandbox, setHasIpswInSandbox] = useState(false);
+  const [kernelFormat, setKernelFormat] = useState<KernelArtifactFormat>('missing');
+  const [rootfsFormat, setRootfsFormat] = useState<RootfsArtifactFormat>('missing');
   const [vmRunning, setVmRunning] = useState(false);
-  const [bootProgress, setBootProgress] = useState(0.25);
-  const [springBoardReady, setSpringBoardReady] = useState(false);
   const [screenAsleep, setScreenAsleep] = useState(false);
   const [volumeLevel, setVolumeLevel] = useState(65);
   const [shaderCacheMap, setShaderCacheMap] = useState<Record<string, string>>({});
@@ -44,13 +46,13 @@ export default function App() {
     'libslirp 10.0.2.15 (Sẵn sàng)'
   );
   const [archiveImportStatus, setArchiveImportStatus] = useState<string>(
-    'Hỗ trợ chọn cùng lúc ios11_sandbox_pack.7z.part01, .7z.part02, .part, .7z hoặc .zip'
+    'Hỗ trợ .ipsw, bộ .7z.part01/.part02, .zip hoặc chọn thư mục đã giải nén'
   );
   const bootTimersRef = useRef<number[]>([]);
 
   const [selfTestResults, setSelfTestResults] = useState<SelfTestCheckItem[] | null>(null);
   const [consoleLogs, setConsoleLogs] = useState<string[]>([
-    '[UART] Phase 4 D10AP Sandbox ready: ios11_sandbox/',
+    '[UART] D10AP Sandbox ready: ios11_sandbox/ (no fake kernel fallback)',
     '[Metal2GLES] SPIRV-Cross ES 3.10 + AHardwareBuffer 750x1334 + shader_cache.bin',
   ]);
 
@@ -64,6 +66,12 @@ export default function App() {
     const prefix = stream === 'uart' ? '[UART]' : '[Metal2GLES]';
     setConsoleLogs((prev) => [...prev.slice(-13), `${prefix} ${line}`]);
   };
+
+  const artifactEval = evaluateIosArtifactStatus({
+    kernelFormat,
+    rootfsFormat,
+    setupBypassSeeded: dummyStubs,
+  });
 
   const handleToggleVsync = () => {
     const next = !vsyncEnabled;
@@ -79,64 +87,50 @@ export default function App() {
     bootTimersRef.current.forEach((id) => window.clearTimeout(id));
     bootTimersRef.current = [];
     setVmRunning(false);
-    setSpringBoardReady(false);
     setScreenAsleep(false);
-    setBootProgress(0.25);
-    appendLog('uart', 'D10AP MTTCG stopped · 1536 MiB munmap() released cleanly');
+    appendLog('uart', 'D10AP CPU stopped · 1536 MiB munmap() released cleanly');
   };
 
   const startD10ApBoot = () => {
     bootTimersRef.current.forEach((id) => window.clearTimeout(id));
     bootTimersRef.current = [];
+
+    if (!artifactEval.readyToBoot) {
+      setVmRunning(false);
+      appendLog('uart', `[XNU_LOADER] TỪ CHỐI BOOT: ${artifactEval.summaryVi}`);
+      return;
+    }
+
     setVmRunning(true);
-    setSpringBoardReady(false);
     setScreenAsleep(false);
-    setBootProgress(0.12);
 
     const sequence = buildD10ApBootSequence({
       verboseBoot,
       hostWifiSlirp,
       dummyStubs,
       safeMode: safeModeNextBoot,
-      hasKernelCacheRaw: hasIpswInSandbox,
+      hasKernelCacheRaw: artifactEval.kernelRealMacho,
     });
     if (safeModeNextBoot) {
       setSafeModeNextBoot(false);
     }
 
-    sequence.forEach((item, index) => {
+    sequence.forEach((item) => {
       const tid = window.setTimeout(() => {
-        setBootProgress(Math.min(0.92, ((index + 1) / sequence.length) * 0.92));
-        if (verboseBoot || item.line.startsWith('D10AP') || item.line.startsWith('ParavirtStubs')) {
+        if (verboseBoot || item.line.startsWith('XNU') || item.line.startsWith('ParavirtStubs')) {
           appendLog('uart', item.line);
         }
       }, item.delayMs);
       bootTimersRef.current.push(tid);
     });
-
-    const logoHoldTid = window.setTimeout(() => {
-      appendLog(
-        'gpu',
-        'Linear FB (0x850000000) holding White Apple Logo — waiting for guest iOS IOMobileFramebuffer write'
-      );
-    }, 1500);
-    bootTimersRef.current.push(logoHoldTid);
-  };
-
-  const simulateGuestFbHandoff = () => {
-    if (!vmRunning) return;
-    const stub = translateMetalBlurStub('SpringBoard_CABackdropLayer_Blur', reduceShaderLoad);
-    setBootProgress(1.0);
-    setSpringBoardReady(true);
-    appendLog('gpu', `Guest iOS wrote Linear FB (0x850000000) -> SpringBoard | ${stub.diagnostic}`);
   };
 
   const handleSaveSnapshot = () => {
     const snap = createSnapshotMetadata({
-      bootProgress: vmRunning ? bootProgress : 1.0,
-      springBoardReady: springBoardReady || !vmRunning,
-      insnCount: vmRunning ? 28000 : 14000,
-      hasKernelCacheRaw: hasIpswInSandbox,
+      bootProgress: vmRunning ? 0.8 : 0.25,
+      springBoardReady: false,
+      insnCount: vmRunning ? 28000 : 0,
+      hasKernelCacheRaw: artifactEval.kernelRealMacho,
     });
     setSavedSnapshot(snap);
     appendLog(
@@ -154,15 +148,13 @@ export default function App() {
         bootProgress: 1.0,
         springBoardReady: true,
         insnCount: 28000,
-        hasKernelCacheRaw: hasIpswInSandbox,
+        hasKernelCacheRaw: artifactEval.kernelRealMacho,
       });
     setSavedSnapshot(target);
     setVmRunning(true);
-    setBootProgress(1.0);
-    setSpringBoardReady(true);
     appendLog(
       'uart',
-      `[Snapshot] Đã khôi phục thẳng vào SpringBoard iOS 11 trong ${target.restoreTimeMs} ms (${target.dirtyBlocks} blocks)`
+      `[Snapshot] Đã khôi phục snapshot.vm trong ${target.restoreTimeMs} ms (${target.dirtyBlocks} blocks)`
     );
   };
 
@@ -238,14 +230,11 @@ export default function App() {
     if (files.length === 0) return;
     const plan = planSplitArchiveImport(files.map((f) => f.name));
     setArchiveImportStatus(plan.summaryVi);
-    if (!plan.missingLeadingPart) {
-      setHasIpswInSandbox(true);
-    }
     appendLog('uart', `[ArchiveImporter] ${plan.summaryVi}`);
   };
 
   const runSelfTest = () => {
-    const items = buildPhase1SelfTestChecks(hasIpswInSandbox);
+    const items = buildPhase1SelfTestChecks(artifactEval.kernelRealMacho);
     setSelfTestResults(items);
     appendLog(
       'gpu',
@@ -280,7 +269,7 @@ export default function App() {
               href="#selftest-section"
               className="hover:text-[#141821] transition-colors whitespace-nowrap shrink-0"
             >
-              Nhân XNU &amp; Snapshot
+              Nhân XNU &amp; Kiểm tra File
             </a>
             <a
               href="#display-section"
@@ -309,7 +298,7 @@ export default function App() {
       </header>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-        {/* Overview & MIUI 14 Hardware Bar */}
+        {/* Overview & Hardware Bar */}
         <section
           id="overview-section"
           className="bg-white rounded-[24px] border border-[#E5E8EF] p-5 sm:p-6"
@@ -325,7 +314,11 @@ export default function App() {
               </p>
             </div>
             <div className="text-xs font-mono tabular-nums text-[#61697A]">
-              Phase 4 · {vmRunning ? (springBoardReady ? 'SpringBoard Metal2GLES' : 'Early Boot Logo/XNU') : 'Game Turbo + Snapshot'}
+              {vmRunning
+                ? 'D10AP Running (Real Mach-O)'
+                : artifactEval.readyToBoot
+                ? 'Ready (Mach-O Verified)'
+                : 'Awaiting Processed iOS Files'}
             </div>
           </div>
 
@@ -349,7 +342,7 @@ export default function App() {
               </div>
             </div>
             <div>
-              <div className="text-xs text-[#61697A]">Snapshot &amp; Edge Sense</div>
+              <div className="text-xs text-[#61697A]">Snapshot &amp; Trạng thái</div>
               <div
                 data-testid="snapshot-status-badge"
                 className={`text-lg font-bold font-mono tabular-nums mt-0.5 ${
@@ -368,9 +361,9 @@ export default function App() {
 
         {/* Two-Column Workspace */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left Column: MIUI 14 Toggles, Self-Test, Snapshot, Clipboard, Watchdog, Console */}
+          {/* Left Column */}
           <div className="lg:col-span-7 space-y-6">
-            {/* MIUI 14 Boot Toggles */}
+            {/* Boot Toggles */}
             <section className="bg-white rounded-[24px] border border-[#E5E8EF] p-5">
               <h2 className="text-base font-semibold text-[#141821] mb-3">
                 Tùy chọn khởi động MIUI 14
@@ -414,7 +407,7 @@ export default function App() {
                   },
                   {
                     id: 'stubs',
-                    label: 'Giảm tải dịch vụ nền an toàn (Dummy Stubs)',
+                    label: 'Giảm tải dịch vụ nền an toàn (Dummy Stubs + Skip Setup)',
                     checked: dummyStubs,
                     onChange: setDummyStubs,
                   },
@@ -441,7 +434,7 @@ export default function App() {
               </div>
             </section>
 
-            {/* Hardware Self-Test, Snapshot 3s & XNU Actions */}
+            {/* Strict XNU Artifact Verification, Snapshot & Hardware Self-Test */}
             <section
               id="selftest-section"
               className="bg-white rounded-[24px] border border-[#E5E8EF] p-5"
@@ -449,42 +442,66 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
                 <div>
                   <h2 className="text-base font-semibold text-[#141821]">
-                    Nhân XNU D10AP, Snapshot 3 giây &amp; Phần cứng
+                    Kiểm định Tệp iOS, Nhân XNU D10AP &amp; Snapshot
                   </h2>
-                  <p className="text-xs text-[#61697A] mt-0.5">
-                    {slirpStatusText}
-                  </p>
+                  <p className="text-xs text-[#61697A] mt-0.5">{slirpStatusText}</p>
+                </div>
+              </div>
+
+              {/* Honest Artifact State Selector */}
+              <div className="mb-4 p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E5E8EF] space-y-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                  <label className="block">
+                    <span className="text-[#61697A] block mb-1">Trạng thái Kernelcache:</span>
+                    <select
+                      value={kernelFormat}
+                      onChange={(e) => setKernelFormat(e.target.value as KernelArtifactFormat)}
+                      className="w-full px-2.5 py-1.5 rounded-xl border border-[#DCE1EC] bg-white font-mono text-[#141821]"
+                    >
+                      <option value="missing">missing (chưa có kernel)</option>
+                      <option value="lzfse-bvx2">lzfse-bvx2 (chưa xả)</option>
+                      <option value="complzss">complzss (chưa xả)</option>
+                      <option value="im4p-encrypted">im4p-encrypted (KBAG mã hóa)</option>
+                      <option value="macho-raw">macho-raw (ARM64 Mach-O thật)</option>
+                      <option value="macho-patched">macho-patched (ARM64 Mach-O thật)</option>
+                    </select>
+                  </label>
+
+                  <label className="block">
+                    <span className="text-[#61697A] block mb-1">Trạng thái ios11_rootfs.img:</span>
+                    <select
+                      value={rootfsFormat}
+                      onChange={(e) => setRootfsFormat(e.target.value as RootfsArtifactFormat)}
+                      className="w-full px-2.5 py-1.5 rounded-xl border border-[#DCE1EC] bg-white font-mono text-[#141821]"
+                    >
+                      <option value="missing">missing (chưa có rootfs)</option>
+                      <option value="udif-koly-dmg">udif-koly-dmg (DMG chưa xả)</option>
+                      <option value="gpt-raw">gpt-raw (đĩa thô GPT)</option>
+                      <option value="hfsplus-raw">hfsplus-raw (HFS+)</option>
+                      <option value="apfs-raw">apfs-raw (APFS)</option>
+                    </select>
+                  </label>
                 </div>
 
-                <label className="flex items-center gap-2 text-xs text-[#61697A] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={hasIpswInSandbox}
-                    onChange={(e) => setHasIpswInSandbox(e.target.checked)}
-                    className="h-4 w-4 accent-[#0D84FF]"
-                  />
-                  <span>Giả lập đã chép IPSW</span>
-                </label>
+                <div
+                  data-testid="artifact-verdict"
+                  className={`text-xs font-medium ${
+                    artifactEval.readyToBoot ? 'text-[#159947]' : 'text-[#DC2626]'
+                  }`}
+                >
+                  {artifactEval.summaryVi}
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5 mb-4">
                 <button
                   type="button"
+                  data-testid="boot-xnu-btn"
                   onClick={startD10ApBoot}
                   className="px-4 py-2.5 rounded-xl bg-[#0D84FF] text-white text-sm font-medium hover:bg-[#0A6ED6] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Khởi Động Nhân XNU (D10AP)
                 </button>
-                {vmRunning && !springBoardReady && (
-                  <button
-                    type="button"
-                    data-testid="simulate-guest-fb-btn"
-                    onClick={simulateGuestFbHandoff}
-                    className="px-4 py-2.5 rounded-xl bg-[#EEF4FF] text-[#0D84FF] text-sm font-medium hover:bg-[#DCE9FF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    Mô phỏng Guest ghi FB
-                  </button>
-                )}
                 <button
                   type="button"
                   data-testid="save-snapshot-btn"
@@ -545,7 +562,7 @@ export default function App() {
                 </label>
               </div>
 
-              {selfTestResults ? (
+              {selfTestResults && (
                 <ul className="divide-y divide-[#E5E8EF]" data-testid="selftest-list">
                   {selfTestResults.map((chk) => (
                     <li
@@ -558,20 +575,14 @@ export default function App() {
                       </div>
                       <span
                         className={`text-xs font-mono font-semibold whitespace-nowrap shrink-0 ${
-                          chk.passed ? 'text-[#159947]' : 'text-[#D97706]'
+                          chk.passed ? 'text-[#159947]' : 'text-[#DC2626]'
                         }`}
                       >
-                        {chk.passed ? 'ĐẠT' : 'CHỜ IPSW'}
+                        {chk.passed ? 'ĐẠT' : 'CHƯA HỢP LỆ'}
                       </span>
                     </li>
                   ))}
                 </ul>
-              ) : (
-                <p className="text-sm text-[#61697A]">
-                  Nhấn <strong>Lưu Trạng Thái</strong> để đóng băng thanh ghi CPU + trang RAM 64KiB xuống{' '}
-                  <code className="font-mono">snapshot.vm</code>, sau đó thử{' '}
-                  <strong>Khôi Phục Nhanh (3s)</strong> vào thẳng SpringBoard.
-                </p>
               )}
             </section>
 
@@ -673,15 +684,14 @@ export default function App() {
             </section>
           </div>
 
-          {/* Right Column: TouchMapper 18:9 + Game Turbo Sidebar + Clipboard State */}
+          {/* Right Column */}
           <div className="lg:col-span-5 space-y-6">
             <TouchCalibrationPad
               verboseBoot={verboseBoot}
               vmRunning={vmRunning}
-              springBoardReady={springBoardReady}
-              bootProgress={bootProgress}
+              kernelRealMacho={artifactEval.kernelRealMacho}
+              guestFbWrites={0}
               vsyncEnabled={vsyncEnabled}
-              reduceShaderLoad={reduceShaderLoad}
               edgeSenseEnabled={edgeSenseEnabled}
               screenAsleep={screenAsleep}
               volumeLevel={volumeLevel}

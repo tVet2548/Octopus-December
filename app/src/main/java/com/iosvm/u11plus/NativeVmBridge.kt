@@ -24,6 +24,8 @@ object NativeVmBridge {
     }
 
     external fun nativeInitSandbox(sandboxRoot: String): Int
+    external fun nativeInspectIosSandbox(sandboxRoot: String): String
+    external fun nativeProcessIosSandbox(sandboxRoot: String): String
     external fun nativeRunHardwareSelfTest(sandboxRoot: String): String
     external fun nativeRenderCalibrationSurface(
         surface: Surface,

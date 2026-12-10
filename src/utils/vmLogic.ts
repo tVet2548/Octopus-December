@@ -5,6 +5,7 @@ export const VM_CONSTANTS = {
   MAX_RAM_MIB: 1536,
   FB_WIDTH: 750,
   FB_HEIGHT: 1334,
+  FB_PHYS_BASE: '0x850000000',
   HOST_PHYSICAL_WIDTH: 1440,
   HOST_PHYSICAL_HEIGHT: 2880,
   SLIRP_GUEST_IP: '10.0.2.15',
@@ -53,6 +54,94 @@ export interface SelfTestCheckItem {
   label: string;
   detail: string;
   passed: boolean;
+}
+
+export type KernelArtifactFormat =
+  | 'missing'
+  | 'lzfse-bvx2'
+  | 'complzss'
+  | 'im4p-encrypted'
+  | 'macho-raw'
+  | 'macho-patched';
+
+export type RootfsArtifactFormat =
+  | 'missing'
+  | 'udif-koly-dmg'
+  | 'gpt-raw'
+  | 'hfsplus-raw'
+  | 'apfs-raw';
+
+export interface IosArtifactEvaluation {
+  readyToBoot: boolean;
+  kernelRealMacho: boolean;
+  kernelNeedsProcessing: boolean;
+  rootfsRawReady: boolean;
+  summaryVi: string;
+}
+
+export function evaluateIosArtifactStatus(params: {
+  kernelFormat: KernelArtifactFormat;
+  rootfsFormat: RootfsArtifactFormat;
+  setupBypassSeeded: boolean;
+}): IosArtifactEvaluation {
+  const kernelRealMacho =
+    params.kernelFormat === 'macho-raw' || params.kernelFormat === 'macho-patched';
+  const kernelNeedsProcessing =
+    params.kernelFormat === 'lzfse-bvx2' || params.kernelFormat === 'complzss';
+  const rootfsRawReady =
+    params.rootfsFormat === 'gpt-raw' ||
+    params.rootfsFormat === 'hfsplus-raw' ||
+    params.rootfsFormat === 'apfs-raw';
+
+  if (params.kernelFormat === 'missing') {
+    return {
+      readyToBoot: false,
+      kernelRealMacho: false,
+      kernelNeedsProcessing: false,
+      rootfsRawReady,
+      summaryVi:
+        'Chưa có kernelcache trong ios11_sandbox/firmware/. Từ chối boot — không dùng kernel giả.',
+    };
+  }
+  if (params.kernelFormat === 'im4p-encrypted') {
+    return {
+      readyToBoot: false,
+      kernelRealMacho: false,
+      kernelNeedsProcessing: false,
+      rootfsRawReady,
+      summaryVi:
+        'Kernel bị mã hóa IM4P KBAG, không thể thực thi CPU ARM64 nếu thiếu khóa giải mã.',
+    };
+  }
+  if (kernelNeedsProcessing) {
+    return {
+      readyToBoot: false,
+      kernelRealMacho: false,
+      kernelNeedsProcessing: true,
+      rootfsRawReady,
+      summaryVi: `Kernel vẫn đang nén (${params.kernelFormat}) — cần chạy "Xử lý & Kiểm tra File iOS" để xả ra Mach-O kernelcache.raw.`,
+    };
+  }
+  if (params.rootfsFormat === 'udif-koly-dmg') {
+    return {
+      readyToBoot: false,
+      kernelRealMacho: true,
+      kernelNeedsProcessing: false,
+      rootfsRawReady: false,
+      summaryVi:
+        'Mach-O kernel hợp lệ, nhưng ios11_rootfs.img vẫn là UDIF DMG (koly) chưa giải nén sang GPT/HFS+/APFS thô.',
+    };
+  }
+
+  return {
+    readyToBoot: kernelRealMacho,
+    kernelRealMacho,
+    kernelNeedsProcessing: false,
+    rootfsRawReady,
+    summaryVi: `Sẵn sàng nạp XNU ARM64 thật (${params.kernelFormat})${
+      rootfsRawReady ? ` · RootFS ${params.rootfsFormat}` : ''
+    }${params.setupBypassSeeded ? ' · Setup Wizard bypassed' : ''}.`,
+  };
 }
 
 /**
@@ -217,7 +306,7 @@ export function evaluateWatchdogTick(params: {
   };
 }
 
-export function buildPhase1SelfTestChecks(hasIpswInSandbox: boolean): SelfTestCheckItem[] {
+export function buildPhase1SelfTestChecks(hasKernelCacheRaw: boolean): SelfTestCheckItem[] {
   return [
     {
       id: 'ram_mmap',
@@ -246,16 +335,16 @@ export function buildPhase1SelfTestChecks(hasIpswInSandbox: boolean): SelfTestCh
     {
       id: 'rust_sandbox',
       label: 'Rust VFS Path Redirector & Mach-O 64-bit',
-      detail: 'Chặn path traversal thoát sandbox + xác thực header ARM64',
+      detail: 'Hỗ trợ LC_UNIXTHREAD + LC_MAIN + chặn path traversal thoát sandbox',
       passed: true,
     },
     {
       id: 'ipsw_bundle',
-      label: 'Tệp IPSW iOS 11.4.1 (D10AP) trong Sandbox',
-      detail: hasIpswInSandbox
-        ? 'Đã nạp sandbox_manifest.json + kernelcache.d10ap.im4p.payload'
-        : 'Chưa chép IPSW (tùy chọn — Self-Test phần cứng vẫn chạy độc lập)',
-      passed: hasIpswInSandbox,
+      label: 'XNU ARM64 Mach-O (kernelcache.raw) trong Sandbox',
+      detail: hasKernelCacheRaw
+        ? 'Đã xác thực kernelcache.raw (ARM64 Mach-O) + devicetree.d10ap.raw'
+        : 'Chưa có kernelcache.raw hợp lệ — không dùng kernel giả',
+      passed: hasKernelCacheRaw,
     },
   ];
 }
@@ -343,7 +432,10 @@ export function buildD10ApBootSequence(options: {
   safeMode: boolean;
   hasKernelCacheRaw: boolean;
 }): D10ApBootLine[] {
-  const format = options.hasKernelCacheRaw ? 'macho-raw' : 'diagnostic-d10ap';
+  if (!options.hasKernelCacheRaw) {
+    return [];
+  }
+
   const bootArgs = [
     options.verboseBoot ? '-v' : '',
     options.safeMode ? '-x' : '',
@@ -354,41 +446,36 @@ export function buildD10ApBootSequence(options: {
     .join(' ');
   const stubInfo = summarizeSymbioticStubs(options.dummyStubs, options.hostWifiSlirp);
 
-  const lines: D10ApBootLine[] = [
+  return [
     {
       delayMs: 120,
-      line: `D10AP MTTCG started | Format=${format} | EntryPA=0x801000000 | vCPU=2`,
+      line: `XNU Loader: Loaded real ARM64 Mach-O (macho-raw) | EntryPA=0x804004400`,
     },
     {
       delayMs: 280,
-      line: '[iBoot-4076.60.16] Board: D10AP (iPhone9,1) Chip: 0x8010 A10 Fusion · Apple Logo FB @ 0x850000000',
+      line: `AppleArm64BootArgs: virtBase=0xfffffff007004000 memSize=1536MiB boot-args="${bootArgs}"`,
     },
     {
       delayMs: 460,
-      line: 'Darwin Kernel Version 17.7.0: XNU-4570.70.24 ARM64_T8010 (PMGR/PMU paravirt ready)',
+      line: `Linear FB ${VM_CONSTANTS.FB_PHYS_BASE} cleared to #000000 (waiting for real guest XNU writes)`,
     },
     {
       delayMs: 650,
-      line: `AppleARMPE: memSize=1536MiB physBase=0x800000000 boot-args="${bootArgs}"`,
+      line: 'AIC @ 0x20E000000 · NVMe pread() + CNTVCT 24MHz timer armed',
     },
     {
       delayMs: 840,
-      line: 'AppleInterruptController (AIC) @ 0x20E000000 · NVMe pread() + Timer 24MHz online',
-    },
-    {
-      delayMs: 1020,
       line: options.hostWifiSlirp
         ? 'libslirp userspace NAT: DHCP lease 10.0.2.15 gw 10.0.2.2 dns 10.0.2.3'
         : 'libslirp userspace NAT: Đang tắt theo cấu hình người dùng',
     },
     {
-      delayMs: 1200,
+      delayMs: 1020,
       line: options.dummyStubs
         ? `ParavirtStubs: ${stubInfo.totalStubs} daemons stubbed (incl. purplebuddy Setup Wizard skip, -${stubInfo.savedRamMiB}MiB RAM)`
-        : 'launchd[1]: Standard daemon startup (full memory footprint)',
+        : 'ParavirtStubs: Disabled (standard daemon footprint)',
     },
   ];
-  return lines;
 }
 
 export function computePowerVolumeButtonState(
@@ -527,7 +614,7 @@ export function createSnapshotMetadata(params: {
 }): SnapshotSummary {
   const blockSizeBytes = 65536;
   const headerBytes = 272;
-  const fbBlocks = Math.ceil((VM_CONSTANTS.FB_WIDTH * VM_CONSTANTS.FB_HEIGHT * 4) / blockSizeBytes); // 62 blocks
+  const fbBlocks = Math.ceil((VM_CONSTANTS.FB_WIDTH * VM_CONSTANTS.FB_HEIGHT * 4) / blockSizeBytes);
   const kernelBaseBlocks = params.hasKernelCacheRaw ? 210 : 32;
   const runtimeDirtyBlocks = params.springBoardReady
     ? 96 + Math.min(64, Math.floor(params.insnCount / 5000))
@@ -677,5 +764,3 @@ export function planSplitArchiveImport(fileNames: string[]): SplitPartPlan {
     summaryVi,
   };
 }
-
-

@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Enable ccache automatically on GitHub Actions / local NDK builds to avoid CI timeouts
+# Enable ccache automatically on GitHub Actions / local NDK builds
 find_program(CCACHE_PROGRAM ccache)
 if(CCACHE_PROGRAM)
     set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
@@ -27,6 +27,20 @@ set_target_properties(core_sandbox PROPERTIES
     IMPORTED_LOCATION "${SANDBOX_SO_PATH}"
     IMPORTED_SONAME "libcore_sandbox.so"
 )
+
+# Optional Apple LZFSE C99 static library (fetched & cached by CI/CD)
+set(LZFSE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lzfse")
+set(HAS_REAL_LZFSE 0)
+if(EXISTS "${LZFSE_DIR}/src/lzfse.h")
+    file(GLOB LZFSE_C_SOURCES "${LZFSE_DIR}/src/*.c")
+    list(FILTER LZFSE_C_SOURCES EXCLUDE REGEX ".*/lzfse_main\\.c$")
+    if(LZFSE_C_SOURCES)
+        add_library(lzfse_static STATIC ${LZFSE_C_SOURCES})
+        target_include_directories(lzfse_static PUBLIC "${LZFSE_DIR}/src")
+        target_compile_options(lzfse_static PRIVATE -std=c99 -O2 -Wno-unused-parameter -Wno-sign-compare)
+        set(HAS_REAL_LZFSE 1)
+    endif()
+endif()
 
 # Optional Khronos SPIRV-Cross static compilation (fetched & cached by CI/CD)
 set(SPIRV_CROSS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/SPIRV-Cross")
@@ -51,6 +65,10 @@ add_library(xnu_loader STATIC
     src/xnu_loader.cpp
 )
 target_include_directories(xnu_loader PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(xnu_loader PRIVATE HAS_REAL_LZFSE=${HAS_REAL_LZFSE})
+if(HAS_REAL_LZFSE)
+    target_link_libraries(xnu_loader lzfse_static)
+endif()
 
 add_library(slirp_android STATIC
     src/slirp_net.cpp
@@ -58,7 +76,6 @@ add_library(slirp_android STATIC
 target_include_directories(slirp_android PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 add_library(metal2gles STATIC
-    src/apple_logo_fb.cpp
     src/metal2gles.cpp
 )
 target_include_directories(metal2gles PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -86,7 +103,10 @@ add_library(core_vm SHARED
 target_include_directories(core_vm PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
-target_compile_definitions(core_vm PRIVATE HAS_REAL_SPIRV_CROSS=${HAS_REAL_SPIRV_CROSS})
+target_compile_definitions(core_vm PRIVATE
+    HAS_REAL_SPIRV_CROSS=${HAS_REAL_SPIRV_CROSS}
+    HAS_REAL_LZFSE=${HAS_REAL_LZFSE}
+)
 
 find_library(LOG_LIB log REQUIRED)
 find_library(ANDROID_LIB android REQUIRED)
@@ -94,7 +114,11 @@ find_library(NATIVEWINDOW_LIB nativewindow REQUIRED)
 find_library(EGL_LIB EGL REQUIRED)
 find_library(GLESV3_LIB GLESv3 REQUIRED)
 
-target_link_libraries(xnu_loader ${LOG_LIB})
+if(HAS_REAL_LZFSE)
+    target_link_libraries(xnu_loader lzfse_static ${LOG_LIB})
+else()
+    target_link_libraries(xnu_loader ${LOG_LIB})
+endif()
 target_link_libraries(slirp_android ${LOG_LIB})
 target_link_libraries(metal2gles ${LOG_LIB} ${NATIVEWINDOW_LIB} ${EGL_LIB} ${GLESV3_LIB})
 target_link_libraries(d10ap_machine xnu_loader slirp_android metal2gles core_sandbox ${LOG_LIB})

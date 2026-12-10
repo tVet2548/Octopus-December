@@ -148,10 +148,10 @@ pub extern "C" fn sandbox_validate_macho(data_ptr: *const u8, data_len: usize) -
         let bytes = unsafe { slice::from_raw_parts(data_ptr, data_len) };
         match validate_macho_arm64(bytes) {
             Ok(info) => {
-                if info.has_text_segment && info.has_lc_main {
+                if info.has_text_segment && (info.has_lc_main || info.has_unix_thread) {
                     0
                 } else {
-                    set_last_error("Mach-O missing __TEXT or LC_MAIN");
+                    set_last_error("Mach-O missing __TEXT/__TEXT_EXEC or LC_MAIN/LC_UNIXTHREAD");
                     -2
                 }
             }

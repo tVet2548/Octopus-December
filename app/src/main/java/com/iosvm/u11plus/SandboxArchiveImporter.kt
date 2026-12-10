@@ -2,9 +2,11 @@ package com.iosvm.u11plus
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
@@ -20,7 +22,8 @@ data class ArchiveImportResult(
     val extractedFiles: Int,
     val totalBytesWritten: Long,
     val detectedFormat: String,
-    val summaryVi: String
+    val summaryVi: String,
+    val readyToBoot: Boolean = false
 )
 
 internal data class ParsedPartDescriptor(
@@ -62,6 +65,14 @@ object SandboxArchiveImporter {
         }
         if (rel.startsWith("ios11_sandbox/")) {
             rel = rel.removePrefix("ios11_sandbox/")
+        }
+        // Unwrap single outer container folder when known sandbox roots sit one level deep
+        for (marker in listOf("/firmware/", "/rootfs/", "/ios11_rootfs.img", "/sandbox_manifest.json")) {
+            val idx = rel.indexOf(marker)
+            if (idx > 0) {
+                rel = rel.substring(idx + 1)
+                break
+            }
         }
         if (rel.isEmpty() || rel == ".") return null
         val segments = rel.split('/')
@@ -119,7 +130,6 @@ object SandboxArchiveImporter {
                 )
             }
 
-            // Group split volumes (.7z.part01 + .7z.part02, .part00 + .part01, .7z.001 + .7z.002)
             val grouped = linkedMapOf<String, MutableList<PickedUriItem>>()
             for (item in items) {
                 grouped.getOrPut(item.parsed.groupKey) { mutableListOf() }.add(item)
@@ -135,16 +145,18 @@ object SandboxArchiveImporter {
                 val isSplitGroup = sortedGroup.size > 1 || first.parsed.partNumber != null
                 val lowerGroupKey = first.parsed.groupKey
 
-                // Fast-path: single standalone .zip streams straight from ContentResolver without temp disk copy
-                if (!isSplitGroup && lowerGroupKey.endsWith(".zip")) {
-                    formatsUsed.add("zip")
-                    onProgress(15, "Đang giải nén ZIP: ${first.displayName}...")
+                // Fast-path: .ipsw or standalone .zip streams straight from ContentResolver
+                if (!isSplitGroup && (lowerGroupKey.endsWith(".zip") || lowerGroupKey.endsWith(".ipsw"))) {
+                    val isIpsw = lowerGroupKey.endsWith(".ipsw")
+                    formatsUsed.add(if (isIpsw) "ipsw" else "zip")
+                    onProgress(15, "Đang giải nén ${if (isIpsw) "IPSW" else "ZIP"}: ${first.displayName}...")
                     resolver.openInputStream(first.uri)?.use { rawIn ->
                         val (cnt, bytes) = extractZipStream(
                             zipIn = ZipInputStream(BufferedInputStream(rawIn, STREAM_BUFFER_BYTES)),
                             canonicalRoot = canonicalRoot,
+                            isIpswArchive = isIpsw,
                             onEntry = { rel ->
-                                onProgress(65, "Đang giải nén ZIP: $rel")
+                                onProgress(65, "Đang trích xuất: $rel")
                             }
                         )
                         totalFiles += cnt
@@ -153,7 +165,7 @@ object SandboxArchiveImporter {
                     continue
                 }
 
-                // Fast-path: single uncompressed known firmware/rootfs file (not .7z / .zip / .part)
+                // Fast-path: single uncompressed firmware/rootfs file (not .7z / .zip / .ipsw / .part)
                 if (!isSplitGroup && !lowerGroupKey.endsWith(".7z")) {
                     val destFile = resolveDirectSandboxTarget(canonicalRoot, first.displayName)
                     if (destFile != null) {
@@ -216,7 +228,6 @@ object SandboxArchiveImporter {
                     }
                 }
 
-                // Inspect magic bytes of assembled stream to choose real extractor
                 val magic = readHeaderMagic(assembledFile)
                 when {
                     isSevenZipMagic(magic) -> {
@@ -233,20 +244,22 @@ object SandboxArchiveImporter {
                         totalBytes += bytes
                     }
                     isZipMagic(magic) -> {
-                        formatsUsed.add(if (isSplitGroup) "zip.part" else "zip")
+                        val isIpsw = lowerGroupKey.endsWith(".ipsw")
+                        formatsUsed.add(if (isIpsw) "ipsw" else if (isSplitGroup) "zip.part" else "zip")
                         FileInputStream(assembledFile).use { fin ->
                             val (cnt, bytes) = extractZipStream(
                                 zipIn = ZipInputStream(BufferedInputStream(fin, STREAM_BUFFER_BYTES)),
                                 canonicalRoot = canonicalRoot,
+                                isIpswArchive = isIpsw,
                                 onEntry = { rel ->
-                                    onProgress(70, "Đang giải nén ZIP: $rel")
+                                    onProgress(70, "Đang giải nén: $rel")
                                 }
                             )
                             totalFiles += cnt
                             totalBytes += bytes
                         }
                     }
-                    lowerGroupKey.contains("rootfs") || lowerGroupKey.endsWith(".img") -> {
+                    lowerGroupKey.contains("rootfs") || lowerGroupKey.endsWith(".img") || lowerGroupKey.endsWith(".dmg") -> {
                         formatsUsed.add("rootfs.part")
                         onProgress(80, "Đang hoàn tất tệp ios11_rootfs.img...")
                         val destRootfs = File(canonicalRoot, "ios11_rootfs.img")
@@ -264,29 +277,25 @@ object SandboxArchiveImporter {
                             extractedFiles = 0,
                             totalBytesWritten = 0L,
                             detectedFormat = "unknown",
-                            summaryVi = "Không nhận dạng được định dạng tệp ghép (${first.displayName}). Hãy đảm bảo đã chọn đủ toàn bộ các phần .7z.part01, .7z.part02..."
+                            summaryVi = "Không nhận dạng được định dạng tệp ghép (${first.displayName}). Hãy chọn .ipsw, bộ .7z.part01/.part02, .zip hoặc file kernelcache/rootfs."
                         )
                     }
                 }
                 assembledFile.delete()
             }
 
-            // If user extracted nested .part00 / .part01 RootFS chunks from .zip files, auto-merge them
             val mergedRootfsBytes = autoMergeRootfsPartsIfPresent(canonicalRoot, onProgress)
             if (mergedRootfsBytes > 0L) {
                 formatsUsed.add("auto-merged-rootfs")
                 totalBytes = maxOf(totalBytes, mergedRootfsBytes)
             }
 
-            onProgress(100, "Hoàn tất nhập dữ liệu Sandbox!")
-            val fmtLabel = formatsUsed.joinToString("+").ifEmpty { "archive" }
-            val writtenMiB = totalBytes / (1024L * 1024L)
-            return ArchiveImportResult(
-                ok = totalFiles > 0,
-                extractedFiles = totalFiles,
-                totalBytesWritten = totalBytes,
-                detectedFormat = fmtLabel,
-                summaryVi = "Đã nhập & giải nén thành công $totalFiles tệp ($writtenMiB MiB · $fmtLabel) vào ios11_sandbox/."
+            return finalizeAndProcessSandbox(
+                canonicalRoot = canonicalRoot,
+                totalFiles = totalFiles,
+                totalBytes = totalBytes,
+                fmtLabel = formatsUsed.joinToString("+").ifEmpty { "archive" },
+                onProgress = onProgress
             )
         } catch (t: Throwable) {
             return ArchiveImportResult(
@@ -299,6 +308,156 @@ object SandboxArchiveImporter {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    fun importTreeUriIntoSandbox(
+        context: Context,
+        treeUri: Uri,
+        sandboxRoot: File,
+        onProgress: (percent: Int, statusVi: String) -> Unit
+    ): ArchiveImportResult {
+        sandboxRoot.mkdirs()
+        val canonicalRoot = sandboxRoot.canonicalFile
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri) ?: return ArchiveImportResult(
+            ok = false,
+            extractedFiles = 0,
+            totalBytesWritten = 0L,
+            detectedFormat = "folder",
+            summaryVi = "Không đọc được ID thư mục đã chọn."
+        )
+
+        var totalFiles = 0
+        var totalBytes = 0L
+        val buf = ByteArray(STREAM_BUFFER_BYTES)
+
+        try {
+            val resolver = context.contentResolver
+            val queue = ArrayDeque<Pair<String, String>>()
+            queue.addLast(rootDocId to "")
+
+            onProgress(15, "Đang quét thư mục iOS đã giải nén...")
+            while (queue.isNotEmpty()) {
+                val (docId, relPrefix) = queue.removeFirst()
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+                val projection = arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                )
+                resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    while (cursor.moveToNext()) {
+                        val childId = if (idCol >= 0) cursor.getString(idCol) else null
+                        val childName = if (nameCol >= 0) cursor.getString(nameCol) else null
+                        val mime = if (mimeCol >= 0) cursor.getString(mimeCol) else ""
+                        if (childId.isNullOrBlank() || childName.isNullOrBlank()) continue
+                        if (childName == "_import_tmp" || childName.startsWith(".")) continue
+
+                        val relPath = if (relPrefix.isEmpty()) childName else "$relPrefix/$childName"
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            queue.addLast(childId to relPath)
+                        } else {
+                            val normalized = normalizeSandboxRelativePath(relPath) ?: continue
+                            val dest = resolveExtractedRelTarget(canonicalRoot, normalized)
+                            if (!dest.path.startsWith(canonicalRoot.path + File.separator) && dest != canonicalRoot) {
+                                throw SecurityException("Chặn ghi ngoài Sandbox: $relPath")
+                            }
+                            dest.parentFile?.mkdirs()
+                            val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                            onProgress(
+                                minOf(88, 20 + totalFiles * 3),
+                                "Đang nhập từ thư mục: $normalized"
+                            )
+                            resolver.openInputStream(childUri)?.use { src ->
+                                FileOutputStream(dest).use { dst ->
+                                    while (true) {
+                                        val r = src.read(buf)
+                                        if (r <= 0) break
+                                        dst.write(buf, 0, r)
+                                        totalBytes += r
+                                    }
+                                }
+                            }
+                            totalFiles++
+                        }
+                    }
+                }
+            }
+
+            val mergedBytes = autoMergeRootfsPartsIfPresent(canonicalRoot, onProgress)
+            if (mergedBytes > 0L) {
+                totalBytes = maxOf(totalBytes, mergedBytes)
+            }
+
+            return finalizeAndProcessSandbox(
+                canonicalRoot = canonicalRoot,
+                totalFiles = totalFiles,
+                totalBytes = totalBytes,
+                fmtLabel = "folder",
+                onProgress = onProgress
+            )
+        } catch (t: Throwable) {
+            return ArchiveImportResult(
+                ok = false,
+                extractedFiles = totalFiles,
+                totalBytesWritten = totalBytes,
+                detectedFormat = "folder",
+                summaryVi = "Lỗi nhập thư mục: ${t.message ?: t.javaClass.simpleName}"
+            )
+        }
+    }
+
+    private fun finalizeAndProcessSandbox(
+        canonicalRoot: File,
+        totalFiles: Int,
+        totalBytes: Long,
+        fmtLabel: String,
+        onProgress: (percent: Int, statusVi: String) -> Unit
+    ): ArchiveImportResult {
+        val writtenMiB = totalBytes / (1024L * 1024L)
+        if (totalFiles <= 0) {
+            return ArchiveImportResult(
+                ok = false,
+                extractedFiles = 0,
+                totalBytesWritten = 0L,
+                detectedFormat = fmtLabel,
+                summaryVi = "Không tìm thấy tệp hợp lệ nào để chép vào ios11_sandbox/."
+            )
+        }
+
+        if (NativeVmBridge.isNativeLoaded) {
+            onProgress(94, "Đang giải mã & xác thực Mach-O / DeviceTree / RootFS...")
+            NativeVmBridge.nativeInitSandbox(canonicalRoot.absolutePath)
+            val inspectionJson = NativeVmBridge.nativeProcessIosSandbox(canonicalRoot.absolutePath)
+            try {
+                val obj = JSONObject(inspectionJson)
+                val readyToBoot = obj.optBoolean("readyToBoot")
+                val kernelRealMacho = obj.optBoolean("kernelRealMacho")
+                val nativeSummary = obj.optString("summaryVi")
+                onProgress(100, "Hoàn tất xử lý tệp iOS ($totalFiles tệp · $writtenMiB MiB)")
+                return ArchiveImportResult(
+                    ok = true,
+                    extractedFiles = totalFiles,
+                    totalBytesWritten = totalBytes,
+                    detectedFormat = fmtLabel,
+                    summaryVi = "Đã nhập $totalFiles tệp ($writtenMiB MiB · $fmtLabel).\n$nativeSummary",
+                    readyToBoot = readyToBoot && kernelRealMacho
+                )
+            } catch (_: Throwable) {
+                // Fall back to plain summary below
+            }
+        }
+
+        onProgress(100, "Đã chép xong $totalFiles tệp ($writtenMiB MiB)")
+        return ArchiveImportResult(
+            ok = true,
+            extractedFiles = totalFiles,
+            totalBytesWritten = totalBytes,
+            detectedFormat = fmtLabel,
+            summaryVi = "Đã nhập $totalFiles tệp ($writtenMiB MiB · $fmtLabel) vào ios11_sandbox/."
+        )
     }
 
     private fun extractSevenZipFile(
@@ -380,7 +539,7 @@ object SandboxArchiveImporter {
                             val pctMatch = PROGRESS_PCT_REGEX.find(line)
                             if (pctMatch != null) {
                                 val rawPct = (pctMatch.groupValues[1].toIntOrNull() ?: 0).coerceIn(0, 100)
-                                val mapped = (46 + (rawPct * 48) / 100).coerceIn(46, 94)
+                                val mapped = (46 + (rawPct * 46) / 100).coerceIn(46, 92)
                                 if (mapped > lastReportedPct) {
                                     lastReportedPct = mapped
                                     val detail = line.substringAfter('-', "").trim().ifEmpty { "đang xả dữ liệu" }
@@ -409,7 +568,7 @@ object SandboxArchiveImporter {
             error("7zz giải nén thất bại (mã $exitCode): $diag")
         }
 
-        onProgress(95, "Đang kiểm tra bảo mật Sandbox & chuyển tệp vào ios11_sandbox/...")
+        onProgress(93, "Đang chuyển tệp đã xả vào ios11_sandbox/...")
         var count = 0
         var writtenTotal = 0L
         val stageCanonical = stageDir.canonicalFile
@@ -421,7 +580,7 @@ object SandboxArchiveImporter {
             }
             val relFromStage = item.canonicalFile.relativeTo(stageCanonical).path
             val normalizedRel = normalizeSandboxRelativePath(relFromStage) ?: return@forEach
-            val dest = File(canonicalRoot, normalizedRel).canonicalFile
+            val dest = resolveExtractedRelTarget(canonicalRoot, normalizedRel)
             if (!dest.path.startsWith(canonicalRoot.path + File.separator) && dest != canonicalRoot) {
                 throw SecurityException("Chặn ghi ngoài Sandbox: $relFromStage")
             }
@@ -454,7 +613,6 @@ object SandboxArchiveImporter {
         var estimatedUncompressed = 0L
 
         try {
-            // Compute total uncompressed size for smooth percentage telemetry
             SevenZFile.builder().setFile(sevenZSource).get().use { szScan ->
                 var e: SevenZArchiveEntry? = szScan.nextEntry
                 while (e != null) {
@@ -471,7 +629,7 @@ object SandboxArchiveImporter {
                 while (entry != null) {
                     val rel = normalizeSandboxRelativePath(entry.name)
                     if (rel != null) {
-                        val dest = File(canonicalRoot, rel).canonicalFile
+                        val dest = resolveExtractedRelTarget(canonicalRoot, rel)
                         if (!dest.path.startsWith(canonicalRoot.path + File.separator) && dest != canonicalRoot) {
                             throw SecurityException("Chặn ghi ngoài Sandbox: ${entry.name}")
                         }
@@ -486,7 +644,7 @@ object SandboxArchiveImporter {
                                     out.write(buf, 0, read)
                                     writtenTotal += read
                                     val pct = if (estimatedUncompressed > 0L) {
-                                        (45 + ((writtenTotal * 52L) / estimatedUncompressed)).toInt().coerceIn(45, 97)
+                                        (45 + ((writtenTotal * 48L) / estimatedUncompressed)).toInt().coerceIn(45, 93)
                                     } else {
                                         75
                                     }
@@ -512,31 +670,41 @@ object SandboxArchiveImporter {
     private fun extractZipStream(
         zipIn: ZipInputStream,
         canonicalRoot: File,
+        isIpswArchive: Boolean,
         onEntry: (String) -> Unit
     ): Pair<Int, Long> {
         var count = 0
         var writtenTotal = 0L
+        var largestIpswDmgBytes = 0L
         val buf = ByteArray(STREAM_BUFFER_BYTES)
         var entry: ZipEntry? = zipIn.nextEntry
         while (entry != null) {
             val rel = normalizeSandboxRelativePath(entry.name)
-            if (rel != null) {
-                val dest = File(canonicalRoot, rel).canonicalFile
-                if (!dest.path.startsWith(canonicalRoot.path + File.separator) && dest != canonicalRoot) {
-                    throw SecurityException("Chặn giải nén ZIP ngoài Sandbox: ${entry.name}")
-                }
-                if (entry.isDirectory) {
-                    dest.mkdirs()
+            if (rel != null && !entry.isDirectory) {
+                val dest = if (isIpswArchive) {
+                    resolveIpswEntryTarget(canonicalRoot, rel, entry.size, largestIpswDmgBytes)
                 } else {
+                    resolveExtractedRelTarget(canonicalRoot, rel)
+                }
+
+                if (dest != null) {
+                    if (!dest.path.startsWith(canonicalRoot.path + File.separator) && dest != canonicalRoot) {
+                        throw SecurityException("Chặn giải nén ngoài Sandbox: ${entry.name}")
+                    }
                     dest.parentFile?.mkdirs()
-                    onEntry(rel)
+                    onEntry(dest.relativeTo(canonicalRoot).path)
+                    var entryWritten = 0L
                     FileOutputStream(dest).use { out ->
                         while (true) {
                             val r = zipIn.read(buf)
                             if (r <= 0) break
                             out.write(buf, 0, r)
+                            entryWritten += r
                             writtenTotal += r
                         }
+                    }
+                    if (isIpswArchive && dest.name == "ios11_rootfs.img") {
+                        largestIpswDmgBytes = maxOf(largestIpswDmgBytes, entryWritten)
                     }
                     count++
                 }
@@ -545,6 +713,36 @@ object SandboxArchiveImporter {
             entry = zipIn.nextEntry
         }
         return count to writtenTotal
+    }
+
+    private fun resolveIpswEntryTarget(
+        canonicalRoot: File,
+        rel: String,
+        entrySize: Long,
+        largestRootfsSoFar: Long
+    ): File? {
+        val base = rel.substringAfterLast('/')
+        val lowerBase = base.lowercase(Locale.US)
+        val lowerRel = rel.lowercase(Locale.US)
+
+        return when {
+            lowerBase.startsWith("kernelcache") ->
+                File(canonicalRoot, "firmware/$base").canonicalFile
+            lowerBase.startsWith("devicetree") &&
+                (lowerBase.contains("d10ap") || !lowerBase.contains("d101ap") && !lowerBase.contains("n71")) ->
+                File(canonicalRoot, "firmware/$base").canonicalFile
+            lowerRel.endsWith(".dmg") && !rel.contains('/') -> {
+                // Top-level .dmg in IPSW: largest is the RootFS DMG, smaller ones are restore ramdisks
+                if (entrySize >= largestRootfsSoFar && (entrySize > 128L * 1024L * 1024L || largestRootfsSoFar == 0L)) {
+                    File(canonicalRoot, "ios11_rootfs.img").canonicalFile
+                } else {
+                    File(canonicalRoot, "firmware/$base").canonicalFile
+                }
+            }
+            lowerBase == "buildmanifest.plist" ->
+                File(canonicalRoot, "firmware/$base").canonicalFile
+            else -> null
+        }
     }
 
     private fun autoMergeRootfsPartsIfPresent(
@@ -561,7 +759,7 @@ object SandboxArchiveImporter {
 
         if (partFiles.isEmpty()) return 0L
 
-        onProgress(92, "Đang tự động ghép ${partFiles.size} mảnh ios11_rootfs.img.part*...")
+        onProgress(90, "Đang tự động ghép ${partFiles.size} mảnh ios11_rootfs.img.part*...")
         val outImg = File(canonicalRoot, "ios11_rootfs.img")
         val buf = ByteArray(STREAM_BUFFER_BYTES)
         var total = 0L
@@ -581,15 +779,24 @@ object SandboxArchiveImporter {
         return total
     }
 
+    private fun resolveExtractedRelTarget(canonicalRoot: File, normalizedRel: String): File {
+        if (!normalizedRel.contains('/')) {
+            val mapped = resolveDirectSandboxTarget(canonicalRoot, normalizedRel)
+            if (mapped != null) return mapped.canonicalFile
+        }
+        return File(canonicalRoot, normalizedRel).canonicalFile
+    }
+
     private fun resolveDirectSandboxTarget(canonicalRoot: File, fileName: String): File? {
         val lower = fileName.lowercase(Locale.US)
         return when {
-            lower == "kernelcache.raw" ||
-                lower == "kernelcache.d10ap.im4p.payload" ||
-                lower == "devicetree.raw" ||
-                lower == "devicetree.d10ap.raw" ||
-                lower == "ramdisk.d10ap.raw" -> File(canonicalRoot, "firmware/$fileName")
-            lower == "ios11_rootfs.img" || lower == "sandbox_manifest.json" -> File(canonicalRoot, fileName)
+            lower.startsWith("kernelcache") ||
+                lower.startsWith("devicetree") ||
+                lower.startsWith("ramdisk") ||
+                lower.endsWith(".im4p") -> File(canonicalRoot, "firmware/$fileName")
+            lower == "ios11_rootfs.img" || lower.endsWith(".dmg") ->
+                File(canonicalRoot, "ios11_rootfs.img")
+            lower == "sandbox_manifest.json" -> File(canonicalRoot, fileName)
             else -> null
         }
     }

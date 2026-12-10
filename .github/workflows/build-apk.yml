@@ -99,6 +99,20 @@ jobs:
             https://github.com/KhronosGroup/SPIRV-Cross.git \
             core-vm/third_party/SPIRV-Cross
 
+      - name: Cache Apple LZFSE source (lzfse/lzfse)
+        id: cache-lzfse
+        uses: actions/cache@v4
+        with:
+          path: core-vm/third_party/lzfse
+          key: apple-lzfse-master-v1
+
+      - name: Fetch Apple LZFSE if not cached
+        if: steps.cache-lzfse.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p core-vm/third_party
+          git clone --depth 1 https://github.com/lzfse/lzfse.git \
+            core-vm/third_party/lzfse
+
       - name: Cache 7-Zip source (ip7z/7zip 24.09)
         id: cache-7zip
         uses: actions/cache@v4

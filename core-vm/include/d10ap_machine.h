@@ -29,12 +29,16 @@ struct VmBootConfig {
 
 struct VmRuntimeStatus {
     bool running = false;
-    bool usedDiagnosticKernel = false;
     std::string sourceFormat;
     uint64_t instructionsExecuted = 0;
     uint64_t uptimeMs = 0;
     uint64_t uartLinesEmitted = 0;
     uint64_t gpuFramesPresented = 0;
+    uint64_t guestFbWrites = 0;
+    uint64_t guestPc = 0;
+    bool mmuEnabled = false;
+    uint32_t unhandledOpcode = 0;
+    uint64_t unhandledOpcodePc = 0;
     uint32_t vcpuThreads = 0;
     bool springBoardReady = false;
     bool guestOwnsFramebuffer = false;
@@ -44,6 +48,7 @@ struct VmRuntimeStatus {
     SlirpStats slirp;
     ParavirtStubSummary paravirtStubs;
     WatchdogSnapshot watchdog;
+    std::string haltReason;
     std::string lastError;
 };
 
@@ -87,15 +92,29 @@ private:
         uint32_t cpuId = 0;
         std::array<uint64_t, 31> x{}; // x0..x30 (x29=FP, x30=LR)
         uint64_t sp = 0;
+        uint64_t spEl0 = 0;
         uint64_t pc = 0;
         uint32_t nzcv = 0; // bit 31=N, 30=Z, 29=C, 28=V
+        uint32_t daif = 0x3C0U;
+        uint32_t spSel = 1U;
+        uint64_t tpidrEl0 = 0;
+        uint64_t tpidrRoEl0 = 0;
         uint64_t tpidrEl1 = 0;
         uint64_t ttbr0El1 = 0;
         uint64_t ttbr1El1 = 0;
         uint64_t tcrEl1 = 0;
         uint64_t mairEl1 = 0;
         uint64_t sctlrEl1 = 0;
+        uint64_t cpacrEl1 = 0x300000ULL;
         uint64_t vbarEl1 = 0;
+        uint64_t elrEl1 = 0;
+        uint64_t spsrEl1 = 0;
+        uint64_t esrEl1 = 0;
+        uint64_t farEl1 = 0;
+        uint64_t cntkctlEl1 = 0;
+        uint64_t contextidrEl1 = 0;
+        bool exclusiveValid = false;
+        uint64_t exclusiveAddr = 0;
         bool halted = false;
     };
 
@@ -120,7 +139,6 @@ private:
 
     void runCpuLoop(uint32_t cpuIdx);
     void runNetworkPollLoop();
-    void updateGuestFramebufferLocked(uint64_t elapsedMs);
     bool stepInstruction(Arm64VcpuState& cpu);
 
     uint64_t readPhysical(uint64_t addr, uint8_t sizeBytes, const Arm64VcpuState* cpu = nullptr);
@@ -166,13 +184,16 @@ private:
     uint64_t lastTouchLogMs_ = 0;
     std::atomic<uint64_t> insnCount_{0};
     std::atomic<uint64_t> gpuFramesPresented_{0};
-    std::atomic<uint64_t> fbFrameTick_{0};
+    std::atomic<uint64_t> guestFbWrites_{0};
     std::atomic<uint32_t> activeVcpuCount_{0};
     std::atomic<bool> springBoardReady_{false};
     std::atomic<bool> guestOwnsFramebuffer_{false};
     std::atomic<bool> displayAsleep_{false};
     std::atomic<uint32_t> guestVolumePercent_{65};
     std::atomic<bool> reduceShaderLoad_{true};
+    uint32_t unhandledOpcode_ = 0;
+    uint64_t unhandledOpcodePc_ = 0;
+    std::string haltReason_;
     std::string lastError_;
 
     std::vector<std::thread> vcpuWorkers_;

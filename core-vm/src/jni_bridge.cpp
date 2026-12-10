@@ -6,11 +6,13 @@
 #include "touch_mapper.h"
 #include "vm_config.h"
 #include "watchdog.h"
+#include "xnu_loader.h"
 
 #include <android/native_window_jni.h>
 #include <jni.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -61,6 +63,7 @@ std::string jsonEscape(const std::string& s) {
         if (c == '"') out += "\\\"";
         else if (c == '\\') out += "\\\\";
         else if (c == '\n') out += "\\n";
+        else if (c == '\r') continue;
         else out += c;
     }
     return out;
@@ -76,6 +79,22 @@ Java_com_iosvm_u11plus_NativeVmBridge_nativeInitSandbox(
     if (root.empty()) return -1;
     iosvm::DualLogger::instance().initialize(root + "/logs");
     return sandbox_init(root.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_iosvm_u11plus_NativeVmBridge_nativeInspectIosSandbox(
+        JNIEnv* env, jobject /*thiz*/, jstring sandboxRoot) {
+    const std::string root = jstringToStd(env, sandboxRoot);
+    const auto info = iosvm::inspectIosSandboxArtifacts(root);
+    return env->NewStringUTF(info.toJson().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_iosvm_u11plus_NativeVmBridge_nativeProcessIosSandbox(
+        JNIEnv* env, jobject /*thiz*/, jstring sandboxRoot) {
+    const std::string root = jstringToStd(env, sandboxRoot);
+    const auto info = iosvm::processIosSandboxArtifacts(root);
+    return env->NewStringUTF(info.toJson().c_str());
 }
 
 JNIEXPORT jstring JNICALL
@@ -184,7 +203,6 @@ Java_com_iosvm_u11plus_NativeVmBridge_nativeGetRecentLogs(
     return env->NewStringUTF(joined.c_str());
 }
 
-// Phase 2 + 3 JNI Bindings: D10AP Machine + XNU Loader + libslirp NAT + Metal2GLES
 JNIEXPORT jboolean JNICALL
 Java_com_iosvm_u11plus_NativeVmBridge_nativeStartD10ApVm(
         JNIEnv* env, jobject /*thiz*/,
@@ -215,15 +233,24 @@ JNIEXPORT jstring JNICALL
 Java_com_iosvm_u11plus_NativeVmBridge_nativeGetD10ApStatusJson(
         JNIEnv* env, jobject /*thiz*/) {
     const auto st = gD10ApVm.status();
+    char pcBuf[32], opcPcBuf[32], opcBuf[16];
+    std::snprintf(pcBuf, sizeof(pcBuf), "0x%llx", static_cast<unsigned long long>(st.guestPc));
+    std::snprintf(opcPcBuf, sizeof(opcPcBuf), "0x%llx", static_cast<unsigned long long>(st.unhandledOpcodePc));
+    std::snprintf(opcBuf, sizeof(opcBuf), "0x%08x", st.unhandledOpcode);
+
     std::ostringstream js;
     js << "{"
        << "\"running\":" << (st.running ? "true" : "false") << ","
-       << "\"usedDiagnosticKernel\":" << (st.usedDiagnosticKernel ? "true" : "false") << ","
        << "\"sourceFormat\":\"" << jsonEscape(st.sourceFormat) << "\","
        << "\"instructionsExecuted\":" << st.instructionsExecuted << ","
        << "\"uptimeMs\":" << st.uptimeMs << ","
        << "\"uartLinesEmitted\":" << st.uartLinesEmitted << ","
        << "\"gpuFramesPresented\":" << st.gpuFramesPresented << ","
+       << "\"guestFbWrites\":" << st.guestFbWrites << ","
+       << "\"guestPc\":\"" << pcBuf << "\","
+       << "\"mmuEnabled\":" << (st.mmuEnabled ? "true" : "false") << ","
+       << "\"unhandledOpcode\":\"" << (st.unhandledOpcode != 0 ? opcBuf : "") << "\","
+       << "\"unhandledOpcodePc\":\"" << (st.unhandledOpcodePc != 0 ? opcPcBuf : "") << "\","
        << "\"vcpuThreads\":" << st.vcpuThreads << ","
        << "\"springBoardReady\":" << (st.springBoardReady ? "true" : "false") << ","
        << "\"guestOwnsFramebuffer\":" << (st.guestOwnsFramebuffer ? "true" : "false") << ","
@@ -240,6 +267,7 @@ Java_com_iosvm_u11plus_NativeVmBridge_nativeGetD10ApStatusJson(
        << "\"watchdogState\":" << static_cast<int32_t>(st.watchdog.state) << ","
        << "\"watchdogMsg\":\"" << jsonEscape(st.watchdog.statusMessageVi) << "\","
        << "\"safeModeNextBoot\":" << (st.watchdog.safeModeNextBoot ? "true" : "false") << ","
+       << "\"haltReason\":\"" << jsonEscape(st.haltReason) << "\","
        << "\"lastError\":\"" << jsonEscape(st.lastError) << "\""
        << "}";
     return env->NewStringUTF(js.str().c_str());
@@ -260,7 +288,6 @@ Java_com_iosvm_u11plus_NativeVmBridge_nativeSendVirtualKey(
     gD10ApVm.sendVirtualKey(jstringToStd(env, keyName));
 }
 
-// Phase 3 JNI Bindings: AHardwareBuffer + EGLImageKHR + Metal2GLES + VSync + Multitouch
 JNIEXPORT jboolean JNICALL
 Java_com_iosvm_u11plus_NativeVmBridge_nativeInitDisplaySurface(
         JNIEnv* env, jobject /*thiz*/,
@@ -361,7 +388,6 @@ Java_com_iosvm_u11plus_NativeVmBridge_nativeGetMetal2GlesStats(
     return env->NewStringUTF(js.str().c_str());
 }
 
-// Phase 4 JNI Bindings: 3s Snapshot (snapshot.vm), 2-Way Clipboard, Quick Text Input & Screenshot
 JNIEXPORT jstring JNICALL
 Java_com_iosvm_u11plus_NativeVmBridge_nativeSaveSnapshot(
         JNIEnv* env, jobject /*thiz*/, jstring snapshotPath) {

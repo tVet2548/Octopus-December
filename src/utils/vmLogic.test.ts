@@ -7,6 +7,7 @@ import {
   computePowerVolumeButtonState,
   computeVsyncFrameBudget,
   createSnapshotMetadata,
+  evaluateIosArtifactStatus,
   evaluateWatchdogTick,
   formatLogZipFilename,
   KEPT_ESSENTIAL_SERVICES,
@@ -81,7 +82,49 @@ test('evaluateWatchdogTick handles 15s warning, 30s hang, 20s GPU stall, and pan
   assert.equal(panic.safeModeNextBoot, true);
 });
 
-test('buildD10ApBootSequence and runSlirpNatSimulation produce valid Phase 2 boot output', () => {
+test('evaluateIosArtifactStatus rejects missing, compressed, encrypted kernels and raw DMG, refusing fake boot', () => {
+  const missing = evaluateIosArtifactStatus({
+    kernelFormat: 'missing',
+    rootfsFormat: 'missing',
+    setupBypassSeeded: true,
+  });
+  assert.equal(missing.readyToBoot, false);
+
+  const compressed = evaluateIosArtifactStatus({
+    kernelFormat: 'lzfse-bvx2',
+    rootfsFormat: 'gpt-raw',
+    setupBypassSeeded: true,
+  });
+  assert.equal(compressed.readyToBoot, false);
+  assert.equal(compressed.kernelNeedsProcessing, true);
+
+  const dmgNotExtracted = evaluateIosArtifactStatus({
+    kernelFormat: 'macho-raw',
+    rootfsFormat: 'udif-koly-dmg',
+    setupBypassSeeded: true,
+  });
+  assert.equal(dmgNotExtracted.readyToBoot, false);
+  assert.equal(dmgNotExtracted.kernelRealMacho, true);
+  assert.equal(dmgNotExtracted.rootfsRawReady, false);
+
+  const ready = evaluateIosArtifactStatus({
+    kernelFormat: 'macho-raw',
+    rootfsFormat: 'gpt-raw',
+    setupBypassSeeded: true,
+  });
+  assert.equal(ready.readyToBoot, true);
+});
+
+test('buildD10ApBootSequence returns empty when no real Mach-O kernel is present and formats valid boot sequence', () => {
+  const refused = buildD10ApBootSequence({
+    verboseBoot: true,
+    hostWifiSlirp: true,
+    dummyStubs: true,
+    safeMode: false,
+    hasKernelCacheRaw: false,
+  });
+  assert.equal(refused.length, 0);
+
   const seq = buildD10ApBootSequence({
     verboseBoot: true,
     hostWifiSlirp: true,
@@ -89,10 +132,10 @@ test('buildD10ApBootSequence and runSlirpNatSimulation produce valid Phase 2 boo
     safeMode: true,
     hasKernelCacheRaw: true,
   });
-  assert.equal(seq.length, 7);
+  assert.equal(seq.length, 6);
   assert.ok(seq[0].line.includes('macho-raw'));
-  assert.ok(seq[3].line.includes('-v -x'));
-  assert.ok(seq[5].line.includes('10.0.2.15'));
+  assert.ok(seq[1].line.includes('-v -x'));
+  assert.ok(seq[4].line.includes('10.0.2.15'));
 
   const slirpOn = runSlirpNatSimulation(true);
   assert.equal(slirpOn.ok, true);

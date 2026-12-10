@@ -2,10 +2,17 @@
 #include "dual_logger.h"
 #include "vm_config.h"
 
+#if defined(HAS_REAL_LZFSE) && HAS_REAL_LZFSE
+#include "lzfse.h"
+#endif
+
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 
 namespace fs = std::filesystem;
 
@@ -17,6 +24,7 @@ constexpr uint32_t kMhMagic64 = 0xFEEDFACFU;
 constexpr uint32_t kCpuTypeArm64 = 0x0100000CU;
 constexpr uint32_t kLcUnixThread = 0x5U;
 constexpr uint32_t kLcSegment64 = 0x19U;
+constexpr uint32_t kLcMain = 0x80000028U;
 
 uint32_t readBe32(const uint8_t* p) {
     return (static_cast<uint32_t>(p[0]) << 24) |
@@ -37,30 +45,43 @@ uint64_t readLe64(const uint8_t* p) {
            (static_cast<uint64_t>(readLe32(p + 4)) << 32);
 }
 
-bool readFileBytes(const fs::path& path, std::vector<uint8_t>& out) {
+bool hasMagicAt(const uint8_t* p, size_t avail, const char* magic, size_t magicLen) {
+    return avail >= magicLen && std::memcmp(p, magic, magicLen) == 0;
+}
+
+bool isLzfseBlockMagic(const uint8_t* p, size_t avail) {
+    return hasMagicAt(p, avail, "bvx2", 4) ||
+           hasMagicAt(p, avail, "bvx1", 4) ||
+           hasMagicAt(p, avail, "bvxn", 4) ||
+           hasMagicAt(p, avail, "bvx-", 4);
+}
+
+bool readFileBytes(const fs::path& path, std::vector<uint8_t>& out, size_t maxBytes = 256ULL * 1024ULL * 1024ULL) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) return false;
     const std::streamsize sz = f.tellg();
-    if (sz <= 0 || sz > 256 * 1024 * 1024) return false;
+    if (sz <= 0 || static_cast<uint64_t>(sz) > maxBytes) return false;
     out.resize(static_cast<size_t>(sz));
     f.seekg(0, std::ios::beg);
     return f.read(reinterpret_cast<char*>(out.data()), sz).good();
 }
 
-// Strips optional ASN.1 DER IM4P wrapper if present, returning inner payload slice.
-std::vector<uint8_t> unwrapIm4pIfPresent(const std::vector<uint8_t>& raw) {
-    if (raw.size() >= 8 && raw[0] == 0x30) {
-        // Locate `complzss` or `bvx2` or Mach-O magic inside IM4P header window (first 256 bytes)
-        const size_t scanLimit = std::min<size_t>(raw.size(), 256);
-        for (size_t i = 0; i + 8 <= scanLimit; ++i) {
-            if (std::memcmp(raw.data() + i, "complzss", 8) == 0 ||
-                std::memcmp(raw.data() + i, "bvx2", 4) == 0 ||
-                readLe32(raw.data() + i) == kMhMagic64) {
-                return std::vector<uint8_t>(raw.begin() + static_cast<std::ptrdiff_t>(i), raw.end());
-            }
-        }
+bool writeFileBytes(const fs::path& path, const std::vector<uint8_t>& data) {
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    const fs::path tmpPath = fs::path(path.string() + ".tmp");
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return false;
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        if (!out.good()) return false;
     }
-    return raw;
+    fs::rename(tmpPath, path, ec);
+    if (ec) {
+        fs::remove(tmpPath, ec);
+        return false;
+    }
+    return true;
 }
 
 uint32_t computeAdler32(const uint8_t* data, size_t len) {
@@ -74,112 +95,510 @@ uint32_t computeAdler32(const uint8_t* data, size_t len) {
     return (b << 16) | a;
 }
 
-// Builds a deterministic ARM64 little-endian diagnostic boot stub in guest RAM
-// that prints Apple D10AP XNU-style UART0 telemetry lines and probes AIC + Timer.
-void writeDiagnosticD10ApImage(uint8_t* guestRam,
-                               size_t guestRamSize,
-                               uint64_t guestPhysBase,
-                               bool verboseBoot,
-                               bool safeMode,
-                               LoadedXnuImage& out) {
-    constexpr uint64_t kKernelOffset = 0x01000000ULL; // +16 MiB inside DRAM
-    constexpr uint64_t kBootArgsOffset = 0x00800000ULL; // +8 MiB
-    constexpr uint64_t kFbOffset = 0x50000000ULL; // Inside 1.5 GiB window
+bool readAsn1Tlv(const uint8_t* buf, size_t len, size_t& pos,
+                 uint8_t& outTag, size_t& outValStart, size_t& outValLen) {
+    if (pos + 2 > len) return false;
+    outTag = buf[pos++];
+    uint8_t lenByte = buf[pos++];
+    size_t valLen = 0;
+    if ((lenByte & 0x80U) == 0U) {
+        valLen = lenByte;
+    } else {
+        const size_t nBytes = lenByte & 0x7FU;
+        if (nBytes == 0 || nBytes > 4 || pos + nBytes > len) return false;
+        for (size_t i = 0; i < nBytes; ++i) {
+            valLen = (valLen << 8) | buf[pos++];
+        }
+    }
+    if (pos + valLen > len) return false;
+    outValStart = pos;
+    outValLen = valLen;
+    pos += valLen;
+    return true;
+}
 
-    if (guestRamSize < kKernelOffset + 0x10000) {
-        out.ok = false;
-        out.errorMessage = "Guest RAM smaller than diagnostic kernel window";
+bool containsKbagMarker(const std::vector<uint8_t>& blob, size_t start, size_t len) {
+    const size_t end = std::min(blob.size(), start + len);
+    for (size_t i = start; i + 4 <= end; ++i) {
+        if (std::memcmp(blob.data() + i, "KBAG", 4) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct MachoSummary {
+    bool validArm64 = false;
+    uint32_t segmentsCount = 0;
+    uint64_t entryVirt = 0;
+    uint64_t minVirt = UINT64_MAX;
+    uint64_t maxVirt = 0;
+    std::string reason;
+};
+
+MachoSummary inspectArm64Macho(const std::vector<uint8_t>& blob) {
+    MachoSummary s;
+    if (blob.size() < 32) {
+        s.reason = "Tệp nhỏ hơn 32 byte header Mach-O";
+        return s;
+    }
+    const uint32_t magic = readLe32(blob.data());
+    if (magic != kMhMagic64) {
+        s.reason = "Không phải Mach-O 64-bit (MH_MAGIC_64)";
+        return s;
+    }
+    const uint32_t cputype = readLe32(blob.data() + 4);
+    if (cputype != kCpuTypeArm64) {
+        s.reason = "Mach-O không thuộc kiến trúc ARM64";
+        return s;
+    }
+    const uint32_t ncmds = readLe32(blob.data() + 16);
+    const uint32_t sizeofcmds = readLe32(blob.data() + 20);
+    if (32ULL + sizeofcmds > blob.size()) {
+        s.reason = "Bảng load commands bị cắt cụt";
+        return s;
+    }
+
+    size_t cmdOff = 32;
+    for (uint32_t i = 0; i < ncmds; ++i) {
+        if (cmdOff + 8 > 32ULL + sizeofcmds) break;
+        const uint32_t cmd = readLe32(blob.data() + cmdOff);
+        const uint32_t cmdsize = readLe32(blob.data() + cmdOff + 4);
+        if (cmdsize < 8 || cmdOff + cmdsize > 32ULL + sizeofcmds) break;
+
+        if (cmd == kLcSegment64 && cmdsize >= 72) {
+            const uint64_t vmaddr = readLe64(blob.data() + cmdOff + 24);
+            const uint64_t vmsize = readLe64(blob.data() + cmdOff + 32);
+            const uint64_t fileoff = readLe64(blob.data() + cmdOff + 40);
+            const uint64_t filesize = readLe64(blob.data() + cmdOff + 48);
+            if (filesize > 0 && fileoff + filesize > blob.size()) {
+                s.reason = "Segment vượt quá kích thước tệp kernelcache";
+                return s;
+            }
+            if (vmsize > 0 && vmaddr != 0) {
+                s.segmentsCount++;
+                s.minVirt = std::min(s.minVirt, vmaddr);
+                s.maxVirt = std::max(s.maxVirt, vmaddr + vmsize);
+            }
+        } else if (cmd == kLcUnixThread && cmdsize >= 16 + 33 * 8) {
+            s.entryVirt = readLe64(blob.data() + cmdOff + 16 + 32 * 8);
+        } else if (cmd == kLcMain && cmdsize >= 16) {
+            const uint64_t entryOff = readLe64(blob.data() + cmdOff + 8);
+            if (s.entryVirt == 0 && s.minVirt != UINT64_MAX) {
+                s.entryVirt = s.minVirt + entryOff;
+            }
+        }
+        cmdOff += cmdsize;
+    }
+
+    if (s.segmentsCount == 0 || s.minVirt == UINT64_MAX || s.maxVirt <= s.minVirt) {
+        s.reason = "Không tìm thấy LC_SEGMENT_64 hợp lệ trong Mach-O";
+        return s;
+    }
+    if (s.entryVirt == 0) {
+        s.entryVirt = s.minVirt;
+    }
+    s.validArm64 = true;
+    return s;
+}
+
+struct DeviceTreeSummary {
+    bool valid = false;
+    std::string model;
+    std::string compatible;
+};
+
+DeviceTreeSummary inspectAppleDeviceTree(const std::vector<uint8_t>& blob) {
+    DeviceTreeSummary out;
+    if (blob.size() < 44) return out;
+    const uint32_t nProps = readLe32(blob.data());
+    const uint32_t nChildren = readLe32(blob.data() + 4);
+    if (nProps == 0 || nProps > 256 || nChildren > 256) {
+        return out;
+    }
+
+    size_t pos = 8;
+    for (uint32_t i = 0; i < nProps; ++i) {
+        if (pos + 36 > blob.size()) return out;
+        char nameBuf[33]{};
+        std::memcpy(nameBuf, blob.data() + pos, 32);
+        const uint32_t propLen = readLe32(blob.data() + pos + 32) & 0x7FFFFFFFU;
+        pos += 36;
+        if (pos + propLen > blob.size()) return out;
+
+        const std::string propName(nameBuf);
+        if (propName == "model" && propLen > 0) {
+            const char* s = reinterpret_cast<const char*>(blob.data() + pos);
+            out.model = std::string(s, ::strnlen(s, propLen));
+        } else if (propName == "compatible" && propLen > 0) {
+            const char* s = reinterpret_cast<const char*>(blob.data() + pos);
+            std::string comp;
+            size_t k = 0;
+            while (k < propLen) {
+                const size_t sl = ::strnlen(s + k, propLen - k);
+                if (sl > 0) {
+                    if (!comp.empty()) comp += ", ";
+                    comp.append(s + k, sl);
+                }
+                k += sl + 1;
+            }
+            out.compatible = comp;
+        }
+        const size_t aligned = (propLen + 3U) & ~3U;
+        if (pos + aligned > blob.size()) return out;
+        pos += aligned;
+    }
+
+    out.valid = !out.model.empty() || !out.compatible.empty() || nProps >= 2;
+    return out;
+}
+
+bool isKnownPayloadBlob(const std::vector<uint8_t>& blob) {
+    if (blob.size() < 8) return false;
+    if (readLe32(blob.data()) == kMhMagic64) return true;
+    if (std::memcmp(blob.data(), "complzss", 8) == 0) return true;
+    if (isLzfseBlockMagic(blob.data(), blob.size())) return true;
+    if (inspectAppleDeviceTree(blob).valid) return true;
+    return false;
+}
+
+std::string jsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') continue;
+        else out += c;
+    }
+    return out;
+}
+
+std::string toLowerCopy(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+bool endsWith(const std::string& s, const char* suffix) {
+    const size_t len = std::strlen(suffix);
+    return s.size() >= len && s.compare(s.size() - len, len, suffix) == 0;
+}
+
+fs::path findBestKernelCandidate(const fs::path& fwDir) {
+    const std::vector<fs::path> exact = {
+        fwDir / "kernelcache.raw",
+        fwDir / "kernelcache.d10ap.patched",
+        fwDir / "kernelcache.d10ap.im4p.payload",
+        fwDir / "kernelcache.d10ap.im4p",
+        fwDir / "kernelcache.release.iphone9",
+        fwDir / "kernelcache.release.n71",
+    };
+    std::error_code ec;
+    for (const auto& p : exact) {
+        if (fs::is_regular_file(p, ec)) return p;
+    }
+    if (fs::is_directory(fwDir, ec)) {
+        for (const auto& entry : fs::directory_iterator(fwDir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            const std::string name = toLowerCopy(entry.path().filename().string());
+            if (name.rfind("kernelcache", 0) == 0 && !endsWith(name, ".tmp")) {
+                return entry.path();
+            }
+        }
+    }
+    return {};
+}
+
+fs::path findBestDeviceTreeCandidate(const fs::path& fwDir) {
+    const std::vector<fs::path> exact = {
+        fwDir / "devicetree.d10ap.raw",
+        fwDir / "devicetree.raw",
+        fwDir / "DeviceTree.d10ap.im4p.payload",
+        fwDir / "DeviceTree.d10ap.im4p",
+    };
+    std::error_code ec;
+    for (const auto& p : exact) {
+        if (fs::is_regular_file(p, ec)) return p;
+    }
+    if (fs::is_directory(fwDir, ec)) {
+        for (const auto& entry : fs::directory_iterator(fwDir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            const std::string name = toLowerCopy(entry.path().filename().string());
+            if (name.rfind("devicetree", 0) == 0 && !endsWith(name, ".tmp")) {
+                return entry.path();
+            }
+        }
+    }
+    return {};
+}
+
+bool decodeAnyPayloadBytes(const std::vector<uint8_t>& input,
+                           std::vector<uint8_t>& outDecoded,
+                           std::string& outFormat,
+                           bool& outEncrypted,
+                           std::string& outError) {
+    std::vector<uint8_t> unwrapped;
+    std::string im4pTag;
+    outEncrypted = false;
+    unwrapIm4pContainer(input, unwrapped, im4pTag, outEncrypted);
+
+    if (unwrapped.size() >= 8 && std::memcmp(unwrapped.data(), "complzss", 8) == 0) {
+        if (!decodeAppleComplzss(unwrapped, outDecoded, outError)) {
+            outFormat = "complzss-corrupt";
+            return false;
+        }
+        outFormat = "complzss-decoded";
+        return true;
+    }
+
+    if (isLzfseBlockMagic(unwrapped.data(), unwrapped.size())) {
+        if (!decodeAppleLzfse(unwrapped, outDecoded, outError)) {
+            outFormat = "lzfse-bvx2";
+            return false;
+        }
+        outFormat = "lzfse-decoded";
+        return true;
+    }
+
+    if (outEncrypted) {
+        outFormat = "im4p-encrypted";
+        outError = "Tệp IM4P có KBAG bị mã hóa (Encrypted) — cần giải mã bằng IMG4/IV+Key hoặc prepare_ipsw.py.";
+        return false;
+    }
+
+    outDecoded = std::move(unwrapped);
+    outFormat = im4pTag.empty() ? "raw" : ("im4p-" + im4pTag);
+    return true;
+}
+
+void inspectRootfsFile(const fs::path& rootfsPath,
+                       bool& outPresent,
+                       bool& outRawReady,
+                       std::string& outFormat,
+                       uint64_t& outSize) {
+    outPresent = false;
+    outRawReady = false;
+    outFormat = "missing";
+    outSize = 0;
+
+    std::error_code ec;
+    if (!fs::is_regular_file(rootfsPath, ec)) return;
+    outSize = fs::file_size(rootfsPath, ec);
+    if (ec || outSize < 1024) {
+        outPresent = true;
+        outFormat = "invalid";
+        return;
+    }
+    outPresent = true;
+
+    std::ifstream in(rootfsPath, std::ios::binary);
+    if (!in.is_open()) {
+        outFormat = "unreadable";
         return;
     }
 
-    // Build real ARM64 instructions at guestPhysBase + kKernelOffset:
-    //   x10 = UART0 MMIO base (0x20A0C0000)
-    //   x11 = string table physical addr (guestPhysBase + kKernelOffset + 0x400)
-    //   loop: ldrb w12, [x11], #1; cbz w12, done; str w12, [x10, #0x20]; b loop
-    //   done: wfe; ret (machine stops cleanly when diagnostic boot completes)
-    std::string banner =
-        "[iBoot-4076.60.16] Board: D10AP (iPhone9,1) Chip: 0x8010 A10 Fusion\n"
-        "Darwin Kernel Version 17.7.0: XNU-4570.70.24 ARM64_T8010\n"
-        "AppleARMPE: memSize=1536MiB physBase=0x800000000\n"
-        "AppleInterruptController (AIC) @ 0x20E000000 online\n"
-        "IOMobileFramebuffer: 750x1334 @2x RGBA8888 ready\n"
-        "libslirp userspace NAT: 10.0.2.15 gw 10.0.2.2 dns 10.0.2.3\n";
-    if (verboseBoot) {
-        banner += "boot-args: -v serial=3 debug=0x14e\n";
-    }
-    if (safeMode) {
-        banner += "boot-args: -x (Safe Mode active)\n";
-    }
-    banner += "launchd[1]: D10AP diagnostic probe complete\n";
+    uint8_t head[2048]{};
+    in.read(reinterpret_cast<char*>(head), sizeof(head));
 
-    uint8_t* codeDst = guestRam + kKernelOffset;
-    // Construct ARM64 machine code:
-    //  0x00: movz x10, #0x0000
-    //  0x04: movk x10, #0x0A0C, lsl #16
-    //  0x08: movk x10, #0x0002, lsl #32  -> x10 = 0x20A0C0000 (UART0)
-    //  0x0C: adr  x11, #0x3F4             -> x11 = PC(0x0C) + 0x3F4 = +0x400 (banner)
-    //  0x10: ldrb w12, [x11], #1          (0x3840156C)
-    //  0x14: cbz  w12, #0x0C              (0x3400006C -> jumps to 0x20)
-    //  0x18: str  w12, [x10, #0x20]       (0xB900214C)
-    //  0x1C: b    #-12                    (0x17FFFFFD -> jumps to 0x10)
-    //  0x20: dsb  sy                      (0xD5033F9F)
-    //  0x24: wfi                          (0xD503207F)
-    //  0x28: ret                          (0xD65F03C0)
-    const uint32_t insns[] = {
-        0xD280000AU, // movz x10, #0
-        0xF2A1418AU, // movk x10, #0x0A0C, lsl #16
-        0xF2C0004AU, // movk x10, #0x0002, lsl #32
-        0x10001FABU, // adr  x11, +0x3F4 (0x0C + 0x3F4 = 0x400)
-        0x3840156CU, // ldrb w12, [x11], #1
-        0x3400006CU, // cbz  w12, +12 (-> 0x20)
-        0xB900214CU, // str  w12, [x10, #0x20]
-        0x17FFFFFDU, // b    -12 (-> 0x10)
-        0xD5033F9FU, // dsb  sy
-        0xD503207FU, // wfi
-        0xD65F03C0U  // ret
-    };
-    for (size_t i = 0; i < sizeof(insns) / sizeof(insns[0]); ++i) {
-        const uint32_t w = insns[i];
-        codeDst[i * 4 + 0] = static_cast<uint8_t>(w & 0xFF);
-        codeDst[i * 4 + 1] = static_cast<uint8_t>((w >> 8) & 0xFF);
-        codeDst[i * 4 + 2] = static_cast<uint8_t>((w >> 16) & 0xFF);
-        codeDst[i * 4 + 3] = static_cast<uint8_t>((w >> 24) & 0xFF);
+    uint8_t tail[512]{};
+    if (outSize >= 512) {
+        in.clear();
+        in.seekg(static_cast<std::streamoff>(outSize - 512), std::ios::beg);
+        in.read(reinterpret_cast<char*>(tail), sizeof(tail));
     }
-    std::memcpy(codeDst + 0x400, banner.data(), banner.size() + 1);
 
-    AppleArm64BootArgs args{};
-    args.revision = 2;
-    args.version = 2;
-    args.virtBase = 0xFFFFFFF007004000ULL;
-    args.physBase = guestPhysBase;
-    args.memSize = guestRamSize;
-    args.topOfKernelData = guestPhysBase + kKernelOffset + 0x4000ULL;
-    args.video.v_baseAddr = guestPhysBase + kFbOffset;
-    args.video.v_display = 1;
-    args.video.v_rowBytes = kGuestFbWidth * 4ULL;
-    args.video.v_width = kGuestFbWidth;
-    args.video.v_height = kGuestFbHeight;
-    args.video.v_depth = 32;
-    args.machineType = kGuestChipId;
-    std::snprintf(args.commandLine, sizeof(args.commandLine), "%s",
-                  verboseBoot ? (safeMode ? "-v -x serial=3" : "-v serial=3 debug=0x14e")
-                              : (safeMode ? "-x serial=3" : "serial=3"));
-    args.memSizeActual = guestRamSize;
-    std::memcpy(guestRam + kBootArgsOffset, &args, sizeof(args));
+    if (std::memcmp(tail, "koly", 4) == 0) {
+        outFormat = "udif-koly-dmg";
+        outRawReady = false;
+        return;
+    }
+    if (std::memcmp(head + 512, "EFI PART", 8) == 0) {
+        outFormat = "gpt-raw";
+        outRawReady = true;
+        return;
+    }
+    if (std::memcmp(head + 1024, "H+", 2) == 0 || std::memcmp(head + 1024, "HX", 2) == 0) {
+        outFormat = "hfsplus-raw";
+        outRawReady = true;
+        return;
+    }
+    if (std::memcmp(head + 32, "NXSB", 4) == 0) {
+        outFormat = "apfs-raw";
+        outRawReady = true;
+        return;
+    }
+    outFormat = "unknown";
+    outRawReady = false;
+}
 
-    out.ok = true;
-    out.usedDiagnosticKernel = true;
-    out.sourceFormat = "diagnostic-d10ap";
-    out.kernelVirtBase = args.virtBase;
-    out.kernelPhysBase = guestPhysBase + kKernelOffset;
-    out.entryPcVirt = args.virtBase;
-    out.entryPcPhys = guestPhysBase + kKernelOffset;
-    out.bootArgsPhys = guestPhysBase + kBootArgsOffset;
-    out.topOfKernelPhys = args.topOfKernelData;
-    out.segmentsMapped = 1;
+uint32_t countMachoOverrides(const fs::path& rootfsDir) {
+    uint32_t count = 0;
+    std::error_code ec;
+    if (!fs::is_directory(rootfsDir, ec)) return 0;
+    for (const auto& entry : fs::recursive_directory_iterator(rootfsDir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::ifstream f(entry.path(), std::ios::binary);
+        uint8_t hdr[4]{};
+        if (f.read(reinterpret_cast<char*>(hdr), 4)) {
+            if (readLe32(hdr) == kMhMagic64) {
+                count++;
+            }
+        }
+    }
+    return count;
+}
+
+bool seedSetupBypassPlists(const fs::path& sandboxDir) {
+    std::error_code ec;
+    const fs::path prefsDir = sandboxDir / "rootfs" / "var" / "mobile" / "Library" / "Preferences";
+    fs::create_directories(prefsDir, ec);
+
+    const fs::path buddyPath = prefsDir / "com.apple.purplebuddy.plist";
+    {
+        std::ofstream out(buddyPath, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return false;
+        out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            << "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+            << "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            << "<plist version=\"1.0\"><dict>\n"
+            << "<key>SetupDone</key><true/>\n"
+            << "<key>SetupFinishedAllSteps</key><true/>\n"
+            << "<key>ForceNoBuddy</key><true/>\n"
+            << "<key>SetupVersion</key><integer>11</integer>\n"
+            << "</dict></plist>\n";
+    }
+
+    const fs::path sbPath = prefsDir / "com.apple.springboard.plist";
+    if (!fs::exists(sbPath, ec)) {
+        std::ofstream sbOut(sbPath, std::ios::binary | std::ios::trunc);
+        if (sbOut.is_open()) {
+            sbOut << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                  << "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                  << "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                  << "<plist version=\"1.0\"><dict>\n"
+                  << "<key>SBShowInternalSettings</key><false/>\n"
+                  << "<key>SBReduceMotion</key><true/>\n"
+                  << "</dict></plist>\n";
+        }
+    }
+    return fs::is_regular_file(buddyPath, ec);
 }
 
 } // namespace
+
+std::string IosSandboxInspection::toJson() const {
+    std::ostringstream js;
+    char entryBuf[32];
+    std::snprintf(entryBuf, sizeof(entryBuf), "0x%llx", static_cast<unsigned long long>(kernelEntryVirt));
+    js << "{"
+       << "\"kernelPresent\":" << (kernelPresent ? "true" : "false") << ","
+       << "\"kernelRealMacho\":" << (kernelRealMacho ? "true" : "false") << ","
+       << "\"kernelNeedsProcessing\":" << (kernelNeedsProcessing ? "true" : "false") << ","
+       << "\"kernelSourceFile\":\"" << jsonEscape(kernelSourceFile) << "\","
+       << "\"kernelFormat\":\"" << jsonEscape(kernelFormat) << "\","
+       << "\"kernelBytes\":" << kernelBytes << ","
+       << "\"kernelEntryVirt\":\"" << entryBuf << "\","
+       << "\"kernelSegmentsCount\":" << kernelSegmentsCount << ","
+       << "\"kernelDetail\":\"" << jsonEscape(kernelDetail) << "\","
+       << "\"deviceTreePresent\":" << (deviceTreePresent ? "true" : "false") << ","
+       << "\"deviceTreeValid\":" << (deviceTreeValid ? "true" : "false") << ","
+       << "\"deviceTreeFormat\":\"" << jsonEscape(deviceTreeFormat) << "\","
+       << "\"deviceTreeModel\":\"" << jsonEscape(deviceTreeModel) << "\","
+       << "\"deviceTreeCompatible\":\"" << jsonEscape(deviceTreeCompatible) << "\","
+       << "\"rootfsPresent\":" << (rootfsPresent ? "true" : "false") << ","
+       << "\"rootfsRawReady\":" << (rootfsRawReady ? "true" : "false") << ","
+       << "\"rootfsFormat\":\"" << jsonEscape(rootfsFormat) << "\","
+       << "\"rootfsBytes\":" << rootfsBytes << ","
+       << "\"setupBypassReady\":" << (setupBypassReady ? "true" : "false") << ","
+       << "\"paravirtOverridesCount\":" << paravirtOverridesCount << ","
+       << "\"readyToBoot\":" << (readyToBoot ? "true" : "false") << ","
+       << "\"summaryVi\":\"" << jsonEscape(summaryVi) << "\""
+       << "}";
+    return js.str();
+}
+
+bool unwrapIm4pContainer(const std::vector<uint8_t>& input,
+                         std::vector<uint8_t>& outPayload,
+                         std::string& outTag,
+                         bool& outEncrypted) {
+    outTag.clear();
+    outEncrypted = false;
+    if (input.size() < 16 || input[0] != 0x30) {
+        outPayload = input;
+        return false;
+    }
+
+    auto extractFromIm4pSeq = [&](size_t seqStart, size_t seqLen) -> bool {
+        size_t pos = seqStart;
+        const size_t end = seqStart + seqLen;
+        uint8_t t = 0;
+        size_t vs = 0, vl = 0;
+        if (!readAsn1Tlv(input.data(), end, pos, t, vs, vl) || t != 0x16 || vl != 4 ||
+            std::memcmp(input.data() + vs, "IM4P", 4) != 0) {
+            return false;
+        }
+        // Tag IA5String (e.g. "krnl", "dtre", "rdsk")
+        if (readAsn1Tlv(input.data(), end, pos, t, vs, vl) && t == 0x16 && vl <= 16) {
+            outTag.assign(reinterpret_cast<const char*>(input.data() + vs), vl);
+        } else {
+            return false;
+        }
+        // Description IA5String
+        if (!readAsn1Tlv(input.data(), end, pos, t, vs, vl)) return false;
+        // Payload OCTET STRING
+        if (!readAsn1Tlv(input.data(), end, pos, t, vs, vl) || t != 0x04 || vl == 0) return false;
+        const bool hasKbag = containsKbagMarker(input, pos, end - pos);
+        outPayload.assign(input.begin() + static_cast<std::ptrdiff_t>(vs),
+                          input.begin() + static_cast<std::ptrdiff_t>(vs + vl));
+        if (hasKbag && !isKnownPayloadBlob(outPayload)) {
+            outEncrypted = true;
+        }
+        return true;
+    };
+
+    size_t rootPos = 0;
+    uint8_t rootTag = 0;
+    size_t rootVs = 0, rootVl = 0;
+    if (readAsn1Tlv(input.data(), input.size(), rootPos, rootTag, rootVs, rootVl) && rootTag == 0x30) {
+        if (extractFromIm4pSeq(rootVs, rootVl)) {
+            return true;
+        }
+        // IMG4 outer envelope: IA5String("IMG4"), SEQUENCE(IM4P...)
+        size_t p = rootVs;
+        const size_t end = rootVs + rootVl;
+        uint8_t t = 0;
+        size_t vs = 0, vl = 0;
+        if (readAsn1Tlv(input.data(), end, p, t, vs, vl) && t == 0x16 && vl == 4 &&
+            std::memcmp(input.data() + vs, "IMG4", 4) == 0) {
+            if (readAsn1Tlv(input.data(), end, p, t, vs, vl) && t == 0x30) {
+                if (extractFromIm4pSeq(vs, vl)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Fallback header magic scan if non-standard ASN.1 length encoding appears
+    const size_t scanLimit = std::min<size_t>(input.size(), 512);
+    for (size_t i = 0; i + 8 <= scanLimit; ++i) {
+        if (std::memcmp(input.data() + i, "complzss", 8) == 0 ||
+            isLzfseBlockMagic(input.data() + i, input.size() - i) ||
+            readLe32(input.data() + i) == kMhMagic64) {
+            outPayload.assign(input.begin() + static_cast<std::ptrdiff_t>(i), input.end());
+            outTag = "scanned";
+            return true;
+        }
+    }
+
+    if (containsKbagMarker(input, 0, std::min<size_t>(input.size(), 256))) {
+        outEncrypted = true;
+    }
+    outPayload = input;
+    return false;
+}
 
 bool decodeAppleComplzss(const std::vector<uint8_t>& input,
                          std::vector<uint8_t>& outRaw,
@@ -257,6 +676,222 @@ bool decodeAppleComplzss(const std::vector<uint8_t>& input,
     return true;
 }
 
+bool decodeAppleLzfse(const std::vector<uint8_t>& input,
+                      std::vector<uint8_t>& outRaw,
+                      std::string& outError) {
+    if (!isLzfseBlockMagic(input.data(), input.size())) {
+        outError = "Dữ liệu không có chữ ký LZFSE (bvx2/bvx1/bvxn)";
+        return false;
+    }
+#if defined(HAS_REAL_LZFSE) && HAS_REAL_LZFSE
+    const size_t scratchSize = lzfse_decode_scratch_size();
+    std::vector<uint8_t> scratch(scratchSize);
+    size_t cap = std::max<size_t>(input.size() * 4ULL, 1024ULL * 1024ULL);
+    constexpr size_t kMaxCap = 128ULL * 1024ULL * 1024ULL;
+    while (cap <= kMaxCap) {
+        outRaw.resize(cap);
+        const size_t written = lzfse_decode_buffer(
+            outRaw.data(), outRaw.size(),
+            input.data(), input.size(),
+            scratch.data());
+        if (written > 0 && written < outRaw.size()) {
+            outRaw.resize(written);
+            return true;
+        }
+        if (written == 0) {
+            outRaw.clear();
+            outError = "LZFSE decode trả về 0 byte (stream hỏng hoặc chưa giải mã AES)";
+            return false;
+        }
+        cap *= 2ULL;
+    }
+    outRaw.clear();
+    outError = "Dữ liệu giải nén LZFSE vượt quá giới hạn 128 MiB";
+    return false;
+#else
+    (void)outRaw;
+    outError = "Bản build hiện tại không tích hợp thư viện giải nén LZFSE — hãy build qua CI hoặc chạy tools/prepare_ipsw.py.";
+    return false;
+#endif
+}
+
+IosSandboxInspection inspectIosSandboxArtifacts(const std::string& sandboxRoot) {
+    IosSandboxInspection res;
+    const fs::path root(sandboxRoot);
+    const fs::path fwDir = root / "firmware";
+
+    const fs::path kCand = findBestKernelCandidate(fwDir);
+    if (kCand.empty()) {
+        res.kernelFormat = "missing";
+        res.kernelDetail = "Chưa có kernelcache trong ios11_sandbox/firmware/. Hãy nhập gói IPSW hoặc file kernelcache.";
+    } else {
+        res.kernelPresent = true;
+        res.kernelSourceFile = kCand.filename().string();
+        std::vector<uint8_t> kBytes;
+        if (!readFileBytes(kCand, kBytes)) {
+            res.kernelFormat = "invalid";
+            res.kernelDetail = "Không đọc được " + res.kernelSourceFile;
+        } else {
+            res.kernelBytes = kBytes.size();
+            std::vector<uint8_t> unwrapped;
+            std::string im4pTag;
+            bool encrypted = false;
+            unwrapIm4pContainer(kBytes, unwrapped, im4pTag, encrypted);
+
+            if (encrypted) {
+                res.kernelFormat = "im4p-encrypted";
+                res.kernelNeedsProcessing = false;
+                res.kernelDetail = res.kernelSourceFile + " bị mã hóa IM4P KBAG (cần file đã giải mã hoặc IPSW iPhone9,1 15G77 chưa mã hóa kernel).";
+            } else if (unwrapped.size() >= 8 && std::memcmp(unwrapped.data(), "complzss", 8) == 0) {
+                res.kernelFormat = "complzss";
+                res.kernelNeedsProcessing = true;
+                res.kernelDetail = res.kernelSourceFile + " đang nén complzss — nhấn 'Xử lý file iOS' để giải nén thành kernelcache.raw.";
+            } else if (isLzfseBlockMagic(unwrapped.data(), unwrapped.size())) {
+                res.kernelFormat = "lzfse-bvx2";
+                res.kernelNeedsProcessing = true;
+                res.kernelDetail = res.kernelSourceFile + " đang nén LZFSE (bvx2) — nhấn 'Xử lý file iOS' để giải nén thành kernelcache.raw.";
+            } else {
+                const auto m = inspectArm64Macho(unwrapped);
+                if (m.validArm64) {
+                    res.kernelRealMacho = true;
+                    res.kernelFormat = (unwrapped.size() == kBytes.size()) ? "macho-raw" : "im4p-macho-raw";
+                    res.kernelNeedsProcessing = (kCand.filename() != "kernelcache.raw");
+                    res.kernelEntryVirt = m.entryVirt;
+                    res.kernelSegmentsCount = m.segmentsCount;
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf),
+                                  "%s: Mach-O ARM64 hợp lệ (%u segments · entry 0x%llx)",
+                                  res.kernelSourceFile.c_str(), m.segmentsCount,
+                                  static_cast<unsigned long long>(m.entryVirt));
+                    res.kernelDetail = buf;
+                } else {
+                    res.kernelFormat = "invalid";
+                    res.kernelDetail = res.kernelSourceFile + ": " + m.reason;
+                }
+            }
+        }
+    }
+
+    const fs::path dtCand = findBestDeviceTreeCandidate(fwDir);
+    if (dtCand.empty()) {
+        res.deviceTreeFormat = "missing";
+    } else {
+        res.deviceTreePresent = true;
+        std::vector<uint8_t> dtBytes;
+        if (readFileBytes(dtCand, dtBytes, 16ULL * 1024ULL * 1024ULL)) {
+            std::vector<uint8_t> unwrapped;
+            std::string tag;
+            bool enc = false;
+            unwrapIm4pContainer(dtBytes, unwrapped, tag, enc);
+            if (enc) {
+                res.deviceTreeFormat = "im4p-encrypted";
+            } else if (isLzfseBlockMagic(unwrapped.data(), unwrapped.size()) ||
+                       (unwrapped.size() >= 8 && std::memcmp(unwrapped.data(), "complzss", 8) == 0)) {
+                res.deviceTreeFormat = "compressed";
+            } else {
+                const auto dtSum = inspectAppleDeviceTree(unwrapped);
+                res.deviceTreeValid = dtSum.valid;
+                res.deviceTreeFormat = dtSum.valid ? "apple-dt-raw" : "invalid";
+                res.deviceTreeModel = dtSum.model;
+                res.deviceTreeCompatible = dtSum.compatible;
+            }
+        }
+    }
+
+    inspectRootfsFile(root / "ios11_rootfs.img",
+                      res.rootfsPresent, res.rootfsRawReady,
+                      res.rootfsFormat, res.rootfsBytes);
+
+    std::error_code ec;
+    res.setupBypassReady = fs::is_regular_file(
+        root / "rootfs" / "var" / "mobile" / "Library" / "Preferences" / "com.apple.purplebuddy.plist", ec);
+    res.paravirtOverridesCount = countMachoOverrides(root / "rootfs");
+
+    res.readyToBoot = res.kernelRealMacho && (!res.rootfsPresent || res.rootfsRawReady);
+
+    if (!res.kernelPresent) {
+        res.summaryVi = "Chưa có firmware iOS. Hãy nhập gói IPSW (.ipsw / .7z.part / .zip / thư mục) rồi bấm 'Xử lý file iOS'.";
+    } else if (res.kernelNeedsProcessing) {
+        res.summaryVi = res.kernelDetail;
+    } else if (!res.kernelRealMacho) {
+        res.summaryVi = "Kernel chưa hợp lệ: " + res.kernelDetail;
+    } else if (res.rootfsPresent && !res.rootfsRawReady) {
+        res.summaryVi = "Đã có Mach-O kernelcache, nhưng ios11_rootfs.img vẫn là UDIF DMG (" +
+                        res.rootfsFormat + ") chưa xả raw (GPT/HFS+/APFS).";
+    } else {
+        const uint64_t rootMb = res.rootfsBytes / (1024ULL * 1024ULL);
+        res.summaryVi = "Sẵn sàng boot nhân XNU thật (" + res.kernelSourceFile + " · " +
+                        std::to_string(res.kernelSegmentsCount) + " seg" +
+                        (res.deviceTreeValid && !res.deviceTreeModel.empty() ? (" · DT:" + res.deviceTreeModel) : "") +
+                        (res.rootfsRawReady ? (" · RootFS " + res.rootfsFormat + " " + std::to_string(rootMb) + "MiB") : "") +
+                        ").";
+    }
+    return res;
+}
+
+IosSandboxInspection processIosSandboxArtifacts(const std::string& sandboxRoot) {
+    const fs::path root(sandboxRoot);
+    const fs::path fwDir = root / "firmware";
+    std::error_code ec;
+    fs::create_directories(fwDir, ec);
+
+    // 1. Decode/extract kernelcache -> firmware/kernelcache.raw
+    const fs::path kCand = findBestKernelCandidate(fwDir);
+    if (!kCand.empty()) {
+        std::vector<uint8_t> kBytes;
+        if (readFileBytes(kCand, kBytes)) {
+            std::vector<uint8_t> decoded;
+            std::string fmt, err;
+            bool encrypted = false;
+            if (decodeAnyPayloadBytes(kBytes, decoded, fmt, encrypted, err)) {
+                const auto m = inspectArm64Macho(decoded);
+                if (m.validArm64) {
+                    writeFileBytes(fwDir / "kernelcache.raw", decoded);
+                    DualLogger::instance().log(
+                        LogStream::UartKernel,
+                        "[PROCESS] Materialized firmware/kernelcache.raw (" + fmt +
+                        ", " + std::to_string(decoded.size()) + " bytes, " +
+                        std::to_string(m.segmentsCount) + " segs)");
+                } else {
+                    DualLogger::instance().log(
+                        LogStream::UartKernel,
+                        "[PROCESS] Kernel payload invalid Mach-O ARM64: " + m.reason);
+                }
+            } else {
+                DualLogger::instance().log(LogStream::UartKernel, "[PROCESS] Kernel decode skipped: " + err);
+            }
+        }
+    }
+
+    // 2. Decode/extract DeviceTree -> firmware/devicetree.d10ap.raw
+    const fs::path dtCand = findBestDeviceTreeCandidate(fwDir);
+    if (!dtCand.empty()) {
+        std::vector<uint8_t> dtBytes;
+        if (readFileBytes(dtCand, dtBytes, 16ULL * 1024ULL * 1024ULL)) {
+            std::vector<uint8_t> decoded;
+            std::string fmt, err;
+            bool encrypted = false;
+            if (decodeAnyPayloadBytes(dtBytes, decoded, fmt, encrypted, err)) {
+                const auto dtSum = inspectAppleDeviceTree(decoded);
+                if (dtSum.valid) {
+                    writeFileBytes(fwDir / "devicetree.d10ap.raw", decoded);
+                    DualLogger::instance().log(
+                        LogStream::UartKernel,
+                        "[PROCESS] Materialized firmware/devicetree.d10ap.raw (model=" + dtSum.model + ")");
+                }
+            } else {
+                DualLogger::instance().log(LogStream::UartKernel, "[PROCESS] DeviceTree decode skipped: " + err);
+            }
+        }
+    }
+
+    // 3. Ensure Setup Wizard bypass plists exist in sandbox rootfs/
+    seedSetupBypassPlists(root);
+
+    DualLogger::instance().flush();
+    return inspectIosSandboxArtifacts(sandboxRoot);
+}
+
 LoadedXnuImage loadXnuKernelIntoGuestRam(
     const std::string& sandboxRoot,
     uint8_t* guestRam,
@@ -272,95 +907,54 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
     }
 
     const fs::path fwDir = fs::path(sandboxRoot) / "firmware";
-    const fs::path rawPath = fwDir / "kernelcache.raw";
-    const fs::path patchedPath = fwDir / "kernelcache.d10ap.patched";
-    const fs::path im4pPayloadPath = fwDir / "kernelcache.d10ap.im4p.payload";
-
-    std::vector<uint8_t> kernelBlob;
-    if (fs::exists(rawPath) && readFileBytes(rawPath, kernelBlob)) {
-        result.sourceFormat = "macho-raw";
-    } else if (fs::exists(patchedPath) && readFileBytes(patchedPath, kernelBlob)) {
-        result.sourceFormat = "macho-patched";
-    } else if (fs::exists(im4pPayloadPath) && readFileBytes(im4pPayloadPath, kernelBlob)) {
-        kernelBlob = unwrapIm4pIfPresent(kernelBlob);
-        if (kernelBlob.size() >= 8 && std::memcmp(kernelBlob.data(), "complzss", 8) == 0) {
-            std::vector<uint8_t> decoded;
-            std::string err;
-            if (!decodeAppleComplzss(kernelBlob, decoded, err)) {
-                result.errorMessage = "Giải mã complzss thất bại: " + err;
-                return result;
-            }
-            kernelBlob = std::move(decoded);
-            result.sourceFormat = "complzss-decoded";
-        } else if (kernelBlob.size() >= 4 && std::memcmp(kernelBlob.data(), "bvx2", 4) == 0) {
-            // Fall back cleanly with explicit guidance if LZFSE-compressed kernel wasn't unpacked on PC
-            DualLogger::instance().log(LogStream::UartKernel,
-                "[XNU_LOADER] Phát hiện kernelcache nén LZFSE (bvx2). Chuyển sang D10AP diagnostic probe; hãy giải nén ra kernelcache.raw bằng tools/prepare_ipsw.py.");
-            writeDiagnosticD10ApImage(guestRam, guestRamSize, guestPhysBase, verboseBoot, safeMode, result);
-            return result;
-        }
-    } else {
-        DualLogger::instance().log(LogStream::UartKernel,
-            "[XNU_LOADER] Chưa có kernelcache trong ios11_sandbox/firmware/ — nạp D10AP diagnostic ARM64 boot image.");
-        writeDiagnosticD10ApImage(guestRam, guestRamSize, guestPhysBase, verboseBoot, safeMode, result);
+    const fs::path kCand = findBestKernelCandidate(fwDir);
+    if (kCand.empty()) {
+        result.errorMessage = "Chưa có kernelcache trong ios11_sandbox/firmware/. Hãy nhập gói IPSW hoặc chạy 'Xử lý file iOS' trước khi boot.";
+        DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
         return result;
     }
 
-    if (kernelBlob.size() < 32 || readLe32(kernelBlob.data()) != kMhMagic64 ||
-        readLe32(kernelBlob.data() + 4) != kCpuTypeArm64) {
-        DualLogger::instance().log(LogStream::UartKernel,
-            "[XNU_LOADER] Tệp kernelcache không phải Mach-O ARM64 thô — dùng D10AP diagnostic probe.");
-        writeDiagnosticD10ApImage(guestRam, guestRamSize, guestPhysBase, verboseBoot, safeMode, result);
+    std::vector<uint8_t> rawInput;
+    if (!readFileBytes(kCand, rawInput)) {
+        result.errorMessage = "Không thể đọc tệp kernel: " + kCand.filename().string();
+        DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
+        return result;
+    }
+
+    std::vector<uint8_t> kernelBlob;
+    std::string decodeErr;
+    bool encrypted = false;
+    if (!decodeAnyPayloadBytes(rawInput, kernelBlob, result.sourceFormat, encrypted, decodeErr)) {
+        result.errorMessage = decodeErr;
+        DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
+        return result;
+    }
+    if (kCand.filename() == "kernelcache.raw") result.sourceFormat = "macho-raw";
+    else if (kCand.filename() == "kernelcache.d10ap.patched") result.sourceFormat = "macho-patched";
+
+    const MachoSummary macho = inspectArm64Macho(kernelBlob);
+    if (!macho.validArm64) {
+        result.errorMessage = "Kernelcache (" + kCand.filename().string() + ") không phải ARM64 Mach-O hợp lệ: " + macho.reason;
+        DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
         return result;
     }
 
     const uint32_t ncmds = readLe32(kernelBlob.data() + 16);
     const uint32_t sizeofcmds = readLe32(kernelBlob.data() + 20);
-    if (32ULL + sizeofcmds > kernelBlob.size()) {
-        result.errorMessage = "Malformed Mach-O kernelcache load commands";
-        return result;
-    }
-
-    // First pass: find lowest virtual address (__TEXT) and entry PC
-    uint64_t minVirt = UINT64_MAX;
-    uint64_t maxVirt = 0;
-    uint64_t entryPcVirt = 0;
-    size_t cmdOff = 32;
-
-    for (uint32_t i = 0; i < ncmds; ++i) {
-        if (cmdOff + 8 > 32ULL + sizeofcmds) break;
-        const uint32_t cmd = readLe32(kernelBlob.data() + cmdOff);
-        const uint32_t cmdsize = readLe32(kernelBlob.data() + cmdOff + 4);
-        if (cmdsize < 8 || cmdOff + cmdsize > 32ULL + sizeofcmds) break;
-
-        if (cmd == kLcSegment64 && cmdsize >= 72) {
-            const uint64_t vmaddr = readLe64(kernelBlob.data() + cmdOff + 24);
-            const uint64_t vmsize = readLe64(kernelBlob.data() + cmdOff + 32);
-            if (vmsize > 0 && vmaddr != 0) {
-                minVirt = std::min(minVirt, vmaddr);
-                maxVirt = std::max(maxVirt, vmaddr + vmsize);
-            }
-        } else if (cmd == kLcUnixThread && cmdsize >= 16 + 33 * 8) {
-            // arm_thread_state64_t begins at +16 (after cmd, cmdsize, flavor, count), PC is at index 32
-            entryPcVirt = readLe64(kernelBlob.data() + cmdOff + 16 + 32 * 8);
-        }
-        cmdOff += cmdsize;
-    }
-
-    if (minVirt == UINT64_MAX || maxVirt <= minVirt) {
-        result.errorMessage = "No valid LC_SEGMENT_64 found in kernelcache";
-        return result;
-    }
+    const uint64_t minVirt = macho.minVirt;
+    const uint64_t maxVirt = macho.maxVirt;
+    const uint64_t entryPcVirt = macho.entryVirt;
 
     constexpr uint64_t kKernelLoadOffset = 0x04000000ULL; // +64 MiB inside 1.5 GiB DRAM
     const uint64_t totalKernelSpan = maxVirt - minVirt;
-    if (kKernelLoadOffset + totalKernelSpan + 0x100000ULL >= guestRamSize) {
-        result.errorMessage = "Kernel span exceeds 1.5 GiB guest RAM cap";
+    if (kKernelLoadOffset + totalKernelSpan + 0x200000ULL >= guestRamSize) {
+        result.errorMessage = "Kích thước kernel vượt giới hạn 1.5 GiB Guest RAM";
+        DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
         return result;
     }
 
-    // Second pass: map segments into guest RAM
-    cmdOff = 32;
+    // Map all LC_SEGMENT_64 regions and zero-fill BSS (vmsize > filesize)
+    size_t cmdOff = 32;
     uint32_t mapped = 0;
     for (uint32_t i = 0; i < ncmds; ++i) {
         if (cmdOff + 8 > 32ULL + sizeofcmds) break;
@@ -375,9 +969,12 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
             const uint64_t filesize = readLe64(kernelBlob.data() + cmdOff + 48);
             if (vmsize > 0 && vmaddr >= minVirt && fileoff + filesize <= kernelBlob.size()) {
                 const uint64_t dstOff = kKernelLoadOffset + (vmaddr - minVirt);
-                const size_t copyBytes = static_cast<size_t>(std::min(vmsize, filesize));
-                if (dstOff + vmsize <= guestRamSize && copyBytes > 0) {
-                    std::memcpy(guestRam + dstOff, kernelBlob.data() + fileoff, copyBytes);
+                if (dstOff + vmsize <= guestRamSize) {
+                    std::memset(guestRam + dstOff, 0, static_cast<size_t>(vmsize));
+                    const size_t copyBytes = static_cast<size_t>(std::min(vmsize, filesize));
+                    if (copyBytes > 0) {
+                        std::memcpy(guestRam + dstOff, kernelBlob.data() + fileoff, copyBytes);
+                    }
                     mapped++;
                 }
             }
@@ -385,32 +982,37 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
         cmdOff += cmdsize;
     }
 
-    // Map optional DeviceTree right after kernel image (unwrapping IM4P/complzss if needed)
-    uint64_t topOff = (kKernelLoadOffset + totalKernelSpan + 0xFFFULL) & ~0xFFFULL;
+    if (mapped == 0) {
+        result.errorMessage = "Không nạp được segment nào của kernelcache vào Guest RAM";
+        return result;
+    }
+
+    // Map real DeviceTree right after kernel image if available
+    uint64_t topOff = (kKernelLoadOffset + totalKernelSpan + 0x3FFFULL) & ~0x3FFFULL;
     uint64_t dtPhys = 0;
     uint32_t dtLen = 0;
-    std::vector<uint8_t> dtBlob;
-    const fs::path dtPath = fs::exists(fwDir / "devicetree.d10ap.raw")
-        ? (fwDir / "devicetree.d10ap.raw")
-        : (fwDir / "devicetree.raw");
-    if (fs::exists(dtPath) && readFileBytes(dtPath, dtBlob)) {
-        dtBlob = unwrapIm4pIfPresent(dtBlob);
-        if (dtBlob.size() >= 8 && std::memcmp(dtBlob.data(), "complzss", 8) == 0) {
+    const fs::path dtCand = findBestDeviceTreeCandidate(fwDir);
+    if (!dtCand.empty()) {
+        std::vector<uint8_t> dtRaw;
+        if (readFileBytes(dtCand, dtRaw, 16ULL * 1024ULL * 1024ULL)) {
             std::vector<uint8_t> dtDecoded;
-            std::string dtErr;
-            if (decodeAppleComplzss(dtBlob, dtDecoded, dtErr)) {
-                dtBlob = std::move(dtDecoded);
+            std::string dtFmt, dtErr;
+            bool dtEnc = false;
+            if (decodeAnyPayloadBytes(dtRaw, dtDecoded, dtFmt, dtEnc, dtErr)) {
+                const auto dtSum = inspectAppleDeviceTree(dtDecoded);
+                if (dtSum.valid && topOff + dtDecoded.size() + 0x20000ULL < guestRamSize) {
+                    std::memcpy(guestRam + topOff, dtDecoded.data(), dtDecoded.size());
+                    dtPhys = guestPhysBase + topOff;
+                    dtLen = static_cast<uint32_t>(dtDecoded.size());
+                    topOff = (topOff + dtDecoded.size() + 0x3FFFULL) & ~0x3FFFULL;
+                    result.hasDeviceTree = true;
+                    result.deviceTreeModel = dtSum.model;
+                }
             }
-        }
-        if (topOff + dtBlob.size() + 0x10000ULL < guestRamSize) {
-            std::memcpy(guestRam + topOff, dtBlob.data(), dtBlob.size());
-            dtPhys = guestPhysBase + topOff;
-            dtLen = static_cast<uint32_t>(dtBlob.size());
-            topOff = (topOff + dtBlob.size() + 0xFFFULL) & ~0xFFFULL;
         }
     }
 
-    // Write AppleArm64BootArgs at topOff
+    // Write AppleArm64BootArgs at 16K-aligned topOff
     AppleArm64BootArgs args{};
     args.revision = 2;
     args.version = 2;
@@ -434,14 +1036,20 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
     std::memcpy(guestRam + topOff, &args, sizeof(args));
 
     result.ok = true;
-    result.usedDiagnosticKernel = false;
     result.kernelVirtBase = minVirt;
     result.kernelPhysBase = guestPhysBase + kKernelLoadOffset;
-    result.entryPcVirt = entryPcVirt != 0 ? entryPcVirt : minVirt;
-    result.entryPcPhys = guestPhysBase + kKernelLoadOffset + (result.entryPcVirt - minVirt);
+    result.entryPcVirt = entryPcVirt;
+    result.entryPcPhys = guestPhysBase + kKernelLoadOffset + (entryPcVirt - minVirt);
     result.bootArgsPhys = guestPhysBase + topOff;
     result.topOfKernelPhys = args.topOfKernelData;
     result.segmentsMapped = mapped;
+
+    DualLogger::instance().log(
+        LogStream::UartKernel,
+        "[XNU_LOADER] Loaded real ARM64 Mach-O (" + result.sourceFormat +
+        ", segs=" + std::to_string(mapped) +
+        (result.hasDeviceTree ? (", DT=" + result.deviceTreeModel) : ", no DT") +
+        ")");
     return result;
 }
 

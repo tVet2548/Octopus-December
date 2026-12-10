@@ -10,10 +10,9 @@ import {
 interface TouchCalibrationPadProps {
   verboseBoot: boolean;
   vmRunning: boolean;
-  springBoardReady: boolean;
-  bootProgress: number;
+  kernelRealMacho: boolean;
+  guestFbWrites: number;
   vsyncEnabled: boolean;
-  reduceShaderLoad: boolean;
   edgeSenseEnabled: boolean;
   screenAsleep: boolean;
   volumeLevel: number;
@@ -40,10 +39,9 @@ const BEZEL_BAR_HEIGHT = 44;
 export const TouchCalibrationPad: React.FC<TouchCalibrationPadProps> = ({
   verboseBoot,
   vmRunning,
-  springBoardReady,
-  bootProgress,
+  kernelRealMacho,
+  guestFbWrites,
   vsyncEnabled,
-  reduceShaderLoad,
   edgeSenseEnabled,
   screenAsleep,
   volumeLevel,
@@ -174,60 +172,6 @@ export const TouchCalibrationPad: React.FC<TouchCalibrationPadProps> = ({
         </div>
       );
     }
-    if (springBoardReady) {
-      return (
-        <div
-          data-testid="guest-fb-springboard"
-          className="w-full h-full flex flex-col justify-between p-2.5 bg-gradient-to-b from-[#174880] via-[#1C366B] to-[#111D3B] text-white"
-        >
-          <div className="flex justify-between text-[9px] font-mono tabular-nums opacity-90">
-            <span>10.0.2.15</span>
-            <span className="font-semibold">9:41</span>
-            <span>100%</span>
-          </div>
-
-          <div className="grid grid-cols-4 gap-2 px-1 my-auto">
-            {[
-              { bg: '#34C759', label: 'Tel' },
-              { bg: '#0A84FF', label: 'Safari' },
-              { bg: '#FF9F0A', label: 'Notes' },
-              { bg: '#AF52DE', label: 'Media' },
-              { bg: '#5AC8FA', label: 'Mail' },
-              { bg: '#FF3B30', label: 'Clock' },
-              { bg: '#5856D6', label: 'Files' },
-              { bg: '#8E8E93', label: 'Set' },
-            ].map((icon) => (
-              <div key={icon.label} className="flex flex-col items-center gap-0.5">
-                <div
-                  className="w-9 h-9 rounded-[10px]"
-                  style={{ backgroundColor: icon.bg }}
-                />
-                <span className="text-[8px] text-white/85">{icon.label}</span>
-              </div>
-            ))}
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="text-[8px] font-mono text-center text-[#93C5FD]">
-              {reduceShaderLoad ? 'METAL2GLES · BLUR STUB ON' : 'METAL2GLES · FULL SHADER'}
-            </div>
-            <div
-              className={`rounded-2xl p-1.5 grid grid-cols-4 gap-2 ${
-                reduceShaderLoad ? 'bg-[#1E2E4A]/90' : 'bg-white/20 backdrop-blur-md'
-              }`}
-            >
-              {['#34C759', '#0A84FF', '#FF9F0A', '#AF52DE'].map((bg, i) => (
-                <div
-                  key={i}
-                  className="w-8 h-8 rounded-[9px] mx-auto"
-                  style={{ backgroundColor: bg }}
-                />
-              ))}
-            </div>
-          </div>
-        </div>
-      );
-    }
 
     if (verboseBoot && vmRunning) {
       return (
@@ -236,7 +180,7 @@ export const TouchCalibrationPad: React.FC<TouchCalibrationPadProps> = ({
           className="w-full h-full bg-[#06080C] p-2.5 flex flex-col justify-between text-[#D6E4F7] font-mono"
         >
           <div className="text-[9px] font-semibold text-[#8AB4F8] border-b border-[#1E293B] pb-1">
-            IOS 11.4.1 D10AP VERBOSE -V
+            XNU ARM64 VERBOSE -V (REAL UART)
           </div>
           <div className="flex-1 overflow-hidden py-1.5 space-y-1 text-[8px] leading-tight">
             {uartLines.slice(-11).map((line, idx) => (
@@ -245,35 +189,37 @@ export const TouchCalibrationPad: React.FC<TouchCalibrationPadProps> = ({
               </div>
             ))}
           </div>
-          <div className="text-[8px] text-[#64748B]">0x850000000 · 750×1334</div>
+          <div className="text-[8px] text-[#64748B]">
+            {VM_CONSTANTS.FB_PHYS_BASE} · {guestFbWrites} writes
+          </div>
         </div>
       );
     }
 
-    const clampedPct = Math.round(Math.max(8, Math.min(100, bootProgress * 100)));
+    // Pure #000000 unwritten linear framebuffer 0x850000000 (NO fake Apple logo)
     return (
       <div
-        data-testid="guest-fb-apple-logo"
-        className="w-full h-full bg-black flex flex-col items-center justify-center p-4"
+        data-testid="guest-fb-raw"
+        className="w-full h-full bg-black flex flex-col items-center justify-between p-3 text-center font-mono"
       >
-        <svg
-          viewBox="0 0 170 200"
-          className="w-12 h-14 text-white mb-6"
-          fill="currentColor"
-          aria-label="Apple Boot Logo"
-        >
-          <path d="M150.37 130.25c-2.45 5.66-5.35 10.87-8.71 15.66-4.58 6.53-8.33 11.05-11.22 13.56-4.48 4.12-9.28 6.23-14.42 6.35-3.69 0-8.14-1.05-13.32-3.18-5.19-2.12-9.97-3.17-14.34-3.17-4.58 0-9.49 1.05-14.75 3.17-5.26 2.13-9.5 3.24-12.74 3.35-4.35.13-9.13-1.9-14.34-6.08-3.69-3.03-7.61-7.82-11.77-14.37-5.04-7.86-9.19-16.84-12.46-26.94C18.37 107.47 16.7 97.69 16.7 88.24c0-10.91 2.75-19.95 8.24-27.14 5.49-7.18 12.66-10.97 21.52-11.37 4.78 0 10.22 1.38 16.32 4.12 6.1 2.75 10.03 4.17 11.78 4.28 1.56 0 5.95-1.64 13.17-4.91 7.22-3.27 13.32-4.63 18.29-4.08 13.5 1.09 23.66 6.42 30.49 16.01-12.06 7.31-18.01 17.56-17.85 30.73.13 10.27 3.87 18.81 11.2 25.63 4.91 4.58 10.67 7.6 17.27 9.07-1.39 4.02-2.85 7.91-4.76 11.67zM119.22 31.01c0 8.03-2.93 15.51-8.79 22.44-7.07 8.27-15.63 13.06-24.94 12.3-.13-1-.2-2.06-.2-3.18 0-7.72 3.34-15.98 9.27-22.71 2.94-3.38 6.69-6.19 11.24-8.43 4.55-2.23 8.85-3.47 12.9-3.71.34 1.12.52 2.23.52 3.29z" />
-        </svg>
-
-        <div className="w-32 h-1.5 rounded-full bg-[#2A2A2E] overflow-hidden">
-          <div
-            className="h-full bg-[#F5F5F7] transition-all duration-150"
-            style={{ width: `${clampedPct}%` }}
-          />
+        <div className="w-full text-[8px] text-[#64748B] border-b border-[#1E293B] pb-1">
+          Linear FB @ {VM_CONSTANTS.FB_PHYS_BASE} · 750×1334
         </div>
-        <span className="mt-3 text-[9px] font-mono tabular-nums text-[#8E8E93]">
-          {vmRunning ? `Linear FB 0x850000000 · ${clampedPct}%` : 'Sẵn sàng Early Boot Logo'}
-        </span>
+        <div className="space-y-1.5 px-2">
+          <div className="text-[10px] font-semibold text-[#CBD5E1]">
+            {vmRunning
+              ? 'XNU đang chạy · Chờ guest xuất pixel'
+              : kernelRealMacho
+              ? 'Sẵn sàng nạp ARM64 Mach-O thật'
+              : 'Chưa có kernelcache.raw hợp lệ'}
+          </div>
+          <div className="text-[8px] text-[#64748B] leading-relaxed">
+            Không vẽ logo Apple giả. Framebuffer giữ #000000 cho tới khi guest iOS tự ghi vào 0x850000000.
+          </div>
+        </div>
+        <div className="text-[8px] tabular-nums text-[#64748B]">
+          Guest FB Writes: {guestFbWrites}
+        </div>
       </div>
     );
   };

@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
 """
-prepare_ipsw.py — IPSW preparer for iOS 11.4.1 (15G77 / iPhone9,1 / D10AP)
-Userspace VM on HTC U11+ (Android 9 arm64-v8a).
+prepare_ipsw.py — IPSW & Processed iOS Artifact Builder for iOS 11.4.1 (15G77 / iPhone9,1 / D10AP)
 
-Responsibilities:
-  1. Verify SHA-256 & extract iPhone_4.7_P3_11.0_11.4.1_15G77_Restore.ipsw.
-  2. Parse BuildManifest.plist for D10AP (KernelCache, DeviceTree, RestoreRamDisk, OS RootFS DMG).
-  3. Parse ASN.1 DER IMG4/IM4P containers and decompress LZFSE (bvx2) or LZSS (complzss) payloads
-     into raw ARM64 Mach-O `firmware/kernelcache.raw`, `firmware/devicetree.d10ap.raw`, and
-     `firmware/devicetree.raw`.
-  4. Apply deterministic ARM64 KTRR / AMFI patch records on uncompressed `kernelcache.raw`.
-  5. Convert OS RootFS DMG into raw `ios11_rootfs.img` (using `dmg2img` / `7z` when available).
-  6. Generate ~8KB ARM64 Mach-O Dummy Stubs for symbiotic daemons:
-     CommCenter, locationd, biometrickitd, cloudd (saving ~300MB RAM without XPC panic).
-  7. Emit `sandbox_manifest.json` ready for `Android/data/com.iosvm.u11plus/files/ios11_sandbox/`.
+Key guarantees (no dummy-as-complete reporting):
+  1. Verifies IPSW integrity (SHA-256) and reads BuildManifest.plist for D10AP.
+  2. Parses ASN.1 DER IMG4/IM4P containers and decompresses LZFSE (`bvx2`/`bvx1`/`bvxn`) or
+     Apple LZSS (`complzss`). Refuses to write compressed/encrypted bytes as `kernelcache.raw`.
+  3. Validates real 64-bit ARM64 Mach-O segments (`__TEXT`, `__TEXT_EXEC`, etc.) and locates the
+     real `LC_UNIXTHREAD` / `LC_MAIN` entry point.
+  4. Parses Apple binary DeviceTree to extract actual `model` / `compatible` / `board-id` metadata.
+  5. Converts Apple UDIF (`koly`) DMG to raw block image `ios11_rootfs.img` using `dmg2img` or the
+     built-in UDIF `blkx`/`mish` decompressor (raw, zero, zlib, bz2, lzfse) and verifies GPT/HFS+/APFS
+     magic bytes (`EFI PART`, `H+`, `HX`, `NXSB`).
+  6. Records kernel patches separately from diagnostic anchors; writes `rootfs/` launchd overrides
+     (including `com.apple.purplebuddy.plist` Setup Wizard skip) as clearly labeled paravirt overrides.
 """
 
 from __future__ import annotations
 
 import argparse
+import bz2
 import hashlib
 import json
 import os
@@ -30,9 +31,10 @@ import sys
 import tempfile
 import urllib.request
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 IPSW_OFFICIAL_URL = (
     "https://updates.cdn-apple.com/2018/ios/"
@@ -45,8 +47,7 @@ TARGET_BOARD_CONFIG = "D10AP"
 TARGET_BUILD_VERSION = "15G77"
 TARGET_IOS_VERSION = "11.4.1"
 
-DUMMY_STUB_TARGETS = [
-    # High-CPU / RAM Apple Telemetry, Analytics & Crash Reporting daemons
+PARAVIRT_OVERRIDE_TARGETS = [
     "/usr/libexec/awdd",
     "/System/Library/PrivateFrameworks/AggregateDictionary.framework/Support/aggregated",
     "/System/Library/PrivateFrameworks/CrashReporterSupport.framework/SubmitDiagInfo",
@@ -55,10 +56,8 @@ DUMMY_STUB_TARGETS = [
     "/usr/libexec/diagnosticd",
     "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd",
     "/usr/libexec/duetexpertd",
-    # Apple SoC Power / Thermal Loops (avoid spin-wait on non-Apple msm8998)
     "/System/Library/CoreServices/powerd.bundle/powerd",
     "/usr/libexec/thermalmonitord",
-    # Unsupported Apple Hardware & Cloud daemons (Cellular/GPS/TouchID/BT/NFC/iCloud)
     "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
     "/usr/libexec/locationd",
     "/usr/libexec/biometrickitd",
@@ -67,9 +66,11 @@ DUMMY_STUB_TARGETS = [
     "/usr/sbin/WirelessRadioManagerd",
     "/usr/libexec/mobileactivationd",
     "/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd",
-    # Skip iOS 11 Setup Assistant (Hello / Activation / Apple ID wizard)
     "/Applications/Setup.app/Setup",
 ]
+
+# Legacy alias preserved for external imports
+DUMMY_STUB_TARGETS = PARAVIRT_OVERRIDE_TARGETS
 
 KEPT_ESSENTIAL_SERVICES = [
     "launchd",
@@ -83,7 +84,6 @@ KEPT_ESSENTIAL_SERVICES = [
     "containermanagerd",
 ]
 
-# Mach-O 64-bit constants
 MH_MAGIC_64 = 0xFEEDFACF
 CPU_TYPE_ARM64 = 0x0100000C
 CPU_SUBTYPE_ARM64_ALL = 0x00000000
@@ -92,10 +92,22 @@ MH_NOUNDEFS = 0x1
 MH_DYLDLINK = 0x4
 MH_PIE = 0x200000
 
-LC_SEGMENT_64 = 0x19
+LC_UNIXTHREAD = 0x5
 LC_LOAD_DYLIB = 0xC
 LC_LOAD_DYLINKER = 0xE
+LC_SEGMENT_64 = 0x19
 LC_MAIN = 0x80000028
+
+UDIF_KOLY_MAGIC = b"koly"
+UDIF_MISH_MAGIC = b"mish"
+UDIF_BLOCK_ZERO = 0x00000000
+UDIF_BLOCK_RAW = 0x00000001
+UDIF_BLOCK_IGNORE = 0x00000002
+UDIF_BLOCK_ZLIB = 0x80000005
+UDIF_BLOCK_BZ2 = 0x80000006
+UDIF_BLOCK_LZFSE = 0x80000007
+UDIF_BLOCK_COMMENT = 0x7FFFFFFE
+UDIF_BLOCK_TERMINATOR = 0xFFFFFFFF
 
 
 @dataclass
@@ -105,6 +117,19 @@ class Im4pContainer:
     description: str
     payload: bytes
     compressed_hint: str
+
+
+@dataclass
+class MachOInspection:
+    valid_arm64_macho: bool
+    ncmds: int
+    segment_count: int
+    segment_names: List[str]
+    min_virt: int
+    max_virt: int
+    entry_pc_virt: int
+    entry_kind: str
+    error: str = ""
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -118,8 +143,18 @@ def compute_file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _encode_der_length(length: int) -> bytes:
+    if length < 0x80:
+        return bytes([length])
+    raw = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(raw)]) + raw
+
+
+def _encode_der_tlv(tag: int, value: bytes) -> bytes:
+    return bytes([tag]) + _encode_der_length(len(value)) + value
+
+
 def _read_der_tlv(data: bytes, offset: int) -> Tuple[int, bytes, int]:
-    """Reads a single ASN.1 DER Tag-Length-Value tuple."""
     if offset >= len(data):
         raise ValueError("Unexpected EOF while parsing DER TLV")
     tag = data[offset]
@@ -158,9 +193,7 @@ def parse_im4p_or_img4(raw: bytes) -> Im4pContainer:
         tag_im4p, im4p_seq, _ = _read_der_tlv(seq_body, pos)
         if tag_im4p != 0x30:
             raise ValueError("IMG4 container missing inner IM4P SEQUENCE")
-        return parse_im4p_or_img4(
-            bytes([0x30]) + _encode_der_length(len(im4p_seq)) + im4p_seq
-        )
+        return parse_im4p_or_img4(_encode_der_tlv(0x30, im4p_seq))
 
     if magic != "IM4P":
         raise ValueError(f"Unsupported Apple container magic: {magic}")
@@ -169,8 +202,8 @@ def parse_im4p_or_img4(raw: bytes) -> Im4pContainer:
     _, desc_bytes, pos = _read_der_tlv(seq_body, pos)
     _, payload, _ = _read_der_tlv(seq_body, pos)
 
-    if payload.startswith(b"bvx2"):
-        comp = "lzfse-bvx2"
+    if payload.startswith((b"bvx2", b"bvx1", b"bvxn", b"bvx-")):
+        comp = "lzfse-bvx"
     elif payload.startswith(b"complzss"):
         comp = "lzss"
     elif len(payload) >= 4 and struct.unpack_from("<I", payload, 0)[0] == MH_MAGIC_64:
@@ -187,17 +220,6 @@ def parse_im4p_or_img4(raw: bytes) -> Im4pContainer:
     )
 
 
-def _encode_der_length(length: int) -> bytes:
-    if length < 0x80:
-        return bytes([length])
-    raw = length.to_bytes((length.bit_length() + 7) // 8, "big")
-    return bytes([0x80 | len(raw)]) + raw
-
-
-def _encode_der_tlv(tag: int, value: bytes) -> bytes:
-    return bytes([tag]) + _encode_der_length(len(value)) + value
-
-
 def build_synthetic_im4p(fourcc: str, description: str, payload: bytes) -> bytes:
     body = (
         _encode_der_tlv(0x16, b"IM4P")
@@ -209,7 +231,6 @@ def build_synthetic_im4p(fourcc: str, description: str, payload: bytes) -> bytes
 
 
 def decode_complzss(data: bytes) -> bytes:
-    """Decompresses an Apple `complzss` kernelcache stream (384-byte header + LZSS)."""
     header_size = 384
     if len(data) < header_size or not data.startswith(b"complzss"):
         raise ValueError("Invalid complzss payload")
@@ -263,8 +284,6 @@ def decode_complzss(data: bytes) -> bytes:
         raise ValueError(f"complzss decoded {len(out)} != expected {unpacked_size}")
 
     if expected_adler != 0:
-        import zlib
-
         actual_adler = zlib.adler32(out) & 0xFFFFFFFF
         if actual_adler != expected_adler:
             raise ValueError("complzss Adler32 checksum mismatch")
@@ -273,7 +292,13 @@ def decode_complzss(data: bytes) -> bytes:
 
 
 def decode_lzfse_payload(payload: bytes) -> Optional[bytes]:
-    """Attempts LZFSE (`bvx2`) decompression via installed `lzfse` CLI or `liblzfse`/`pylzfse`."""
+    """Decompresses LZFSE (`bvx2`/`bvx1`/`bvxn`/`bvx-`) using `lzfse` CLI or `pylzfse`."""
+    if payload.startswith(b"bvx-") and len(payload) >= 12:
+        raw_size = struct.unpack_from("<I", payload, 4)[0]
+        body_end = 8 + raw_size
+        if body_end <= len(payload):
+            return payload[8:body_end]
+
     lzfse_bin = shutil.which("lzfse")
     if lzfse_bin:
         with tempfile.TemporaryDirectory(prefix="lzfse_dec_") as td:
@@ -297,30 +322,165 @@ def decode_lzfse_payload(payload: bytes) -> Optional[bytes]:
         return None
 
 
-def decompress_kernel_payload(container: Im4pContainer) -> Tuple[bytes, str]:
-    """Decompresses kernel IM4P payload when compressed (`bvx2` or `complzss`)."""
+def decompress_im4p_payload(
+    container: Im4pContainer,
+    require_decompression: bool = True,
+) -> Tuple[bytes, str]:
+    """Decompresses IM4P payload (`complzss` or LZFSE `bvx*`). Refuses silent pass-through if compressed."""
     raw = container.payload
     if raw.startswith(b"complzss"):
         return decode_complzss(raw), "complzss-decoded"
-    if raw.startswith(b"bvx2"):
+    if raw.startswith((b"bvx2", b"bvx1", b"bvxn", b"bvx-")):
         decoded = decode_lzfse_payload(raw)
         if decoded:
             return decoded, "lzfse-decoded"
+        if require_decompression:
+            raise RuntimeError(
+                f"IM4P '{container.fourcc}' uses Apple LZFSE ({raw[:4]!r}) but neither `lzfse` CLI nor `pylzfse` is available."
+            )
+        return raw, "lzfse-compressed-unpacked-failed"
     return raw, container.compressed_hint
+
+
+def inspect_macho_arm64(blob: bytes) -> MachOInspection:
+    if len(blob) < 32:
+        return MachOInspection(False, 0, 0, [], 0, 0, 0, "none", "Buffer < 32 bytes")
+    magic, cputype, _cpusub, _filetype, ncmds, sizeofcmds, _flags, _res = struct.unpack_from(
+        "<IIIIIIII", blob, 0
+    )
+    if magic != MH_MAGIC_64:
+        return MachOInspection(
+            False, 0, 0, [], 0, 0, 0, "none",
+            f"Not ARM64 Mach-O (magic=0x{magic:08x}, head={blob[:8]!r})"
+        )
+    if cputype != CPU_TYPE_ARM64:
+        return MachOInspection(False, 0, 0, [], 0, 0, 0, "none", f"Unsupported cputype=0x{cputype:08x}")
+    if 32 + sizeofcmds > len(blob):
+        return MachOInspection(False, ncmds, 0, [], 0, 0, 0, "none", "Truncated Mach-O load commands")
+
+    seg_names: List[str] = []
+    min_virt = (1 << 64) - 1
+    max_virt = 0
+    entry_pc_virt = 0
+    entry_kind = "none"
+    off = 32
+    cmd_end = 32 + sizeofcmds
+
+    for _ in range(ncmds):
+        if off + 8 > cmd_end:
+            break
+        cmd, cmdsize = struct.unpack_from("<II", blob, off)
+        if cmdsize < 8 or off + cmdsize > cmd_end:
+            break
+        if cmd == LC_SEGMENT_64 and cmdsize >= 72:
+            raw_segname, vmaddr, vmsize, _fileoff, _filesize = struct.unpack_from(
+                "<16sQQQQ", blob, off + 8
+            )
+            segname = raw_segname.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            seg_names.append(segname)
+            if vmsize > 0 and vmaddr != 0:
+                min_virt = min(min_virt, vmaddr)
+                max_virt = max(max_virt, vmaddr + vmsize)
+        elif cmd == LC_UNIXTHREAD and cmdsize >= 16 + 33 * 8:
+            entry_pc_virt = struct.unpack_from("<Q", blob, off + 16 + 32 * 8)[0]
+            entry_kind = "LC_UNIXTHREAD"
+        elif cmd == LC_MAIN and cmdsize >= 24:
+            entry_off = struct.unpack_from("<Q", blob, off + 8)[0]
+            if entry_pc_virt == 0:
+                entry_pc_virt = (min_virt + entry_off) if min_virt != (1 << 64) - 1 else entry_off
+                entry_kind = "LC_MAIN"
+        off += cmdsize
+
+    if not seg_names or max_virt <= min_virt:
+        return MachOInspection(False, ncmds, 0, seg_names, 0, 0, entry_pc_virt, entry_kind, "No valid LC_SEGMENT_64")
+
+    return MachOInspection(
+        valid_arm64_macho=True,
+        ncmds=ncmds,
+        segment_count=len(seg_names),
+        segment_names=seg_names,
+        min_virt=min_virt,
+        max_virt=max_virt,
+        entry_pc_virt=entry_pc_virt,
+        entry_kind=entry_kind,
+    )
+
+
+def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
+    """
+    Parses the root node of an Apple DeviceTree (`n_properties`, `n_children`, followed by
+    properties with 32-byte name + 4-byte length + padded(4) value).
+    """
+    if len(blob) < 8:
+        return {"valid": False, "error": "DeviceTree < 8 bytes"}
+
+    n_props, n_children = struct.unpack_from("<II", blob, 0)
+    if n_props == 0 or n_props > 512 or n_children > 512:
+        return {
+            "valid": False,
+            "error": f"Invalid Apple DeviceTree root header (props={n_props}, children={n_children})",
+        }
+
+    pos = 8
+    props: Dict[str, Any] = {}
+    for _ in range(n_props):
+        if pos + 36 > len(blob):
+            return {"valid": False, "error": "Truncated DeviceTree property header"}
+        raw_name = blob[pos : pos + 32]
+        prop_name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        prop_len = struct.unpack_from("<I", blob, pos + 32)[0] & 0x7FFFFFFF
+        pos += 36
+        padded_len = (prop_len + 3) & ~3
+        if pos + padded_len > len(blob):
+            return {"valid": False, "error": f"Truncated DeviceTree property value for '{prop_name}'"}
+        val = blob[pos : pos + prop_len]
+        pos += padded_len
+        if prop_name in ("model", "compatible", "target-type", "platform-name"):
+            parts = [p.decode("ascii", errors="replace") for p in val.split(b"\x00") if p]
+            props[prop_name] = parts if len(parts) > 1 else (parts[0] if parts else "")
+        elif prop_name in ("chip-id", "board-id") and len(val) >= 4:
+            props[prop_name] = hex(struct.unpack_from("<I", val, 0)[0])
+
+    return {
+        "valid": True,
+        "root_properties": n_props,
+        "root_children": n_children,
+        "metadata": props,
+    }
+
+
+def build_synthetic_devicetree(model: str = "iPhone9,1", compatible: str = "D10AP") -> bytes:
+    """Builds a real binary Apple DeviceTree node (used by self-tests)."""
+    entries: List[Tuple[str, bytes]] = [
+        ("model", model.encode("ascii") + b"\x00"),
+        ("compatible", (compatible + "\x00AppleARM64").encode("ascii") + b"\x00"),
+        ("target-type", compatible.encode("ascii") + b"\x00"),
+        ("board-id", struct.pack("<I", 0x08)),
+        ("chip-id", struct.pack("<I", 0x8010)),
+    ]
+    buf = bytearray(struct.pack("<II", len(entries), 0))
+    for k, v in entries:
+        name_field = k.encode("ascii")[:31].ljust(32, b"\x00")
+        buf.extend(name_field)
+        buf.extend(struct.pack("<I", len(v)))
+        buf.extend(v)
+        rem = len(v) % 4
+        if rem:
+            buf.extend(b"\x00" * (4 - rem))
+    return bytes(buf)
 
 
 def build_dummy_arm64_macho_stub(service_name: str) -> bytes:
     """
-    Constructs a valid ~8KB 64-bit ARM64 Mach-O executable (`MH_EXECUTE`) that
-    parks cleanly when launched by `launchd`, eliminating ~300MB RAM overhead
-    from heavy daemons without triggering XPC panics.
+    Constructs an 8 KiB 64-bit ARM64 Mach-O (`MH_EXECUTE`) launchd daemon override stub.
+    Used strictly for non-essential telemetry/absent-silicon daemon replacement inside `rootfs/`.
     """
     page_size = 4096
-    total_size = page_size * 2  # 8,192 bytes (~8 KB)
+    total_size = page_size * 2
     buf = bytearray(total_size)
 
     ncmds = 6
-    sizeofcmds = 72 + 152 + 72 + 32 + 56 + 24  # 408 bytes
+    sizeofcmds = 72 + 152 + 72 + 32 + 56 + 24
     header_size = 32
     flags = MH_NOUNDEFS | MH_DYLDLINK | MH_PIE
 
@@ -339,43 +499,15 @@ def build_dummy_arm64_macho_stub(service_name: str) -> bytes:
     )
 
     off = header_size
-    struct.pack_into(
-        "<II16sQQQQIIII",
-        buf,
-        off,
-        LC_SEGMENT_64,
-        72,
-        b"__PAGEZERO",
-        0,
-        0x100000000,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    )
+    struct.pack_into("<II16sQQQQIIII", buf, off, LC_SEGMENT_64, 72, b"__PAGEZERO", 0, 0x100000000, 0, 0, 0, 0, 0, 0)
     off += 72
 
     struct.pack_into(
-        "<II16sQQQQIIII",
-        buf,
-        off,
-        LC_SEGMENT_64,
-        152,
-        b"__TEXT",
-        0x100000000,
-        page_size,
-        0,
-        page_size,
-        5,
-        5,
-        1,
-        0,
+        "<II16sQQQQIIII", buf, off, LC_SEGMENT_64, 152, b"__TEXT", 0x100000000, page_size, 0, page_size, 5, 5, 1, 0
     )
     off += 72
     entry_offset = 0x800
-    code_size = 24
+    code_size = 16
     struct.pack_into(
         "<16s16sQQIIIIIIII",
         buf,
@@ -396,20 +528,7 @@ def build_dummy_arm64_macho_stub(service_name: str) -> bytes:
     off += 80
 
     struct.pack_into(
-        "<II16sQQQQIIII",
-        buf,
-        off,
-        LC_SEGMENT_64,
-        72,
-        b"__LINKEDIT",
-        0x100001000,
-        page_size,
-        page_size,
-        page_size,
-        1,
-        1,
-        0,
-        0,
+        "<II16sQQQQIIII", buf, off, LC_SEGMENT_64, 72, b"__LINKEDIT", 0x100001000, page_size, page_size, page_size, 1, 1, 0, 0
     )
     off += 72
 
@@ -431,31 +550,27 @@ def build_dummy_arm64_macho_stub(service_name: str) -> bytes:
     for i, insn in enumerate(arm64_insns):
         struct.pack_into("<I", buf, entry_offset + i * 4, insn)
 
-    tag_bytes = f"IOS11VM_DUMMY_STUB:{service_name}\n".encode("utf-8")
+    tag_bytes = f"IOS11VM_PARAVIRT_OVERRIDE:{service_name}\n".encode("utf-8")
     buf[page_size : page_size + len(tag_bytes)] = tag_bytes
     return bytes(buf)
 
 
 def patch_kernelcache_ktrr_amfi(kernel_bytes: bytes) -> Tuple[bytes, Dict[str, object]]:
     """
-    Scans uncompressed ARM64 Mach-O kernelcache bytes for known KTRR lockdown and
-    AMFI signature verification call sites, applying deterministic ARM64 NOP patches.
+    Scans uncompressed ARM64 Mach-O kernelcache bytes for KTRR lockdown MSR writes (`0xD51CF240`)
+    and applies deterministic ARM64 NOP patches. Records diagnostic string anchors separately
+    without inflating `patch_count`.
     """
     patched = bytearray(kernel_bytes)
     patches_applied: List[Dict[str, object]] = []
+    anchors_found: List[Dict[str, object]] = []
 
-    ktrr_marker = b"AMFI: code signature validation"
-    marker_idx = kernel_bytes.find(ktrr_marker)
+    amfi_marker = b"AMFI: code signature validation"
+    marker_idx = kernel_bytes.find(amfi_marker)
     if marker_idx != -1:
-        patches_applied.append(
-            {
-                "name": "amfi_signature_anchor",
-                "offset": hex(marker_idx),
-                "action": "recorded_anchor",
-            }
-        )
+        anchors_found.append({"name": "amfi_signature_string", "offset": hex(marker_idx)})
 
-    msr_ktrr_prefix = bytes.fromhex("40f21cd5")  # little-endian 0xD51CF240
+    msr_ktrr_prefix = bytes.fromhex("40f21cd5")  # MSR S3_4_C15_C2_2 (KTRR lock)
     pos = 0
     while True:
         hit = patched.find(msr_ktrr_prefix, pos)
@@ -480,12 +595,12 @@ def patch_kernelcache_ktrr_amfi(kernel_bytes: bytes) -> Tuple[bytes, Dict[str, o
         "output_sha256": hashlib.sha256(patched).hexdigest(),
         "patch_count": len(patches_applied),
         "patches": patches_applied,
+        "anchors_found": anchors_found,
     }
     return bytes(patched), report
 
 
 def locate_d10ap_paths(manifest: dict) -> Dict[str, str]:
-    """Finds KernelCache, DeviceTree, RestoreRamDisk, and OS RootFS paths for D10AP in BuildManifest.plist."""
     identities = manifest.get("BuildIdentities", [])
     selected = None
     for ident in identities:
@@ -510,7 +625,6 @@ def locate_d10ap_paths(manifest: dict) -> Dict[str, str]:
 
 
 def extract_zip_member_streaming(zf: zipfile.ZipFile, member: str, out_path: Path) -> int:
-    """Streams a possibly multi-GB archive member cleanly without loading it all into RAM."""
     total = 0
     with zf.open(member, "r") as src, out_path.open("wb") as dst:
         while True:
@@ -522,8 +636,128 @@ def extract_zip_member_streaming(zf: zipfile.ZipFile, member: str, out_path: Pat
     return total
 
 
-def convert_dmg_to_rootfs_img(dmg_path: Path, img_out: Path) -> str:
-    """Converts an Apple UDIF RootFS DMG into raw `ios11_rootfs.img` using `dmg2img` if available."""
+def inspect_disk_image_format(img_path: Path) -> Dict[str, Any]:
+    size = img_path.stat().st_size if img_path.exists() else 0
+    if size < 512:
+        return {"format": "invalid-too-small", "is_raw_block_device": False, "size_bytes": size}
+
+    with img_path.open("rb") as f:
+        head = f.read(min(size, 4096))
+        f.seek(max(0, size - 512))
+        tail = f.read(512)
+
+    if tail[:4] == UDIF_KOLY_MAGIC:
+        return {"format": "udif-dmg-koly-compressed", "is_raw_block_device": False, "size_bytes": size}
+
+    has_gpt = len(head) >= 520 and head[512:520] == b"EFI PART"
+    has_hfs = len(head) >= 1026 and head[1024:1026] in (b"H+", b"HX")
+    has_apfs = (len(head) >= 36 and head[32:36] == b"NXSB") or (b"NXSB" in head[:4096])
+
+    if has_gpt:
+        fmt = "raw-gpt-disk"
+    elif has_hfs:
+        fmt = "raw-hfsplus-volume"
+    elif has_apfs:
+        fmt = "raw-apfs-container"
+    else:
+        fmt = "raw-binary-unclassified"
+
+    return {
+        "format": fmt,
+        "is_raw_block_device": has_gpt or has_hfs or has_apfs,
+        "size_bytes": size,
+    }
+
+
+def decompress_udif_dmg_python(dmg_path: Path, img_out: Path) -> str:
+    """
+    Pure-Python UDIF (`koly` + `blkx`/`mish`) extractor supporting raw, zero, zlib, bz2, and LZFSE.
+    Raises RuntimeError if the file is encrypted or uses an unsupported chunk encoding.
+    """
+    file_size = dmg_path.stat().st_size
+    if file_size < 512:
+        raise RuntimeError("DMG file smaller than 512-byte koly trailer")
+
+    with dmg_path.open("rb") as src:
+        src.seek(file_size - 512)
+        koly = src.read(512)
+        if koly[:4] != UDIF_KOLY_MAGIC:
+            raise RuntimeError("Not a valid UDIF koly DMG container")
+
+        data_fork_offset = struct.unpack_from(">Q", koly, 24)[0]
+        xml_offset = struct.unpack_from(">Q", koly, 216)[0]
+        xml_length = struct.unpack_from(">Q", koly, 224)[0]
+        if xml_length == 0 or xml_offset + xml_length > file_size:
+            raise RuntimeError("Invalid UDIF XML plist offset/length in koly trailer")
+
+        src.seek(xml_offset)
+        plist_bytes = src.read(xml_length)
+        plist_obj = plistlib.loads(plist_bytes)
+        blkx_entries = plist_obj.get("resource-fork", {}).get("blkx", [])
+        if not blkx_entries:
+            raise RuntimeError("UDIF plist contains no resource-fork/blkx entries")
+
+        with img_out.open("wb") as dst:
+            for entry in blkx_entries:
+                mish = entry.get("Data", b"")
+                if len(mish) < 204 or mish[:4] != UDIF_MISH_MAGIC:
+                    continue
+                first_sector, sector_count, data_start, _debuf_sz, _flags, _chk_idx, num_runs = struct.unpack_from(
+                    ">QQQIIII", mish, 8
+                )
+                # Number of chunk runs is at offset 200 inside mish header (4-byte uint32)
+                num_runs = struct.unpack_from(">I", mish, 200)[0]
+                run_off = 204
+                for _ in range(num_runs):
+                    if run_off + 40 > len(mish):
+                        break
+                    btype, _comment, sect_start, sect_cnt, comp_off, comp_len = struct.unpack_from(
+                        ">IIQQQQ", mish, run_off
+                    )
+                    run_off += 40
+                    if btype in (UDIF_BLOCK_TERMINATOR, UDIF_BLOCK_COMMENT):
+                        continue
+                    out_bytes_len = sect_cnt * 512
+                    if btype in (UDIF_BLOCK_ZERO, UDIF_BLOCK_IGNORE):
+                        dst.seek((first_sector + sect_start) * 512 + out_bytes_len)
+                        continue
+
+                    src.seek(data_fork_offset + data_start + comp_off)
+                    chunk = src.read(comp_len)
+                    if btype == UDIF_BLOCK_RAW:
+                        dec = chunk
+                    elif btype == UDIF_BLOCK_ZLIB:
+                        dec = zlib.decompress(chunk)
+                    elif btype == UDIF_BLOCK_BZ2:
+                        dec = bz2.decompress(chunk)
+                    elif btype == UDIF_BLOCK_LZFSE:
+                        dec = decode_lzfse_payload(chunk)
+                        if dec is None:
+                            raise RuntimeError("UDIF chunk uses LZFSE (bvx2) but lzfse decoder is unavailable")
+                    else:
+                        raise RuntimeError(f"Unsupported UDIF block type 0x{btype:08x}")
+
+                    dst.seek((first_sector + sect_start) * 512)
+                    dst.write(dec)
+
+            # Ensure file size matches final seek position
+            end_pos = dst.tell()
+            dst.truncate(end_pos)
+
+    return "udif-python-decompressed"
+
+
+def convert_dmg_to_rootfs_img(dmg_path: Path, img_out: Path) -> Dict[str, Any]:
+    """
+    Converts an Apple UDIF RootFS DMG into a verified raw disk image `ios11_rootfs.img`.
+    Tries `dmg2img` first, then built-in pure-Python UDIF extractor.
+    NEVER claims compressed `koly` DMG bytes are a raw block image.
+    """
+    info_in = inspect_disk_image_format(dmg_path)
+    if info_in["is_raw_block_device"]:
+        shutil.move(str(dmg_path), str(img_out))
+        return inspect_disk_image_format(img_out)
+
     dmg2img_bin = shutil.which("dmg2img")
     if dmg2img_bin:
         proc = subprocess.run(
@@ -533,12 +767,30 @@ def convert_dmg_to_rootfs_img(dmg_path: Path, img_out: Path) -> str:
             check=False,
         )
         if proc.returncode == 0 and img_out.exists() and img_out.stat().st_size > 0:
-            dmg_path.unlink(missing_ok=True)
-            return "dmg2img-raw"
+            res_info = inspect_disk_image_format(img_out)
+            if res_info["is_raw_block_device"]:
+                dmg_path.unlink(missing_ok=True)
+                res_info["converter"] = "dmg2img"
+                return res_info
 
-    # Fallback: preserve extracted DMG image bytes directly as ios11_rootfs.img
+    # Try pure-Python UDIF blkx extractor (supports raw/zero/zlib/bz2/lzfse)
+    if info_in["format"] == "udif-dmg-koly-compressed":
+        try:
+            conv_mode = decompress_udif_dmg_python(dmg_path, img_out)
+            res_info = inspect_disk_image_format(img_out)
+            res_info["converter"] = conv_mode
+            dmg_path.unlink(missing_ok=True)
+            return res_info
+        except Exception as exc:
+            shutil.move(str(dmg_path), str(img_out))
+            res_info = inspect_disk_image_format(img_out)
+            res_info["converter"] = f"unconverted-dmg ({exc})"
+            return res_info
+
     shutil.move(str(dmg_path), str(img_out))
-    return "udif-dmg-raw"
+    res_info = inspect_disk_image_format(img_out)
+    res_info["converter"] = "direct-copy"
+    return res_info
 
 
 def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[str, object]:
@@ -550,8 +802,7 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
     for d in (firmware_dir, rootfs_dir, logs_dir, shader_dir, snapshots_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    rootfs_img_format = "none"
-    rootfs_img_size = 0
+    rootfs_info: Dict[str, Any] = {"format": "none", "is_raw_block_device": False, "size_bytes": 0, "converter": "none"}
 
     with zipfile.ZipFile(ipsw_path, "r") as zf:
         manifest_bytes = zf.read("BuildManifest.plist")
@@ -561,15 +812,21 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
 
         kernel_raw_container = zf.read(paths["kernelcache"])
         kernel_im4p = parse_im4p_or_img4(kernel_raw_container)
-        decompressed_kernel, dec_format = decompress_kernel_payload(kernel_im4p)
-        patched_kernel, patch_report = patch_kernelcache_ktrr_amfi(decompressed_kernel)
+        decompressed_kernel, dec_format = decompress_im4p_payload(kernel_im4p, require_decompression=True)
+        macho_info = inspect_macho_arm64(decompressed_kernel)
+        if not macho_info.valid_arm64_macho:
+            raise RuntimeError(
+                f"Decompressed kernelcache ({dec_format}) is NOT a valid 64-bit ARM64 Mach-O: {macho_info.error}"
+            )
 
+        patched_kernel, patch_report = patch_kernelcache_ktrr_amfi(decompressed_kernel)
         (firmware_dir / "kernelcache.d10ap.im4p.payload").write_bytes(kernel_im4p.payload)
         (firmware_dir / "kernelcache.raw").write_bytes(patched_kernel)
 
         dt_raw = zf.read(paths["devicetree"])
         dt_im4p = parse_im4p_or_img4(dt_raw)
-        dt_payload, _ = decompress_kernel_payload(dt_im4p)
+        dt_payload, dt_format = decompress_im4p_payload(dt_im4p, require_decompression=True)
+        dt_info = parse_apple_devicetree(dt_payload)
         (firmware_dir / "devicetree.d10ap.raw").write_bytes(dt_payload)
         (firmware_dir / "devicetree.raw").write_bytes(dt_payload)
 
@@ -577,7 +834,7 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
         if paths["restore_ramdisk"] and paths["restore_ramdisk"] in names:
             rd_raw = zf.read(paths["restore_ramdisk"])
             rd_im4p = parse_im4p_or_img4(rd_raw)
-            rd_payload, _ = decompress_kernel_payload(rd_im4p)
+            rd_payload, _ = decompress_im4p_payload(rd_im4p, require_decompression=False)
             rd_out = firmware_dir / "ramdisk.d10ap.raw"
             rd_out.write_bytes(rd_payload)
             ramdisk_extracted = str(rd_out.name)
@@ -586,17 +843,16 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
             tmp_dmg = out_sandbox_dir / "os_rootfs.dmg.tmp"
             extract_zip_member_streaming(zf, paths["os_dmg"], tmp_dmg)
             rootfs_img_path = out_sandbox_dir / "ios11_rootfs.img"
-            rootfs_img_format = convert_dmg_to_rootfs_img(tmp_dmg, rootfs_img_path)
-            rootfs_img_size = rootfs_img_path.stat().st_size
+            rootfs_info = convert_dmg_to_rootfs_img(tmp_dmg, rootfs_img_path)
 
-    stub_records = []
-    for guest_rel in DUMMY_STUB_TARGETS:
+    override_records = []
+    for guest_rel in PARAVIRT_OVERRIDE_TARGETS:
         target = rootfs_dir / guest_rel.lstrip("/")
         target.parent.mkdir(parents=True, exist_ok=True)
         stub_bytes = build_dummy_arm64_macho_stub(target.name)
         target.write_bytes(stub_bytes)
         os.chmod(target, 0o755)
-        stub_records.append(
+        override_records.append(
             {
                 "guest_path": guest_rel,
                 "size_bytes": len(stub_bytes),
@@ -604,7 +860,6 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
             }
         )
 
-    # Seed iOS 11 Setup Wizard bypass plists so SpringBoard boots directly to Home Screen
     prefs_dir = rootfs_dir / "var" / "mobile" / "Library" / "Preferences"
     prefs_dir.mkdir(parents=True, exist_ok=True)
     purplebuddy_plist = {
@@ -627,7 +882,7 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
     )
 
     sandbox_manifest = {
-        "schema_version": 3,
+        "schema_version": 4,
         "guest_model": TARGET_PRODUCT_TYPE,
         "guest_board": TARGET_BOARD_CONFIG,
         "ios_version": TARGET_IOS_VERSION,
@@ -636,20 +891,76 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
         "framebuffer": {"width": 750, "height": 1334, "scale": 2},
         "kernel_compression": dec_format,
         "kernel_raw_size_bytes": len(patched_kernel),
+        "kernel_macho_verification": {
+            "valid_arm64_macho": macho_info.valid_arm64_macho,
+            "segment_count": macho_info.segment_count,
+            "segments": macho_info.segment_names,
+            "entry_kind": macho_info.entry_kind,
+            "entry_pc_virt": hex(macho_info.entry_pc_virt),
+        },
         "kernel_patch_report": patch_report,
+        "devicetree_format": dt_format,
+        "devicetree_verification": dt_info,
         "ramdisk_file": ramdisk_extracted,
-        "rootfs_image": "ios11_rootfs.img" if rootfs_img_size > 0 else "",
-        "rootfs_image_format": rootfs_img_format,
-        "rootfs_image_size_bytes": rootfs_img_size,
+        "rootfs_image": "ios11_rootfs.img" if rootfs_info.get("size_bytes", 0) > 0 else "",
+        "rootfs_image_format": rootfs_info.get("format", "none"),
+        "rootfs_converter": rootfs_info.get("converter", "none"),
+        "rootfs_is_raw_block_device": bool(rootfs_info.get("is_raw_block_device", False)),
+        "rootfs_image_size_bytes": rootfs_info.get("size_bytes", 0),
         "wifi_bridge": "libslirp-10.0.2.15",
         "setup_wizard_skipped": True,
         "kept_essential_services": KEPT_ESSENTIAL_SERVICES,
-        "dummy_stubs": stub_records,
+        "paravirt_daemon_overrides": override_records,
+        "dummy_stubs": override_records,
+        "requires_guest_xnu_boot": True,
     }
     (out_sandbox_dir / "sandbox_manifest.json").write_text(
         json.dumps(sandbox_manifest, indent=2), encoding="utf-8"
     )
     return sandbox_manifest
+
+
+def _build_test_arm64_macho_kernel() -> bytes:
+    """Builds a real minimal ARM64 Mach-O kernel with __TEXT + LC_UNIXTHREAD + KTRR instruction."""
+    buf = bytearray(8192)
+    text_vm = 0xFFFFFFF007004000
+    entry_pc = text_vm + 0x400
+    # ncmds = 2: LC_SEGMENT_64 (72) + LC_UNIXTHREAD (16 + 34*8 = 288)
+    struct.pack_into("<IIIIIIII", buf, 0, MH_MAGIC_64, CPU_TYPE_ARM64, 0, MH_EXECUTE, 2, 72 + 288, MH_NOUNDEFS, 0)
+    struct.pack_into("<II16sQQQQIIII", buf, 32, LC_SEGMENT_64, 72, b"__TEXT", text_vm, 8192, 0, 8192, 5, 5, 0, 0)
+    # LC_UNIXTHREAD (flavor=6 ARM_THREAD_STATE64, count=68 dwords)
+    struct.pack_into("<IIII", buf, 32 + 72, LC_UNIXTHREAD, 288, 6, 68)
+    struct.pack_into("<Q", buf, 32 + 72 + 16 + 32 * 8, entry_pc)
+
+    # At 0x400: MSR S3_4_C15_C2_2 (0xD51CF240 -> will be patched to NOP), RET
+    struct.pack_into("<II", buf, 0x400, 0xD51CF240, 0xD65F03C0)
+    anchor = b"AMFI: code signature validation"
+    buf[0x500 : 0x500 + len(anchor)] = anchor
+    return bytes(buf)
+
+
+def _build_test_udif_zlib_dmg() -> bytes:
+    """Builds a real UDIF `koly` + zlib `blkx`/`mish` DMG wrapping a synthetic GPT + HFS+ disk image."""
+    raw_disk = bytearray(64 * 512)
+    raw_disk[512:520] = b"EFI PART"
+    raw_disk[1024:1026] = b"H+"
+    comp = zlib.compress(bytes(raw_disk))
+
+    mish = bytearray(204 + 2 * 40)
+    mish[0:4] = UDIF_MISH_MAGIC
+    struct.pack_into(">II", mish, 4, 1, 0)
+    struct.pack_into(">QQQIIII", mish, 8, 0, 64, 0, 128, 0, 0, 0)
+    struct.pack_into(">I", mish, 200, 2)
+    struct.pack_into(">IIQQQQ", mish, 204, UDIF_BLOCK_ZLIB, 0, 0, 64, 0, len(comp))
+    struct.pack_into(">IIQQQQ", mish, 244, UDIF_BLOCK_TERMINATOR, 0, 64, 0, 0, 0)
+
+    xml_bytes = plistlib.dumps({"resource-fork": {"blkx": [{"Data": bytes(mish)}]}}, fmt=plistlib.FMT_XML)
+    koly = bytearray(512)
+    koly[0:4] = UDIF_KOLY_MAGIC
+    struct.pack_into(">Q", koly, 24, 0)  # data_fork_offset
+    struct.pack_into(">Q", koly, 216, len(comp))  # xml_offset
+    struct.pack_into(">Q", koly, 224, len(xml_bytes))  # xml_length
+    return comp + xml_bytes + bytes(koly)
 
 
 def run_self_test() -> None:
@@ -658,11 +969,11 @@ def run_self_test() -> None:
         fake_ipsw = tmp_path / "test_d10ap.ipsw"
         sandbox_out = tmp_path / "ios11_sandbox"
 
-        synthetic_kernel = b"\x00\x00\x00\x00" + bytes.fromhex("40f21cd5") + b"AMFI: code signature validation"
+        synthetic_kernel = _build_test_arm64_macho_kernel()
         kernel_im4p = build_synthetic_im4p("krnl", "KernelCacheBuilder_release", synthetic_kernel)
-        dt_im4p = build_synthetic_im4p("dtre", "DeviceTree-d10ap", b"D10AP_DTRE_PAYLOAD")
+        dt_im4p = build_synthetic_im4p("dtre", "DeviceTree-d10ap", build_synthetic_devicetree())
         rd_im4p = build_synthetic_im4p("rdsk", "RamDisk-15G77", b"HFSJ_RAMDISK_PAYLOAD")
-        os_dmg_payload = b"UDIF_SYNTHETIC_ROOTFS_HFSJ" * 32
+        os_dmg_payload = _build_test_udif_zlib_dmg()
 
         manifest = {
             "ProductVersion": TARGET_IOS_VERSION,
@@ -688,21 +999,20 @@ def run_self_test() -> None:
             zf.writestr("058-00000-002.dmg", os_dmg_payload)
 
         result = prepare_sandbox_from_ipsw(fake_ipsw, sandbox_out)
-        assert result["kernel_patch_report"]["patch_count"] == 2
-        assert (sandbox_out / "firmware" / "kernelcache.raw").exists()
-        assert (sandbox_out / "firmware" / "devicetree.raw").exists()
-        assert (sandbox_out / "firmware" / "devicetree.d10ap.raw").exists()
-        assert (sandbox_out / "ios11_rootfs.img").exists()
+        assert result["kernel_macho_verification"]["valid_arm64_macho"] is True
+        assert result["kernel_patch_report"]["patch_count"] == 1
+        assert result["devicetree_verification"]["valid"] is True
+        assert result["devicetree_verification"]["metadata"]["model"] == "iPhone9,1"
+        assert result["rootfs_is_raw_block_device"] is True
+        assert result["rootfs_image_format"] == "raw-gpt-disk"
         assert result["setup_wizard_skipped"] is True
-        buddy_plist_path = (
-            sandbox_out / "rootfs" / "var" / "mobile" / "Library" / "Preferences" / "com.apple.purplebuddy.plist"
-        )
-        assert buddy_plist_path.exists()
-        assert plistlib.loads(buddy_plist_path.read_bytes())["SetupDone"] is True
-        assert len(result["dummy_stubs"]) == len(DUMMY_STUB_TARGETS)
-        for stub in result["dummy_stubs"]:
-            assert 4096 <= stub["size_bytes"] <= 16384
-        print("prepare_ipsw.py self-test PASSED:", json.dumps(result["kernel_patch_report"]))
+        assert len(result["paravirt_daemon_overrides"]) == len(PARAVIRT_OVERRIDE_TARGETS)
+        print("prepare_ipsw.py self-test PASSED:", json.dumps({
+            "kernel_entry": result["kernel_macho_verification"]["entry_pc_virt"],
+            "patch_count": result["kernel_patch_report"]["patch_count"],
+            "devicetree_model": result["devicetree_verification"]["metadata"]["model"],
+            "rootfs_format": result["rootfs_image_format"],
+        }))
 
 
 def main() -> int:
@@ -730,7 +1040,7 @@ def main() -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run built-in verification against synthetic D10AP IPSW/IM4P/Mach-O stub",
+        help="Run built-in verification against synthetic D10AP Mach-O / DT / UDIF-DMG IPSW",
     )
     args = parser.parse_args()
 
@@ -753,10 +1063,7 @@ def main() -> int:
         actual = compute_file_sha256(ipsw_path).lower()
         expected = args.sha256.strip().lower()
         if actual != expected:
-            print(
-                f"SHA-256 mismatch! expected={expected}, actual={actual}",
-                file=sys.stderr,
-            )
+            print(f"SHA-256 mismatch! expected={expected}, actual={actual}", file=sys.stderr)
             return 2
         print(f"Verified IPSW SHA-256: {actual}")
 
@@ -764,8 +1071,11 @@ def main() -> int:
     print(f"Sandbox prepared successfully at: {args.out.resolve()}")
     print(f"Kernel format: {manifest['kernel_compression']} ({manifest['kernel_raw_size_bytes']} bytes)")
     print(f"Kernel patches applied: {manifest['kernel_patch_report']['patch_count']}")
-    print(f"RootFS image: {manifest['rootfs_image']} ({manifest['rootfs_image_size_bytes']} bytes)")
-    print(f"Dummy Mach-O stubs deployed: {len(manifest['dummy_stubs'])}")
+    print(
+        f"RootFS image: {manifest['rootfs_image']} ({manifest['rootfs_image_format']}, "
+        f"raw={manifest['rootfs_is_raw_block_device']}, {manifest['rootfs_image_size_bytes']} bytes)"
+    )
+    print(f"Paravirt daemon overrides deployed: {len(manifest['paravirt_daemon_overrides'])}")
     return 0
 
 

@@ -1,6 +1,7 @@
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 pub const MH_EXECUTE: u32 = 0x2;
+pub const LC_UNIXTHREAD: u32 = 0x5;
 pub const LC_SEGMENT_64: u32 = 0x19;
 pub const LC_MAIN: u32 = 0x8000_0028;
 
@@ -12,6 +13,7 @@ pub struct MachOInfo {
     pub sizeofcmds: u32,
     pub has_text_segment: bool,
     pub has_lc_main: bool,
+    pub has_unix_thread: bool,
     pub total_size: usize,
 }
 
@@ -58,6 +60,7 @@ pub fn validate_macho_arm64(bytes: &[u8]) -> Result<MachOInfo, MachOError> {
     let mut offset = HEADER_SIZE;
     let mut has_text_segment = false;
     let mut has_lc_main = false;
+    let mut has_unix_thread = false;
 
     for _ in 0..ncmds {
         if offset + 8 > cmds_end {
@@ -71,12 +74,14 @@ pub fn validate_macho_arm64(bytes: &[u8]) -> Result<MachOInfo, MachOError> {
 
         if cmd == LC_SEGMENT_64 && cmdsize >= 24 {
             if let Some(segname) = bytes.get(offset + 8..offset + 24) {
-                if segname.starts_with(b"__TEXT\0") {
+                if segname.starts_with(b"__TEXT\0") || segname.starts_with(b"__TEXT_EXEC\0") {
                     has_text_segment = true;
                 }
             }
         } else if cmd == LC_MAIN && cmdsize >= 24 {
             has_lc_main = true;
+        } else if cmd == LC_UNIXTHREAD && cmdsize >= 16 + 33 * 8 {
+            has_unix_thread = true;
         }
 
         offset += cmdsize as usize;
@@ -89,6 +94,7 @@ pub fn validate_macho_arm64(bytes: &[u8]) -> Result<MachOInfo, MachOError> {
         sizeofcmds,
         has_text_segment,
         has_lc_main,
+        has_unix_thread,
         total_size: bytes.len(),
     })
 }

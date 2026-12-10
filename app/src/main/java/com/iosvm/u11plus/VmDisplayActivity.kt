@@ -52,7 +52,9 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
     private var fpsWindowStartNs = 0L
     @Volatile private var measuredFps = 60
     @Volatile private var cacheHitLabel = "Cache:..."
-    @Volatile private var fbStageLabel = "AppleLogo"
+    @Volatile private var fbStageLabel = "FB:Chờ"
+    @Volatile private var diagnosticsText = "Guest Linear FB 0x850000000 · Chờ nhân XNU thật xuất pixel"
+    @Volatile private var guestOwnsFb = false
     @Volatile private var isDisplayAsleep = false
     @Volatile private var guestVolumePercent = 65
     @Volatile private var lastTouchSummary = "Chạm khung hình 750×1334 · Chạm nút iOS cạnh trái để mở Bubble"
@@ -80,7 +82,8 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
                     measuredFps
                 )
             }
-            uiHandler.postDelayed(this, 600L)
+            updateDiagnosticsBannerUi()
+            uiHandler.postDelayed(this, 500L)
         }
     }
 
@@ -382,6 +385,7 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
             Color.parseColor(if (isDisplayAsleep) "#4FD1C5" else "#FFFFFF")
         )
         updateHardwareBubbleStateText()
+        updateDiagnosticsBannerUi()
     }
 
     private fun showVolumeHud() {
@@ -396,6 +400,41 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
     private fun updateHardwareBubbleStateText() {
         val powerStr = if (isDisplayAsleep) "Tắt (Blackout)" else "Bật"
         binding.tvGtHardwareState.text = "Màn hình: $powerStr · Âm lượng: $guestVolumePercent%"
+    }
+
+    private fun updateDiagnosticsBannerUi() {
+        try {
+            val vmSt = JSONObject(NativeVmBridge.nativeGetD10ApStatusJson())
+            val running = vmSt.optBoolean("running")
+            val guestFb = vmSt.optBoolean("guestOwnsFramebuffer")
+            val guestPc = vmSt.optString("guestPc")
+            val insns = vmSt.optLong("instructionsExecuted")
+            val mmuOn = vmSt.optBoolean("mmuEnabled")
+            val fbWrites = vmSt.optLong("guestFbWrites")
+            val haltReason = vmSt.optString("haltReason")
+            val unOp = vmSt.optString("unhandledOpcode")
+            val unPc = vmSt.optString("unhandledOpcodePc")
+
+            guestOwnsFb = guestFb
+            diagnosticsText = when {
+                guestFb -> "Guest Linear FB Active ($fbWrites writes @ 0x850000000)"
+                running -> "XNU đang chạy · PC=$guestPc · MMU=${if (mmuOn) "ON" else "OFF"} · $insns insns · Chờ guest ghi 0x850000000"
+                haltReason.isNotBlank() -> {
+                    val opInfo = if (unOp.isNotBlank()) " ($unOp @ $unPc)" else ""
+                    "CPU Dừng: $haltReason$opInfo · $insns insns"
+                }
+                else -> "VM chưa chạy · Framebuffer 0x850000000 trống (#000000)"
+            }
+        } catch (_: Throwable) {
+            // Keep prior text
+        }
+
+        if (guestOwnsFb || isDisplayAsleep) {
+            binding.tvVmDiagnosticsBanner.visibility = View.GONE
+        } else {
+            binding.tvVmDiagnosticsBanner.visibility = View.VISIBLE
+            binding.tvVmDiagnosticsBanner.text = diagnosticsText
+        }
     }
 
     private fun triggerIosHome(keyTag: String) {
@@ -468,14 +507,17 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
                     val stubs = vmSt.optInt("stubbedServicesCount")
                     val wifiOn = vmSt.optBoolean("slirpEnabled")
                     fbStageLabel = buildString {
-                        append(if (guestFb) "GuestFB" else "AppleLogo")
+                        append(if (guestFb) "GuestFB" else "FB:Chờ")
                         if (stubs > 0) append(" · Stubs:$stubs")
                         if (wifiOn) append(" · Wi-Fi")
                     }
                 } catch (_: Exception) {
                     // Ignore transient JSON error
                 }
-                runOnUiThread { updateHudText() }
+                runOnUiThread {
+                    updateHudText()
+                    updateDiagnosticsBannerUi()
+                }
             }
         }
     }

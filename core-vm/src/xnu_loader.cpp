@@ -945,9 +945,12 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
     const uint64_t maxVirt = macho.maxVirt;
     const uint64_t entryPcVirt = macho.entryVirt;
 
-    constexpr uint64_t kKernelLoadOffset = 0x04000000ULL; // +64 MiB inside 1.5 GiB DRAM
+    // XNU 16KB bootstrap page tables use 32 MiB (1<<25) L2 block descriptors and expect
+    // (virtBase - physBase) to be 32 MiB aligned, matching iBoot kernel_phys_base placement.
+    constexpr uint64_t kL2BlockAlignMask = 0x01FFFFFFULL;
+    const uint64_t kernelLoadOffset = 0x04000000ULL + (minVirt & kL2BlockAlignMask);
     const uint64_t totalKernelSpan = maxVirt - minVirt;
-    if (kKernelLoadOffset + totalKernelSpan + 0x200000ULL >= guestRamSize) {
+    if (kernelLoadOffset + totalKernelSpan + 0x200000ULL >= guestRamSize) {
         result.errorMessage = "Kích thước kernel vượt giới hạn 1.5 GiB Guest RAM";
         DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
         return result;
@@ -968,7 +971,7 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
             const uint64_t fileoff = readLe64(kernelBlob.data() + cmdOff + 40);
             const uint64_t filesize = readLe64(kernelBlob.data() + cmdOff + 48);
             if (vmsize > 0 && vmaddr >= minVirt && fileoff + filesize <= kernelBlob.size()) {
-                const uint64_t dstOff = kKernelLoadOffset + (vmaddr - minVirt);
+                const uint64_t dstOff = kernelLoadOffset + (vmaddr - minVirt);
                 if (dstOff + vmsize <= guestRamSize) {
                     std::memset(guestRam + dstOff, 0, static_cast<size_t>(vmsize));
                     const size_t copyBytes = static_cast<size_t>(std::min(vmsize, filesize));
@@ -988,7 +991,7 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
     }
 
     // Map real DeviceTree right after kernel image if available
-    uint64_t topOff = (kKernelLoadOffset + totalKernelSpan + 0x3FFFULL) & ~0x3FFFULL;
+    uint64_t topOff = (kernelLoadOffset + totalKernelSpan + 0x3FFFULL) & ~0x3FFFULL;
     uint64_t dtPhys = 0;
     uint32_t dtLen = 0;
     const fs::path dtCand = findBestDeviceTreeCandidate(fwDir);
@@ -1017,7 +1020,7 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
     args.revision = 2;
     args.version = 2;
     args.virtBase = minVirt;
-    args.physBase = guestPhysBase + kKernelLoadOffset;
+    args.physBase = guestPhysBase + kernelLoadOffset;
     args.memSize = guestRamSize;
     args.topOfKernelData = guestPhysBase + topOff + 0x4000ULL;
     args.video.v_baseAddr = guestPhysBase + 0x50000000ULL;
@@ -1037,9 +1040,9 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
 
     result.ok = true;
     result.kernelVirtBase = minVirt;
-    result.kernelPhysBase = guestPhysBase + kKernelLoadOffset;
+    result.kernelPhysBase = guestPhysBase + kernelLoadOffset;
     result.entryPcVirt = entryPcVirt;
-    result.entryPcPhys = guestPhysBase + kKernelLoadOffset + (entryPcVirt - minVirt);
+    result.entryPcPhys = guestPhysBase + kernelLoadOffset + (entryPcVirt - minVirt);
     result.bootArgsPhys = guestPhysBase + topOff;
     result.topOfKernelPhys = args.topOfKernelData;
     result.segmentsMapped = mapped;

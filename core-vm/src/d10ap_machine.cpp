@@ -267,6 +267,17 @@ bool decodeBitMasks(uint32_t nBit, uint32_t imms, uint32_t immr, bool is64,
     return true;
 }
 
+uint32_t crc32UpdateWord(uint32_t crc, uint64_t data, uint8_t bytes, bool castagnoli) {
+    const uint32_t poly = castagnoli ? 0x82F63B78U : 0xEDB88320U;
+    for (uint8_t i = 0; i < bytes; ++i) {
+        crc ^= static_cast<uint32_t>((data >> (i * 8U)) & 0xFFU);
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 1U) ? ((crc >> 1) ^ poly) : (crc >> 1);
+        }
+    }
+    return crc;
+}
+
 } // namespace
 
 D10ApMachine::~D10ApMachine() {
@@ -1603,6 +1614,43 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
     insnCount_.fetch_add(localExecuted & 0x3FFU);
 }
 
+std::string D10ApMachine::readGuestCString(uint64_t va, const Arm64VcpuState& cpu, size_t maxLen) const {
+    if (guestRam_ == nullptr || va == 0ULL) return {};
+    std::string out;
+    out.reserve(std::min<size_t>(maxLen, 128U));
+    for (size_t i = 0; i < maxLen; ++i) {
+        const uint64_t pa = translateGuestAddress(va + i, &cpu);
+        if (pa < kGuestDramBase || pa >= kGuestDramBase + guestRamSize_) {
+            break;
+        }
+        const uint8_t ch = guestRam_[pa - kGuestDramBase];
+        if (ch == 0U) break;
+        if (ch >= 0x20U && ch < 0x7FU) {
+            out.push_back(static_cast<char>(ch));
+        } else if (ch == '\n' || ch == '\t') {
+            out.push_back(' ');
+        } else {
+            break;
+        }
+    }
+    return out;
+}
+
+void D10ApMachine::raiseSynchronousException(Arm64VcpuState& cpu, uint32_t ec, uint32_t iss,
+                                             uint64_t trapPc, uint64_t farAddr) {
+    cpu.elrEl1 = trapPc;
+    cpu.spsrEl1 = static_cast<uint64_t>(cpu.nzcv) |
+                  static_cast<uint64_t>(cpu.daif) |
+                  (cpu.spSel & 1U) | 0x4ULL; // EL1t=0x4, EL1h=0x5
+    cpu.esrEl1 = (static_cast<uint64_t>(ec & 0x3FU) << 26) | (1ULL << 25) | (iss & 0x01FFFFFFULL);
+    cpu.farEl1 = farAddr;
+    cpu.daif = 0x3C0U;
+    cpu.exclusiveValid = false;
+    const uint64_t vecOff = (cpu.spSel != 0U) ? 0x200ULL : 0x000ULL;
+    cpu.spSel = 1U;
+    cpu.pc = cpu.vbarEl1 + vecOff;
+}
+
 bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
     outFatalStop = false;
     const uint32_t insn = static_cast<uint32_t>(readPhysical(cpu.pc, 4, &cpu));
@@ -1662,7 +1710,9 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
     // 1b. ERET
     if (insn == 0xD69F03E0U) {
         cpu.nzcv = static_cast<uint32_t>(cpu.spsrEl1 & 0xF0000000ULL);
+        cpu.daif = static_cast<uint32_t>(cpu.spsrEl1 & 0x000003C0ULL);
         cpu.spSel = static_cast<uint32_t>(cpu.spsrEl1 & 1ULL);
+        cpu.exclusiveValid = false;
         cpu.pc = cpu.elrEl1 != 0ULL ? cpu.elrEl1 : nextPc;
         return true;
     }
@@ -1890,23 +1940,91 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         return true;
     }
 
-    // 3b. Exception generation: SVC / BRK
-    if ((insn & 0xFFE0001FU) == 0xD4000001U || (insn & 0xFFE0001FU) == 0xD4200000U) {
-        const bool isBrk = ((insn >> 21) & 1U) != 0U;
-        const uint32_t imm16 = (insn >> 5) & 0xFFFFU;
-        if (!isBrk && cpu.vbarEl1 != 0ULL) {
-            cpu.elrEl1 = nextPc;
-            cpu.spsrEl1 = cpu.nzcv | cpu.daif | (cpu.spSel & 1U) | 0x4ULL;
-            cpu.esrEl1 = (0x15ULL << 26) | imm16;
-            cpu.spSel = 1U;
-            cpu.pc = cpu.vbarEl1 + 0x200ULL;
+    // 3b. Exception generation & Architectural Traps: SVC, BRK, HLT, UDF, and Apple DEBUGGER_TRAP_INST (0xE7FFDE00..0xE7FFDEFF)
+    const bool isSvc = (insn & 0xFFE0001FU) == 0xD4000001U;
+    const bool isBrk = (insn & 0xFFE0001FU) == 0xD4200000U;
+    const bool isHlt = (insn & 0xFFE0001FU) == 0xD4400000U;
+    const bool isAppleTrap = (insn & 0xFFFFFF00U) == 0xE7FFDE00U;
+    const bool isUdf = (insn & 0xFFFF0000U) == 0x00000000U; // non-zero guaranteed above
+    if (isSvc || isBrk || isHlt || isAppleTrap || isUdf) {
+        const uint32_t imm16 = (isSvc || isBrk || isHlt)
+            ? ((insn >> 5) & 0xFFFFU)
+            : (isUdf ? (insn & 0xFFFFU) : 0U);
+        std::string msgStr;
+        std::string panicStr;
+        if (isAppleTrap) {
+            msgStr = readGuestCString(cpu.x[1], cpu);
+            panicStr = readGuestCString(cpu.x[2], cpu);
+            if (msgStr.empty() && panicStr.empty() && cpu.tpidrEl1 != 0ULL) {
+                auto readGuestPtrInRam = [&](uint64_t va, uint64_t& outPtr) -> bool {
+                    if (guestRam_ == nullptr || va == 0ULL) return false;
+                    const uint64_t pa = translateGuestAddress(va, &cpu);
+                    if (pa < kGuestDramBase || pa + 8U > kGuestDramBase + guestRamSize_) return false;
+                    std::memcpy(&outPtr, guestRam_ + (pa - kGuestDramBase), 8U);
+                    return true;
+                };
+                uint64_t cpuData = 0ULL;
+                uint64_t dbgState = 0ULL;
+                if (readGuestPtrInRam(cpu.tpidrEl1 + 0x428ULL, cpuData) && cpuData != 0ULL &&
+                    readGuestPtrInRam(cpuData + 0x78ULL, dbgState) && dbgState != 0ULL) {
+                    uint64_t dbMsgVa = 0ULL;
+                    uint64_t dbPanicVa = 0ULL;
+                    if (readGuestPtrInRam(dbgState + 0xb10ULL, dbMsgVa)) {
+                        msgStr = readGuestCString(dbMsgVa, cpu);
+                    }
+                    if (readGuestPtrInRam(dbgState + 0xb18ULL, dbPanicVa)) {
+                        panicStr = readGuestCString(dbPanicVa, cpu);
+                    }
+                }
+            }
+            if (cpu.trapLogCount < 16U) {
+                cpu.trapLogCount++;
+                char trapBuf[512];
+                std::snprintf(trapBuf, sizeof(trapBuf),
+                              "[XNU_TRAP #%u] opc=0x%08x PC=0x%016llx type=0x%llx x30=0x%016llx msg=\"%s\" panic=\"%s\"",
+                              cpu.trapLogCount,
+                              insn,
+                              static_cast<unsigned long long>(cpu.pc),
+                              static_cast<unsigned long long>(cpu.x[0]),
+                              static_cast<unsigned long long>(cpu.x[30]),
+                              msgStr.c_str(),
+                              panicStr.c_str());
+                DualLogger::instance().log(LogStream::UartKernel, trapBuf);
+                if (cpu.trapLogCount <= 8U) {
+                    DualLogger::instance().flush();
+                }
+            }
+        }
+
+        if (cpu.vbarEl1 != 0ULL) {
+            if (isSvc) {
+                raiseSynchronousException(cpu, 0x15U, imm16, nextPc, 0ULL);
+            } else if (isBrk) {
+                raiseSynchronousException(cpu, 0x3CU, imm16, cpu.pc, 0ULL);
+            } else {
+                // Apple 0xe7ffdeff DEBUGGER_TRAP_INST, UDF #imm16, or EL1 HLT -> EC=0x00 Undefined Exception
+                raiseSynchronousException(cpu, 0x00U, isUdf ? imm16 : 0U, cpu.pc, 0ULL);
+            }
             return true;
         }
-        char buf[128];
-        std::snprintf(buf, sizeof(buf),
-                      "%s #0x%x at PC=0x%016llx",
-                      isBrk ? "BRK trap" : "SVC without VBAR",
-                      imm16, static_cast<unsigned long long>(cpu.pc));
+
+        const char* kind = isSvc ? "SVC without VBAR"
+            : (isBrk ? "BRK trap without VBAR"
+            : (isHlt ? "HLT trap without VBAR"
+            : (isAppleTrap ? "Apple DEBUGGER_TRAP without VBAR" : "UDF trap without VBAR")));
+        char buf[384];
+        if (!panicStr.empty() || !msgStr.empty()) {
+            std::snprintf(buf, sizeof(buf),
+                          "%s (0x%08x) at PC=0x%016llx [%s%s%s]",
+                          kind, insn, static_cast<unsigned long long>(cpu.pc),
+                          msgStr.c_str(),
+                          (!msgStr.empty() && !panicStr.empty()) ? " | " : "",
+                          panicStr.c_str());
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                          "%s #0x%x (0x%08x) at PC=0x%016llx",
+                          kind, imm16, insn, static_cast<unsigned long long>(cpu.pc));
+        }
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             haltReason_ = buf;
@@ -2205,7 +2323,7 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         return true;
     }
 
-    // 9d. ADC / ADCS / SBC / SBCS
+    // 9d. ADC / ADCS / SBC / SBCS (ARMv8 AddWithCarry)
     if ((insn & 0x1FE0FC00U) == 0x1A000000U) {
         const bool is64 = (insn >> 31) & 1U;
         const bool isSub = (insn >> 30) & 1U;
@@ -2220,11 +2338,18 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
             b &= 0xFFFFFFFFULL;
         }
         const uint64_t c = (cpu.nzcv >> 29) & 1U;
-        uint64_t res = isSub ? (a - b - (1ULL - c)) : (a + b + c);
+        const uint64_t op2 = isSub ? (is64 ? ~b : (~b & 0xFFFFFFFFULL)) : b;
+        const unsigned __int128 sum = static_cast<unsigned __int128>(a) + op2 + c;
+        uint64_t res = static_cast<uint64_t>(sum);
         if (!is64) res &= 0xFFFFFFFFULL;
         if (setFlags) {
-            cpu.nzcv = isSub ? computeNzcvSub(a, b + (1ULL - c), res, is64)
-                             : computeNzcvAdd(a, b + c, res, is64);
+            uint32_t flags = computeNzcvLogic(res, is64);
+            const bool carryOut = is64 ? ((sum >> 64) != 0) : ((sum >> 32) != 0);
+            if (carryOut) flags |= (1U << 29);
+            const uint32_t signShift = is64 ? 63U : 31U;
+            const bool overflow = (((~(a ^ op2) & (a ^ res)) >> signShift) & 1ULL) != 0ULL;
+            if (overflow) flags |= (1U << 28);
+            cpu.nzcv = flags;
         }
         writeReg(rd, res);
         cpu.pc = nextPc;
@@ -2285,7 +2410,7 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         return true;
     }
 
-    // 9g. Data-Processing (2 source): UDIV, SDIV, LSLV, LSRV, ASRV, RORV
+    // 9g. Data-Processing (2 source): UDIV, SDIV, LSLV, LSRV, ASRV, RORV, CRC32{C}{B,H,W,X}
     if ((insn & 0x5FE00000U) == 0x1AC00000U) {
         const bool is64 = (insn >> 31) & 1U;
         const uint32_t opcode = (insn >> 10) & 0x3FU;
@@ -2313,10 +2438,23 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
             case 9:  res = applyShift64(a, 1, static_cast<uint32_t>(b), is64); break; // LSRV
             case 10: res = applyShift64(a, 2, static_cast<uint32_t>(b), is64); break; // ASRV
             case 11: res = applyShift64(a, 3, static_cast<uint32_t>(b), is64); break; // RORV
+            case 0x10: case 0x11: case 0x12: case 0x13:
+            case 0x14: case 0x15: case 0x16: case 0x17: { // CRC32 / CRC32C
+                const bool castagnoli = ((opcode >> 2) & 1U) != 0U;
+                const uint32_t sz = opcode & 3U;
+                if ((sz == 3U && !is64) || (sz < 3U && is64)) {
+                    handled = false;
+                } else {
+                    const uint8_t bytes = static_cast<uint8_t>(1U << sz);
+                    const uint64_t fullData = readReg(rm);
+                    res = crc32UpdateWord(static_cast<uint32_t>(readReg(rn)), fullData, bytes, castagnoli);
+                }
+                break;
+            }
             default: handled = false; break;
         }
         if (handled) {
-            if (!is64) res &= 0xFFFFFFFFULL;
+            if (!is64 && opcode < 0x10U) res &= 0xFFFFFFFFULL;
             writeReg(rd, res);
             cpu.pc = nextPc;
             return true;
@@ -2517,18 +2655,51 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         }
     }
 
-    // 10c. Exclusives & Load-Acquire / Store-Release (LDXR, STXR, LDAXR, STLXR, LDAR, STLR)
+    // 10c. Exclusives, Ordered (LDAR/STLR/LDLAR/STLLR), & LSE CAS / CASP
     if ((insn & 0x3F000000U) == 0x08000000U) {
         const uint32_t sizeLog2 = (insn >> 30) & 0x3U;
         const uint8_t sizeBytes = static_cast<uint8_t>(1U << sizeLog2);
+        const bool isOrderedBit23 = ((insn >> 23) & 1U) != 0U;
         const bool isLoad = ((insn >> 22) & 1U) != 0U;
-        const bool isPair = ((insn >> 21) & 1U) != 0U;
-        const bool isExcl = ((insn >> 23) & 1U) == 0U;
+        const bool isPairBit21 = ((insn >> 21) & 1U) != 0U;
         const uint32_t rs = (insn >> 16) & 0x1FU;
         const uint32_t rt2 = (insn >> 10) & 0x1FU;
         const uint32_t rn = (insn >> 5) & 0x1FU;
         const uint32_t rt = insn & 0x1FU;
         const uint64_t addr = readReg(rn, true);
+
+        if ((insn & 0x3FA07C00U) == 0x08A07C00U) { // CAS / CASA / CASL / CASAL
+            const uint64_t mask = (sizeBytes == 8U) ? ~0ULL : ((1ULL << (sizeBytes * 8U)) - 1ULL);
+            const uint64_t expected = readReg(rs) & mask;
+            const uint64_t desired = readReg(rt) & mask;
+            const uint64_t cur = readPhysical(addr, sizeBytes, &cpu) & mask;
+            if (cur == expected) {
+                writePhysical(addr, desired, sizeBytes, &cpu);
+            }
+            writeReg(rs, cur);
+            cpu.pc = nextPc;
+            return true;
+        }
+        if ((insn & 0xBFA07C00U) == 0x08207C00U) { // CASP / CASPA / CASPL / CASPAL
+            const bool is64 = ((insn >> 30) & 1U) != 0U;
+            const uint8_t elemBytes = is64 ? 8U : 4U;
+            const uint64_t mask = is64 ? ~0ULL : 0xFFFFFFFFULL;
+            const uint64_t exp0 = readReg(rs) & mask;
+            const uint64_t exp1 = readReg((rs + 1U) & 31U) & mask;
+            const uint64_t cur0 = readPhysical(addr, elemBytes, &cpu) & mask;
+            const uint64_t cur1 = readPhysical(addr + elemBytes, elemBytes, &cpu) & mask;
+            if (cur0 == exp0 && cur1 == exp1) {
+                writePhysical(addr, readReg(rt) & mask, elemBytes, &cpu);
+                writePhysical(addr + elemBytes, readReg((rt + 1U) & 31U) & mask, elemBytes, &cpu);
+            }
+            writeReg(rs, cur0);
+            writeReg((rs + 1U) & 31U, cur1);
+            cpu.pc = nextPc;
+            return true;
+        }
+
+        const bool isExcl = !isOrderedBit23;
+        const bool isPair = isExcl && isPairBit21;
         if (!isPair) {
             if (isLoad) {
                 writeReg(rt, readPhysical(addr, sizeBytes, &cpu));
@@ -2559,6 +2730,53 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
                 cpu.exclusiveValid = false;
                 writeReg(rs, 0ULL);
             }
+            cpu.pc = nextPc;
+            return true;
+        }
+    }
+
+    // 10d. ARMv8.1 LSE Atomic Memory Ops (LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP) & LDAPR
+    if ((insn & 0x3FFFFC00U) == 0x38BFC000U) { // LDAPR{B,H,}
+        const uint8_t sizeBytes = static_cast<uint8_t>(1U << ((insn >> 30) & 0x3U));
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rt = insn & 0x1FU;
+        writeReg(rt, readPhysical(readReg(rn, true), sizeBytes, &cpu));
+        cpu.pc = nextPc;
+        return true;
+    }
+    if ((insn & 0x3B200C00U) == 0x38200000U) {
+        const uint32_t sizeLog2 = (insn >> 30) & 0x3U;
+        const uint8_t sizeBytes = static_cast<uint8_t>(1U << sizeLog2);
+        const uint32_t o3 = (insn >> 15) & 1U;
+        const uint32_t opc = (insn >> 12) & 0x7U;
+        const uint32_t rs = (insn >> 16) & 0x1FU;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rt = insn & 0x1FU;
+        if (o3 == 0U || opc == 0U) {
+            const uint32_t bits = static_cast<uint32_t>(sizeBytes) * 8U;
+            const uint64_t mask = (bits == 64U) ? ~0ULL : ((1ULL << bits) - 1ULL);
+            const uint64_t addr = readReg(rn, true);
+            const uint64_t oldVal = readPhysical(addr, sizeBytes, &cpu) & mask;
+            const uint64_t operand = readReg(rs) & mask;
+            uint64_t newVal = oldVal;
+            if (o3 == 1U) {
+                newVal = operand; // SWP
+            } else {
+                const int64_t sOld = signExtend(oldVal, static_cast<int>(bits));
+                const int64_t sOp = signExtend(operand, static_cast<int>(bits));
+                switch (opc) {
+                    case 0U: newVal = (oldVal + operand) & mask; break;                         // LDADD
+                    case 1U: newVal = (oldVal & ~operand) & mask; break;                        // LDCLR
+                    case 2U: newVal = (oldVal ^ operand) & mask; break;                         // LDEOR
+                    case 3U: newVal = (oldVal | operand) & mask; break;                         // LDSET
+                    case 4U: newVal = static_cast<uint64_t>(std::max(sOld, sOp)) & mask; break; // LDSMAX
+                    case 5U: newVal = static_cast<uint64_t>(std::min(sOld, sOp)) & mask; break; // LDSMIN
+                    case 6U: newVal = std::max(oldVal, operand) & mask; break;                  // LDUMAX
+                    case 7U: newVal = std::min(oldVal, operand) & mask; break;                  // LDUMIN
+                }
+            }
+            writePhysical(addr, newVal, sizeBytes, &cpu);
+            writeReg(rt, oldVal);
             cpu.pc = nextPc;
             return true;
         }

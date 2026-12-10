@@ -145,6 +145,7 @@ private:
         uint64_t traceWriteSeq = 0;
         bool exclusiveValid = false;
         uint64_t exclusiveAddr = 0;
+        uint32_t trapLogCount = 0;
         bool wfiWaiting = false;
         bool halted = false;
     };
@@ -171,6 +172,8 @@ private:
     void runCpuLoop(uint32_t cpuIdx);
     void runNetworkPollLoop();
     bool stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop);
+    void raiseSynchronousException(Arm64VcpuState& cpu, uint32_t ec, uint32_t iss, uint64_t trapPc, uint64_t farAddr);
+    std::string readGuestCString(uint64_t va, const Arm64VcpuState& cpu, size_t maxLen = 192) const;
     void recordTraceEntry(Arm64VcpuState& cpu, uint64_t pc, uint32_t insn);
     void dumpLastTraceToLogger(const char* reasonTag, const Arm64VcpuState& cpu);
 

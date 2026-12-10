@@ -385,13 +385,23 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
         cmdOff += cmdsize;
     }
 
-    // Map optional DeviceTree right after kernel image
+    // Map optional DeviceTree right after kernel image (unwrapping IM4P/complzss if needed)
     uint64_t topOff = (kKernelLoadOffset + totalKernelSpan + 0xFFFULL) & ~0xFFFULL;
     uint64_t dtPhys = 0;
     uint32_t dtLen = 0;
     std::vector<uint8_t> dtBlob;
-    const fs::path dtPath = fwDir / "devicetree.d10ap.raw";
+    const fs::path dtPath = fs::exists(fwDir / "devicetree.d10ap.raw")
+        ? (fwDir / "devicetree.d10ap.raw")
+        : (fwDir / "devicetree.raw");
     if (fs::exists(dtPath) && readFileBytes(dtPath, dtBlob)) {
+        dtBlob = unwrapIm4pIfPresent(dtBlob);
+        if (dtBlob.size() >= 8 && std::memcmp(dtBlob.data(), "complzss", 8) == 0) {
+            std::vector<uint8_t> dtDecoded;
+            std::string dtErr;
+            if (decodeAppleComplzss(dtBlob, dtDecoded, dtErr)) {
+                dtBlob = std::move(dtDecoded);
+            }
+        }
         if (topOff + dtBlob.size() + 0x10000ULL < guestRamSize) {
             std::memcpy(guestRam + topOff, dtBlob.data(), dtBlob.size());
             dtPhys = guestPhysBase + topOff;

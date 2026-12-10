@@ -18,7 +18,7 @@ class VmSettingsStore(context: Context) {
 
     fun load(): VmBootSettings {
         return VmBootSettings(
-            verboseBoot = prefs.getBoolean(KEY_VERBOSE, true),
+            verboseBoot = prefs.getBoolean(KEY_VERBOSE, false),
             hostWifiSlirp = prefs.getBoolean(KEY_WIFI, true),
             dummyStubsEnabled = prefs.getBoolean(KEY_STUBS, true),
             watchdogAutoAbort30s = prefs.getBoolean(KEY_WATCHDOG, true),

@@ -46,10 +46,41 @@ TARGET_BUILD_VERSION = "15G77"
 TARGET_IOS_VERSION = "11.4.1"
 
 DUMMY_STUB_TARGETS = [
+    # High-CPU / RAM Apple Telemetry, Analytics & Crash Reporting daemons
+    "/usr/libexec/awdd",
+    "/System/Library/PrivateFrameworks/AggregateDictionary.framework/Support/aggregated",
+    "/System/Library/PrivateFrameworks/CrashReporterSupport.framework/SubmitDiagInfo",
+    "/System/Library/CoreServices/ReportCrash",
+    "/usr/libexec/symptomsd",
+    "/usr/libexec/diagnosticd",
+    "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd",
+    "/usr/libexec/duetexpertd",
+    # Apple SoC Power / Thermal Loops (avoid spin-wait on non-Apple msm8998)
+    "/System/Library/CoreServices/powerd.bundle/powerd",
+    "/usr/libexec/thermalmonitord",
+    # Unsupported Apple Hardware & Cloud daemons (Cellular/GPS/TouchID/BT/NFC/iCloud)
     "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
     "/usr/libexec/locationd",
     "/usr/libexec/biometrickitd",
+    "/usr/sbin/bluetoothd",
+    "/usr/libexec/nfcd",
+    "/usr/sbin/WirelessRadioManagerd",
+    "/usr/libexec/mobileactivationd",
     "/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd",
+    # Skip iOS 11 Setup Assistant (Hello / Activation / Apple ID wizard)
+    "/Applications/Setup.app/Setup",
+]
+
+KEPT_ESSENTIAL_SERVICES = [
+    "launchd",
+    "xpcproxy",
+    "backboardd",
+    "SpringBoard",
+    "configd",
+    "mDNSResponder",
+    "UserEventAgent",
+    "installd",
+    "containermanagerd",
 ]
 
 # Mach-O 64-bit constants
@@ -538,15 +569,17 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
 
         dt_raw = zf.read(paths["devicetree"])
         dt_im4p = parse_im4p_or_img4(dt_raw)
-        (firmware_dir / "devicetree.d10ap.raw").write_bytes(dt_im4p.payload)
-        (firmware_dir / "devicetree.raw").write_bytes(dt_im4p.payload)
+        dt_payload, _ = decompress_kernel_payload(dt_im4p)
+        (firmware_dir / "devicetree.d10ap.raw").write_bytes(dt_payload)
+        (firmware_dir / "devicetree.raw").write_bytes(dt_payload)
 
         ramdisk_extracted = ""
         if paths["restore_ramdisk"] and paths["restore_ramdisk"] in names:
             rd_raw = zf.read(paths["restore_ramdisk"])
             rd_im4p = parse_im4p_or_img4(rd_raw)
+            rd_payload, _ = decompress_kernel_payload(rd_im4p)
             rd_out = firmware_dir / "ramdisk.d10ap.raw"
-            rd_out.write_bytes(rd_im4p.payload)
+            rd_out.write_bytes(rd_payload)
             ramdisk_extracted = str(rd_out.name)
 
         if paths["os_dmg"] and paths["os_dmg"] in names:
@@ -571,8 +604,30 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
             }
         )
 
+    # Seed iOS 11 Setup Wizard bypass plists so SpringBoard boots directly to Home Screen
+    prefs_dir = rootfs_dir / "var" / "mobile" / "Library" / "Preferences"
+    prefs_dir.mkdir(parents=True, exist_ok=True)
+    purplebuddy_plist = {
+        "SetupDone": True,
+        "SetupFinishedAllSteps": True,
+        "SetupVersion": 11,
+        "ForceNoBuddy": True,
+        "SkipFirstLoginOptimization": True,
+        "UserAssignedDeviceName": "HTC U11+ iOS11",
+    }
+    (prefs_dir / "com.apple.purplebuddy.plist").write_bytes(
+        plistlib.dumps(purplebuddy_plist, fmt=plistlib.FMT_XML)
+    )
+    springboard_plist = {
+        "SBShowFirstTimeTutorial": False,
+        "SBDidShowFirstTimeAlert": True,
+    }
+    (prefs_dir / "com.apple.springboard.plist").write_bytes(
+        plistlib.dumps(springboard_plist, fmt=plistlib.FMT_XML)
+    )
+
     sandbox_manifest = {
-        "schema_version": 2,
+        "schema_version": 3,
         "guest_model": TARGET_PRODUCT_TYPE,
         "guest_board": TARGET_BOARD_CONFIG,
         "ios_version": TARGET_IOS_VERSION,
@@ -586,6 +641,9 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
         "rootfs_image": "ios11_rootfs.img" if rootfs_img_size > 0 else "",
         "rootfs_image_format": rootfs_img_format,
         "rootfs_image_size_bytes": rootfs_img_size,
+        "wifi_bridge": "libslirp-10.0.2.15",
+        "setup_wizard_skipped": True,
+        "kept_essential_services": KEPT_ESSENTIAL_SERVICES,
         "dummy_stubs": stub_records,
     }
     (out_sandbox_dir / "sandbox_manifest.json").write_text(
@@ -635,6 +693,12 @@ def run_self_test() -> None:
         assert (sandbox_out / "firmware" / "devicetree.raw").exists()
         assert (sandbox_out / "firmware" / "devicetree.d10ap.raw").exists()
         assert (sandbox_out / "ios11_rootfs.img").exists()
+        assert result["setup_wizard_skipped"] is True
+        buddy_plist_path = (
+            sandbox_out / "rootfs" / "var" / "mobile" / "Library" / "Preferences" / "com.apple.purplebuddy.plist"
+        )
+        assert buddy_plist_path.exists()
+        assert plistlib.loads(buddy_plist_path.read_bytes())["SetupDone"] is True
         assert len(result["dummy_stubs"]) == len(DUMMY_STUB_TARGETS)
         for stub in result["dummy_stubs"]:
             assert 4096 <= stub["size_bytes"] <= 16384

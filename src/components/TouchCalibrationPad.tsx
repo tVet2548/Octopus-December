@@ -15,6 +15,8 @@ interface TouchCalibrationPadProps {
   vsyncEnabled: boolean;
   reduceShaderLoad: boolean;
   edgeSenseEnabled: boolean;
+  screenAsleep: boolean;
+  volumeLevel: number;
   hasSnapshotSaved: boolean;
   uartLines: string[];
   onToggleVsync: () => void;
@@ -43,6 +45,8 @@ export const TouchCalibrationPad: React.FC<TouchCalibrationPadProps> = ({
   vsyncEnabled,
   reduceShaderLoad,
   edgeSenseEnabled,
+  screenAsleep,
+  volumeLevel,
   hasSnapshotSaved,
   uartLines,
   onToggleVsync,
@@ -68,7 +72,9 @@ export const TouchCalibrationPad: React.FC<TouchCalibrationPadProps> = ({
   const [holdMs, setHoldMs] = useState<number>(0);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [miniConsoleOpen, setMiniConsoleOpen] = useState<boolean>(false);
+  const [volumeHudVisible, setVolumeHudVisible] = useState<boolean>(false);
   const [quickText, setQuickText] = useState<string>('');
+  const volumeTimerRef = useRef<number | null>(null);
   const [activePointer, setActivePointer] = useState<{
     localX: number;
     localY: number;
@@ -80,8 +86,22 @@ export const TouchCalibrationPad: React.FC<TouchCalibrationPadProps> = ({
       if (holdTimerRef.current !== null) {
         window.clearInterval(holdTimerRef.current);
       }
+      if (volumeTimerRef.current !== null) {
+        window.clearTimeout(volumeTimerRef.current);
+      }
     };
   }, []);
+
+  const triggerVolumeButton = (key: 'VOLUME_UP' | 'VOLUME_DOWN') => {
+    onHardwareKey(key);
+    setVolumeHudVisible(true);
+    if (volumeTimerRef.current !== null) {
+      window.clearTimeout(volumeTimerRef.current);
+    }
+    volumeTimerRef.current = window.setTimeout(() => {
+      setVolumeHudVisible(false);
+    }, 1600);
+  };
 
   const updateTouchAt = (clientX: number, clientY: number, currentHoldMs: number) => {
     const rect = padRef.current?.getBoundingClientRect();
@@ -140,6 +160,20 @@ export const TouchCalibrationPad: React.FC<TouchCalibrationPadProps> = ({
   };
 
   const renderGuestScreenContent = () => {
+    if (screenAsleep) {
+      return (
+        <div
+          data-testid="guest-fb-blackout"
+          className="w-full h-full bg-black flex flex-col items-center justify-center p-4 text-center"
+        >
+          <span className="text-[9px] font-mono text-[#64748B] leading-relaxed">
+            Màn hình iOS đang tắt (Blackout)
+            <br />
+            Mở Bubble → Bật màn (Nguồn)
+          </span>
+        </div>
+      );
+    }
     if (springBoardReady) {
       return (
         <div
@@ -314,6 +348,24 @@ export const TouchCalibrationPad: React.FC<TouchCalibrationPadProps> = ({
             {renderGuestScreenContent()}
           </div>
 
+          {/* Volume HUD Overlay */}
+          {volumeHudVisible && (
+            <div
+              data-testid="volume-hud-overlay"
+              className="absolute top-3 left-1/2 -translate-x-1/2 z-20 w-40 rounded-xl bg-[#0F172A]/95 border border-white/15 px-3 py-2 text-white shadow-lg pointer-events-none"
+            >
+              <div className="text-[10px] font-mono text-center mb-1">
+                Âm lượng iOS: {volumeLevel}%
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-[#1E293B] overflow-hidden">
+                <div
+                  className="h-full bg-[#4FD1C5] transition-all duration-150"
+                  style={{ width: `${volumeLevel}%` }}
+                />
+              </div>
+            </div>
+          )}
+
           {/* Floating Mini-Console Window (Corner Frosted Glass) */}
           {miniConsoleOpen && (
             <div
@@ -352,16 +404,18 @@ export const TouchCalibrationPad: React.FC<TouchCalibrationPadProps> = ({
             </div>
           )}
 
-          {/* Left-Edge MIUI Game Turbo Handle */}
+          {/* Left-Edge MIUI Game Turbo Floating Bubble */}
           {!drawerOpen && (
             <button
               type="button"
               data-testid="game-turbo-handle"
               onPointerDown={(e) => e.stopPropagation()}
               onClick={() => setDrawerOpen(true)}
-              aria-label="Mở thanh trượt MIUI Game Turbo"
-              className="absolute left-0 top-1/3 z-20 w-2.5 h-20 rounded-r-full bg-[#38BDF8]/80 hover:bg-[#38BDF8] border-y border-r border-white/40 cursor-pointer transition-colors"
-            />
+              aria-label="Mở bong bóng MIUI Game Turbo"
+              className="absolute left-0 top-1/3 z-20 w-8 h-12 rounded-r-full bg-[#0F172A]/90 hover:bg-[#0D84FF] border-y border-r border-[#38BDF8]/60 text-[#93C5FD] hover:text-white text-[10px] font-mono font-bold flex items-center justify-center cursor-pointer transition-colors"
+            >
+              iOS
+            </button>
           )}
 
           {/* MIUI Game Turbo Slide-Out Frosted Overlay Sidebar */}
@@ -439,6 +493,12 @@ export const TouchCalibrationPad: React.FC<TouchCalibrationPadProps> = ({
                 <div className="text-[9px] font-semibold text-[#94A3B8]">
                   Send Input &amp; Phím cứng
                 </div>
+                <div
+                  data-testid="gt-hardware-state"
+                  className="text-[9px] font-mono text-[#4FD1C5]"
+                >
+                  Màn hình: {screenAsleep ? 'Tắt (Blackout)' : 'Bật'} · Âm lượng: {volumeLevel}%
+                </div>
                 <div className="grid grid-cols-2 gap-1">
                   <button
                     type="button"
@@ -449,23 +509,30 @@ export const TouchCalibrationPad: React.FC<TouchCalibrationPadProps> = ({
                   </button>
                   <button
                     type="button"
+                    data-testid="gt-power-btn"
                     onClick={() => onHardwareKey('POWER_LOCK')}
-                    className="py-1 rounded-lg border border-white/15 text-[10px] hover:bg-white/10 cursor-pointer"
+                    className={`py-1 rounded-lg border text-[10px] hover:bg-white/10 cursor-pointer ${
+                      screenAsleep
+                        ? 'border-[#2E5B58] text-[#4FD1C5] bg-[#16282A]'
+                        : 'border-white/15 text-white'
+                    }`}
                   >
-                    Nguồn (Khóa)
+                    {screenAsleep ? 'Bật màn (Nguồn)' : 'Tắt màn (Nguồn)'}
                   </button>
                 </div>
                 <div className="grid grid-cols-3 gap-1">
                   <button
                     type="button"
-                    onClick={() => onHardwareKey('VOLUME_UP')}
+                    data-testid="gt-vol-up-btn"
+                    onClick={() => triggerVolumeButton('VOLUME_UP')}
                     className="py-1 rounded-lg border border-white/15 text-[10px] hover:bg-white/10 cursor-pointer"
                   >
                     Âm +
                   </button>
                   <button
                     type="button"
-                    onClick={() => onHardwareKey('VOLUME_DOWN')}
+                    data-testid="gt-vol-down-btn"
+                    onClick={() => triggerVolumeButton('VOLUME_DOWN')}
                     className="py-1 rounded-lg border border-white/15 text-[10px] hover:bg-white/10 cursor-pointer"
                   >
                     Âm -

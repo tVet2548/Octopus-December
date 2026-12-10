@@ -25,6 +25,12 @@ inline constexpr uint64_t kD10ApAicBase = 0x20E000000ULL;
 inline constexpr uint64_t kD10ApAicSize = 0x10000ULL;
 inline constexpr uint64_t kD10ApTimerBase = 0x20E100000ULL;
 inline constexpr uint64_t kD10ApTimerSize = 0x1000ULL;
+inline constexpr uint64_t kD10ApPmgrBase = 0x20E020000ULL;
+inline constexpr uint64_t kD10ApPmgrSize = 0x10000ULL;
+inline constexpr uint64_t kD10ApPmuGpioBase = 0x20E140000ULL;
+inline constexpr uint64_t kD10ApPmuGpioSize = 0x2000ULL;
+inline constexpr uint64_t kD10ApParavirtBase = 0x20F000000ULL;
+inline constexpr uint64_t kD10ApParavirtSize = 0x10000ULL;
 
 // Hard RAM Cap for HTC U11+ (Snapdragon 835, Android 9 LMKD safe ceiling)
 inline constexpr uint64_t kVmMaxGuestRamBytes = 1536ULL * 1024ULL * 1024ULL; // 1.5 GiB

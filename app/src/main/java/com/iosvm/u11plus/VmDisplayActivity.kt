@@ -52,7 +52,13 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
     private var fpsWindowStartNs = 0L
     @Volatile private var measuredFps = 60
     @Volatile private var cacheHitLabel = "Cache:..."
-    @Volatile private var lastTouchSummary = "Chạm khung hình 750×1334 · Vuốt cạnh trái để mở Game Turbo"
+    @Volatile private var fbStageLabel = "AppleLogo"
+    @Volatile private var isDisplayAsleep = false
+    @Volatile private var guestVolumePercent = 65
+    @Volatile private var lastTouchSummary = "Chạm khung hình 750×1334 · Chạm nút iOS cạnh trái để mở Bubble"
+    private val hideVolumeHudRunnable = Runnable {
+        binding.volumeHudOverlay.visibility = View.GONE
+    }
 
     private val miniLogRefreshRunnable = object : Runnable {
         override fun run() {
@@ -280,23 +286,34 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
             Toast.makeText(this, "Đã chép từ iOS sang Clipboard Android", Toast.LENGTH_SHORT).show()
         }
 
-        // Hardware Keys & Screenshot
+        // Hardware Keys (Power Blackout Toggle + Volume +/-) & Screenshot
         binding.btnGtKeyHome.setOnClickListener { triggerIosHome("HOME_BUTTON") }
         binding.btnGtKeyPower.setOnClickListener {
             NativeVmBridge.nativeSendVirtualKey("POWER_LOCK")
-            lastTouchSummary = "Đã gửi nút Nguồn (Khóa màn hình iOS)"
+            isDisplayAsleep = !isDisplayAsleep
+            applyDisplaySleepStateUi()
+            lastTouchSummary = if (isDisplayAsleep) {
+                "Nút Nguồn: Đã tắt màn hình iOS (Blackout)"
+            } else {
+                "Nút Nguồn: Đã bật lại màn hình iOS"
+            }
             updateHudText()
         }
         binding.btnGtKeyVolUp.setOnClickListener {
             NativeVmBridge.nativeSendVirtualKey("VOLUME_UP")
-            lastTouchSummary = "Đã gửi phím Tăng âm lượng iOS"
+            guestVolumePercent = (guestVolumePercent + 10).coerceAtMost(100)
+            showVolumeHud()
+            lastTouchSummary = "Tăng âm lượng iOS → $guestVolumePercent%"
             updateHudText()
         }
         binding.btnGtKeyVolDown.setOnClickListener {
             NativeVmBridge.nativeSendVirtualKey("VOLUME_DOWN")
-            lastTouchSummary = "Đã gửi phím Giảm âm lượng iOS"
+            guestVolumePercent = (guestVolumePercent - 10).coerceAtLeast(0)
+            showVolumeHud()
+            lastTouchSummary = "Giảm âm lượng iOS → $guestVolumePercent%"
             updateHudText()
         }
+        updateHardwareBubbleStateText()
 
         binding.btnGtScreenshot.setOnClickListener {
             lifecycleScope.launch(Dispatchers.IO) {
@@ -356,6 +373,29 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
     private fun closeGameTurboDrawer() {
         binding.gameTurboDrawer.visibility = View.GONE
         binding.gameTurboHandle.visibility = View.VISIBLE
+    }
+
+    private fun applyDisplaySleepStateUi() {
+        binding.screenBlackoutOverlay.visibility = if (isDisplayAsleep) View.VISIBLE else View.GONE
+        binding.btnGtKeyPower.text = if (isDisplayAsleep) "Bật màn (Nguồn)" else "Tắt màn (Nguồn)"
+        binding.btnGtKeyPower.setTextColor(
+            Color.parseColor(if (isDisplayAsleep) "#4FD1C5" else "#FFFFFF")
+        )
+        updateHardwareBubbleStateText()
+    }
+
+    private fun showVolumeHud() {
+        binding.tvVolumeHud.text = "Âm lượng iOS: $guestVolumePercent%"
+        binding.pbVolumeHud.progress = guestVolumePercent
+        binding.volumeHudOverlay.visibility = View.VISIBLE
+        uiHandler.removeCallbacks(hideVolumeHudRunnable)
+        uiHandler.postDelayed(hideVolumeHudRunnable, 1600L)
+        updateHardwareBubbleStateText()
+    }
+
+    private fun updateHardwareBubbleStateText() {
+        val powerStr = if (isDisplayAsleep) "Tắt (Blackout)" else "Bật"
+        binding.tvGtHardwareState.text = "Màn hình: $powerStr · Âm lượng: $guestVolumePercent%"
     }
 
     private fun triggerIosHome(keyTag: String) {
@@ -422,6 +462,16 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
                     val hit = m2g.optBoolean("cacheHit")
                     val entries = m2g.optInt("cacheEntries")
                     cacheHitLabel = if (hit) "Cache:HIT($entries)" else "Cache:NEW($entries)"
+
+                    val vmSt = JSONObject(NativeVmBridge.nativeGetD10ApStatusJson())
+                    val guestFb = vmSt.optBoolean("guestOwnsFramebuffer")
+                    val stubs = vmSt.optInt("stubbedServicesCount")
+                    val wifiOn = vmSt.optBoolean("slirpEnabled")
+                    fbStageLabel = buildString {
+                        append(if (guestFb) "GuestFB" else "AppleLogo")
+                        if (stubs > 0) append(" · Stubs:$stubs")
+                        if (wifiOn) append(" · Wi-Fi")
+                    }
                 } catch (_: Exception) {
                     // Ignore transient JSON error
                 }
@@ -490,7 +540,8 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
         val syncTag = if (vsyncEnabled) "VSync" else "Free"
         binding.tvDisplayHud.text = String.format(
             Locale.US,
-            "750×1334 · %d FPS (%s) · %s · %d MiB\n%s",
+            "750×1334 · %s · %d FPS (%s) · %s · %d MiB\n%s",
+            fbStageLabel,
             measuredFps,
             syncTag,
             cacheHitLabel,
@@ -510,6 +561,7 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
     override fun onPause() {
         super.onPause()
         uiHandler.removeCallbacks(miniLogRefreshRunnable)
+        uiHandler.removeCallbacks(hideVolumeHudRunnable)
         Choreographer.getInstance().removeFrameCallback(this)
         glHandler.removeCallbacks(unlockedRenderLoop)
     }

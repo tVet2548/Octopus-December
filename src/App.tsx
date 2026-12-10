@@ -5,14 +5,18 @@ import {
   buildD10ApBootSequence,
   buildPhase1SelfTestChecks,
   computeClipboardPayloadMeta,
+  computePowerVolumeButtonState,
   computeVsyncFrameBudget,
   createSnapshotMetadata,
   formatLogZipFilename,
+  KEPT_ESSENTIAL_SERVICES,
   lookupShaderCacheBin,
   planSplitArchiveImport,
   runSlirpNatSimulation,
   SelfTestCheckItem,
   SnapshotSummary,
+  summarizeSymbioticStubs,
+  SYMBIOTIC_STUB_CATALOG,
   translateMetalBlurStub,
   VM_CONSTANTS,
 } from './utils/vmLogic';
@@ -30,6 +34,8 @@ export default function App() {
   const [vmRunning, setVmRunning] = useState(false);
   const [bootProgress, setBootProgress] = useState(0.25);
   const [springBoardReady, setSpringBoardReady] = useState(false);
+  const [screenAsleep, setScreenAsleep] = useState(false);
+  const [volumeLevel, setVolumeLevel] = useState(65);
   const [shaderCacheMap, setShaderCacheMap] = useState<Record<string, string>>({});
   const [savedSnapshot, setSavedSnapshot] = useState<SnapshotSummary | null>(null);
   const [androidClipboard, setAndroidClipboard] = useState<string>('https://apple.com/ios/ios-11');
@@ -74,6 +80,7 @@ export default function App() {
     bootTimersRef.current = [];
     setVmRunning(false);
     setSpringBoardReady(false);
+    setScreenAsleep(false);
     setBootProgress(0.25);
     appendLog('uart', 'D10AP MTTCG stopped · 1536 MiB munmap() released cleanly');
   };
@@ -83,6 +90,7 @@ export default function App() {
     bootTimersRef.current = [];
     setVmRunning(true);
     setSpringBoardReady(false);
+    setScreenAsleep(false);
     setBootProgress(0.12);
 
     const sequence = buildD10ApBootSequence({
@@ -98,20 +106,29 @@ export default function App() {
 
     sequence.forEach((item, index) => {
       const tid = window.setTimeout(() => {
-        setBootProgress((index + 1) / sequence.length);
-        if (verboseBoot || item.line.startsWith('D10AP')) {
+        setBootProgress(Math.min(0.92, ((index + 1) / sequence.length) * 0.92));
+        if (verboseBoot || item.line.startsWith('D10AP') || item.line.startsWith('ParavirtStubs')) {
           appendLog('uart', item.line);
         }
       }, item.delayMs);
       bootTimersRef.current.push(tid);
     });
 
-    const handoffTid = window.setTimeout(() => {
-      const stub = translateMetalBlurStub('SpringBoard_CABackdropLayer_Blur', reduceShaderLoad);
-      setSpringBoardReady(true);
-      appendLog('gpu', `Handoff Linear FB (0x850000000) -> SpringBoard | ${stub.diagnostic}`);
-    }, 1550);
-    bootTimersRef.current.push(handoffTid);
+    const logoHoldTid = window.setTimeout(() => {
+      appendLog(
+        'gpu',
+        'Linear FB (0x850000000) holding White Apple Logo — waiting for guest iOS IOMobileFramebuffer write'
+      );
+    }, 1500);
+    bootTimersRef.current.push(logoHoldTid);
+  };
+
+  const simulateGuestFbHandoff = () => {
+    if (!vmRunning) return;
+    const stub = translateMetalBlurStub('SpringBoard_CABackdropLayer_Blur', reduceShaderLoad);
+    setBootProgress(1.0);
+    setSpringBoardReady(true);
+    appendLog('gpu', `Guest iOS wrote Linear FB (0x850000000) -> SpringBoard | ${stub.diagnostic}`);
   };
 
   const handleSaveSnapshot = () => {
@@ -166,7 +183,10 @@ export default function App() {
   };
 
   const handleHardwareKey = (key: 'POWER_LOCK' | 'VOLUME_UP' | 'VOLUME_DOWN') => {
-    appendLog('uart', `[D10AP_GPIO] PMU Hardware Key (IRQ 25): ${key}`);
+    const next = computePowerVolumeButtonState({ asleep: screenAsleep, volumePercent: volumeLevel }, key);
+    setScreenAsleep(next.asleep);
+    setVolumeLevel(next.volumePercent);
+    appendLog('uart', `[D10AP_GPIO] PMU Hardware Key (IRQ 25): ${next.uartDetail}`);
   };
 
   const handleHomePressed = (source: 'HOME_BUTTON' | 'EDGE_SENSE_HOME') => {
@@ -235,6 +255,7 @@ export default function App() {
 
   const passedCount = selfTestResults ? selfTestResults.filter((c) => c.passed).length : 0;
   const vsyncBudget = computeVsyncFrameBudget(vsyncEnabled);
+  const stubSummary = summarizeSymbioticStubs(dummyStubs, hostWifiSlirp);
 
   return (
     <div className="min-h-screen bg-[#F2F4F8] text-[#141821]">
@@ -454,6 +475,16 @@ export default function App() {
                 >
                   Khởi Động Nhân XNU (D10AP)
                 </button>
+                {vmRunning && !springBoardReady && (
+                  <button
+                    type="button"
+                    data-testid="simulate-guest-fb-btn"
+                    onClick={simulateGuestFbHandoff}
+                    className="px-4 py-2.5 rounded-xl bg-[#EEF4FF] text-[#0D84FF] text-sm font-medium hover:bg-[#DCE9FF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Mô phỏng Guest ghi FB
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="save-snapshot-btn"
@@ -549,6 +580,67 @@ export default function App() {
               onLogEvent={appendLog}
             />
 
+            {/* Symbiotic Paravirt Stubs & Non-Root Services (msm8998) */}
+            <section
+              data-testid="symbiotic-stubs-card"
+              className="bg-white rounded-[24px] border border-[#E5E8EF] p-5 space-y-4"
+            >
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold text-[#141821]">
+                    Dịch vụ Paravirt &amp; Chặn Telemetry Apple (Non-Root msm8998)
+                  </h2>
+                  <p className="text-xs text-[#61697A] mt-0.5">
+                    Stub hóa daemon nặng CPU/RAM để không cần giả lập toàn bộ phần cứng iPhone 7
+                  </p>
+                </div>
+                <span className="text-xs font-mono tabular-nums font-semibold text-[#159947]">
+                  {dummyStubs
+                    ? `${stubSummary.totalStubs} Stubs · Tiết kiệm ~${stubSummary.savedRamMiB} MiB`
+                    : 'Đang tắt Stub'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div className="rounded-2xl bg-[#F8FAFC] border border-[#E5E8EF] p-3">
+                  <div className="font-semibold text-[#141821] mb-1.5">
+                    Đã stub ({SYMBIOTIC_STUB_CATALOG.length} daemons)
+                  </div>
+                  <div className="space-y-1 max-h-40 overflow-y-auto pr-1 text-[#61697A]">
+                    {SYMBIOTIC_STUB_CATALOG.map((item) => (
+                      <div key={item.daemon} className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[#141821]">{item.daemon}</span>
+                        <span className="font-mono tabular-nums text-[11px] text-[#159947]">
+                          -{item.savedRamMiB}MiB
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl bg-[#F8FAFC] border border-[#E5E8EF] p-3 flex flex-col justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-[#141821] mb-1.5">
+                      Dịch vụ cốt lõi giữ nguyên ({KEPT_ESSENTIAL_SERVICES.length})
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 font-mono text-[11px] text-[#0D84FF]">
+                      {KEPT_ESSENTIAL_SERVICES.map((svc) => (
+                        <span
+                          key={svc}
+                          className="px-2 py-0.5 rounded-lg bg-[#EEF4FF] border border-[#DCE9FF]"
+                        >
+                          {svc}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="pt-2 border-t border-[#E5E8EF] text-[11px] font-mono text-[#61697A]">
+                    MMIO: PMGR 0x20E020000 · PMU 0x20E140000 · {stubSummary.wifiLabel}
+                  </div>
+                </div>
+              </div>
+            </section>
+
             {/* DualLogger Mini-Console */}
             <section className="bg-white rounded-[24px] border border-[#E5E8EF] p-5">
               <div className="flex items-baseline justify-between gap-2 mb-2.5">
@@ -591,6 +683,8 @@ export default function App() {
               vsyncEnabled={vsyncEnabled}
               reduceShaderLoad={reduceShaderLoad}
               edgeSenseEnabled={edgeSenseEnabled}
+              screenAsleep={screenAsleep}
+              volumeLevel={volumeLevel}
               hasSnapshotSaved={savedSnapshot !== null}
               uartLines={consoleLogs}
               onToggleVsync={handleToggleVsync}

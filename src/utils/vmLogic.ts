@@ -265,6 +265,77 @@ export interface D10ApBootLine {
   line: string;
 }
 
+export interface SymbioticStubEntry {
+  daemon: string;
+  category: 'telemetry' | 'power_thermal' | 'hardware' | 'cloud';
+  savedRamMiB: number;
+  behavior: string;
+}
+
+export const SYMBIOTIC_STUB_CATALOG: readonly SymbioticStubEntry[] = [
+  { daemon: 'awdd', category: 'telemetry', savedRamMiB: 42, behavior: 'No-op XPC reply (drops wireless metrics)' },
+  { daemon: 'aggregated', category: 'telemetry', savedRamMiB: 36, behavior: 'Empty aggregate telemetry store OK' },
+  { daemon: 'SubmitDiagInfo', category: 'telemetry', savedRamMiB: 24, behavior: 'Drops diagnostic uploads locally' },
+  { daemon: 'ReportCrash', category: 'telemetry', savedRamMiB: 48, behavior: 'Suppresses heavy symbolication' },
+  { daemon: 'symptomsd', category: 'telemetry', savedRamMiB: 38, behavior: 'Reports healthy Wi-Fi 10.0.2.15 link' },
+  { daemon: 'diagnosticd', category: 'telemetry', savedRamMiB: 28, behavior: 'Drops OSLog diagnostic stream' },
+  { daemon: 'analyticsd', category: 'telemetry', savedRamMiB: 32, behavior: 'Instant XPC ACK without queueing' },
+  { daemon: 'duetexpertd', category: 'telemetry', savedRamMiB: 40, behavior: 'Disables proactive ML scoring' },
+  { daemon: 'powerd', category: 'power_thermal', savedRamMiB: 18, behavior: 'AC/Battery 100% online via PMU stub' },
+  { daemon: 'thermalmonitord', category: 'power_thermal', savedRamMiB: 16, behavior: 'Nominal 31.0C SoC thermal reading' },
+  { daemon: 'CommCenter', category: 'hardware', savedRamMiB: 54, behavior: 'Baseband stub; data via libslirp Wi-Fi' },
+  { daemon: 'locationd', category: 'hardware', savedRamMiB: 28, behavior: 'Clean CoreLocation unavailable stub' },
+  { daemon: 'biometrickitd', category: 'hardware', savedRamMiB: 22, behavior: 'Touch ID / SEP disabled cleanly' },
+  { daemon: 'bluetoothd', category: 'hardware', savedRamMiB: 18, behavior: 'HCI BT UART offline stub' },
+  { daemon: 'nfcd', category: 'hardware', savedRamMiB: 14, behavior: 'Stockholm NFC absent stub' },
+  { daemon: 'WirelessRadioManagerd', category: 'hardware', savedRamMiB: 14, behavior: 'Routes Wi-Fi control to libslirp' },
+  { daemon: 'mobileactivationd', category: 'cloud', savedRamMiB: 16, behavior: 'Offline activated state stub' },
+  { daemon: 'cloudd', category: 'cloud', savedRamMiB: 34, behavior: 'CloudKit local no-op stub' },
+  { daemon: 'purplebuddy', category: 'cloud', savedRamMiB: 26, behavior: 'Skips iOS 11 Setup Wizard (SetupDone=true)' },
+];
+
+export const KEPT_ESSENTIAL_SERVICES: readonly string[] = [
+  'launchd',
+  'xpcproxy',
+  'backboardd',
+  'SpringBoard',
+  'configd',
+  'mDNSResponder',
+  'UserEventAgent',
+  'installd',
+  'containermanagerd',
+];
+
+export function summarizeSymbioticStubs(stubsEnabled: boolean, hostWifiSlirp: boolean) {
+  if (!stubsEnabled) {
+    return {
+      totalStubs: 0,
+      telemetryStubs: 0,
+      hardwareStubs: 0,
+      savedRamMiB: 0,
+      wifiLabel: hostWifiSlirp ? `libslirp ${VM_CONSTANTS.SLIRP_GUEST_IP}` : 'Wi-Fi OFF',
+    };
+  }
+  let telemetryStubs = 0;
+  let hardwareStubs = 0;
+  let savedRamMiB = 0;
+  for (const s of SYMBIOTIC_STUB_CATALOG) {
+    savedRamMiB += s.savedRamMiB;
+    if (s.category === 'telemetry' || s.category === 'power_thermal') {
+      telemetryStubs++;
+    } else {
+      hardwareStubs++;
+    }
+  }
+  return {
+    totalStubs: SYMBIOTIC_STUB_CATALOG.length,
+    telemetryStubs,
+    hardwareStubs,
+    savedRamMiB,
+    wifiLabel: hostWifiSlirp ? `libslirp ${VM_CONSTANTS.SLIRP_GUEST_IP} (NAT)` : 'Wi-Fi OFF',
+  };
+}
+
 export function buildD10ApBootSequence(options: {
   verboseBoot: boolean;
   hostWifiSlirp: boolean;
@@ -281,6 +352,7 @@ export function buildD10ApBootSequence(options: {
   ]
     .filter(Boolean)
     .join(' ');
+  const stubInfo = summarizeSymbioticStubs(options.dummyStubs, options.hostWifiSlirp);
 
   const lines: D10ApBootLine[] = [
     {
@@ -289,11 +361,11 @@ export function buildD10ApBootSequence(options: {
     },
     {
       delayMs: 280,
-      line: '[iBoot-4076.60.16] Board: D10AP (iPhone9,1) Chip: 0x8010 A10 Fusion',
+      line: '[iBoot-4076.60.16] Board: D10AP (iPhone9,1) Chip: 0x8010 A10 Fusion · Apple Logo FB @ 0x850000000',
     },
     {
       delayMs: 460,
-      line: 'Darwin Kernel Version 17.7.0: XNU-4570.70.24 ARM64_T8010',
+      line: 'Darwin Kernel Version 17.7.0: XNU-4570.70.24 ARM64_T8010 (PMGR/PMU paravirt ready)',
     },
     {
       delayMs: 650,
@@ -301,7 +373,7 @@ export function buildD10ApBootSequence(options: {
     },
     {
       delayMs: 840,
-      line: 'AppleInterruptController (AIC) @ 0x20E000000 · Timer 24MHz online',
+      line: 'AppleInterruptController (AIC) @ 0x20E000000 · NVMe pread() + Timer 24MHz online',
     },
     {
       delayMs: 1020,
@@ -312,11 +384,39 @@ export function buildD10ApBootSequence(options: {
     {
       delayMs: 1200,
       line: options.dummyStubs
-        ? 'launchd[1]: Dummy Stubs active (CommCenter, locationd, biometrickitd, cloudd ~32KB)'
+        ? `ParavirtStubs: ${stubInfo.totalStubs} daemons stubbed (incl. purplebuddy Setup Wizard skip, -${stubInfo.savedRamMiB}MiB RAM)`
         : 'launchd[1]: Standard daemon startup (full memory footprint)',
     },
   ];
   return lines;
+}
+
+export function computePowerVolumeButtonState(
+  current: { asleep: boolean; volumePercent: number },
+  key: 'POWER_LOCK' | 'VOLUME_UP' | 'VOLUME_DOWN'
+): { asleep: boolean; volumePercent: number; uartDetail: string } {
+  if (key === 'POWER_LOCK') {
+    const asleep = !current.asleep;
+    return {
+      asleep,
+      volumePercent: current.volumePercent,
+      uartDetail: asleep ? 'POWER_LOCK -> Display SLEEP (Blackout)' : 'POWER_LOCK -> Display WAKE',
+    };
+  }
+  if (key === 'VOLUME_UP') {
+    const volumePercent = Math.min(100, current.volumePercent + 10);
+    return {
+      asleep: current.asleep,
+      volumePercent,
+      uartDetail: `VOLUME_UP -> ${volumePercent}%`,
+    };
+  }
+  const volumePercent = Math.max(0, current.volumePercent - 10);
+  return {
+    asleep: current.asleep,
+    volumePercent,
+    uartDetail: `VOLUME_DOWN -> ${volumePercent}%`,
+  };
 }
 
 export function runSlirpNatSimulation(hostWifiEnabled: boolean): {

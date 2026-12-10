@@ -1,5 +1,6 @@
 #pragma once
 
+#include "paravirt_stubs.h"
 #include "slirp_net.h"
 #include "touch_mapper.h"
 #include "watchdog.h"
@@ -17,7 +18,7 @@ namespace iosvm {
 
 struct VmBootConfig {
     std::string sandboxRoot;
-    bool verboseBoot = true;
+    bool verboseBoot = false;
     bool hostWifiSlirp = true;
     bool dummyStubsEnabled = true;
     bool watchdogAutoAbort30s = true;
@@ -36,8 +37,12 @@ struct VmRuntimeStatus {
     uint64_t gpuFramesPresented = 0;
     uint32_t vcpuThreads = 0;
     bool springBoardReady = false;
+    bool guestOwnsFramebuffer = false;
+    bool displayAsleep = false;
+    uint32_t guestVolumePercent = 65;
     bool blurStubbedActive = true;
     SlirpStats slirp;
+    ParavirtStubSummary paravirtStubs;
     WatchdogSnapshot watchdog;
     std::string lastError;
 };
@@ -85,6 +90,12 @@ private:
         uint64_t pc = 0;
         uint32_t nzcv = 0; // bit 31=N, 30=Z, 29=C, 28=V
         uint64_t tpidrEl1 = 0;
+        uint64_t ttbr0El1 = 0;
+        uint64_t ttbr1El1 = 0;
+        uint64_t tcrEl1 = 0;
+        uint64_t mairEl1 = 0;
+        uint64_t sctlrEl1 = 0;
+        uint64_t vbarEl1 = 0;
         bool halted = false;
     };
 
@@ -93,20 +104,39 @@ private:
         std::array<uint32_t, 8> irqMask{};
     };
 
+    struct NvmeMmioRegs {
+        uint64_t lba = 0;
+        uint64_t dmaPhys = 0;
+        uint32_t sectorCount = 0;
+        uint32_t lastStatus = 1;
+    };
+
+    struct SlirpNicMmioRegs {
+        uint64_t txDmaPhys = 0;
+        uint32_t txLen = 0;
+        uint64_t rxDmaPhys = 0;
+        std::vector<uint8_t> stagedRxFrame;
+    };
+
     void runCpuLoop(uint32_t cpuIdx);
     void runNetworkPollLoop();
     void updateGuestFramebufferLocked(uint64_t elapsedMs);
     bool stepInstruction(Arm64VcpuState& cpu);
 
-    uint64_t readPhysical(uint64_t paddr, uint8_t sizeBytes);
-    void writePhysical(uint64_t paddr, uint64_t value, uint8_t sizeBytes);
-    uint64_t translateGuestAddress(uint64_t addr) const;
+    uint64_t readPhysical(uint64_t addr, uint8_t sizeBytes, const Arm64VcpuState* cpu = nullptr);
+    void writePhysical(uint64_t addr, uint64_t value, uint8_t sizeBytes, const Arm64VcpuState* cpu = nullptr);
+    uint64_t translateGuestAddress(uint64_t addr, const Arm64VcpuState* cpu = nullptr) const;
+    bool walkPageTables(uint64_t va, uint64_t ttbr, bool is16kGranule, uint64_t& outPa) const;
 
     void handleUartWrite(uint64_t offset, uint32_t value);
     void flushUartChar(char ch);
     void raiseAicIrq(uint32_t irqNum);
     uint32_t popAicIrq();
     void markRamDirty(uint64_t offsetBytes, size_t lenBytes);
+    uint64_t readNvmeMmio(uint64_t offset);
+    void writeNvmeMmio(uint64_t offset, uint64_t value);
+    uint64_t readSlirpNicMmio(uint64_t offset);
+    void writeSlirpNicMmio(uint64_t offset, uint64_t value);
 
     static constexpr uint32_t kSnapshotBlockSize = 65536U; // 64 KiB sparse pages
 
@@ -121,6 +151,10 @@ private:
     uint64_t fbOffset_ = 0x50000000ULL;
     std::vector<uint8_t> dirtyBlocks_;
     std::vector<uint8_t> virtualDiskCache_;
+    int rootfsFd_ = -1;
+    uint64_t rootfsBytes_ = 0;
+    NvmeMmioRegs nvmeRegs_{};
+    SlirpNicMmioRegs slirpNicRegs_{};
     Arm64VcpuState vcpu0Snapshot_{};
 
     AicState aic_{};
@@ -135,12 +169,16 @@ private:
     std::atomic<uint64_t> fbFrameTick_{0};
     std::atomic<uint32_t> activeVcpuCount_{0};
     std::atomic<bool> springBoardReady_{false};
+    std::atomic<bool> guestOwnsFramebuffer_{false};
+    std::atomic<bool> displayAsleep_{false};
+    std::atomic<uint32_t> guestVolumePercent_{65};
     std::atomic<bool> reduceShaderLoad_{true};
     std::string lastError_;
 
     std::vector<std::thread> vcpuWorkers_;
     std::thread netWorker_;
     SlirpEngine slirp_;
+    ParavirtStubRegistry paravirtStubs_;
     VmWatchdog watchdog_;
 };
 

@@ -7,7 +7,6 @@
 
 namespace iosvm {
 
-#pragma pack(push, 1)
 struct AppleBootVideo {
     uint64_t v_baseAddr;
     uint64_t v_display;
@@ -32,7 +31,11 @@ struct AppleArm64BootArgs {
     uint64_t bootFlags;
     uint64_t memSizeActual;
 };
-#pragma pack(pop)
+
+static_assert(offsetof(AppleArm64BootArgs, virtBase) == 8, "XNU boot_args virtBase offset mismatch");
+static_assert(offsetof(AppleArm64BootArgs, deviceTreeP) == 96, "XNU boot_args deviceTreeP offset mismatch");
+static_assert(offsetof(AppleArm64BootArgs, bootFlags) == 368, "XNU boot_args bootFlags offset mismatch");
+static_assert(sizeof(AppleArm64BootArgs) == 384, "XNU boot_args size mismatch");
 
 struct LoadedXnuImage {
     bool ok = false;

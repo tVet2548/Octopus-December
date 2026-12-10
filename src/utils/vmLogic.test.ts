@@ -4,15 +4,19 @@ import {
   buildD10ApBootSequence,
   computeCenteredGuestViewport,
   computeClipboardPayloadMeta,
+  computePowerVolumeButtonState,
   computeVsyncFrameBudget,
   createSnapshotMetadata,
   evaluateWatchdogTick,
   formatLogZipFilename,
+  KEPT_ESSENTIAL_SERVICES,
   lookupShaderCacheBin,
   mapTouchToGuest,
   normalizeSandboxArchiveEntryPath,
   planSplitArchiveImport,
   runSlirpNatSimulation,
+  summarizeSymbioticStubs,
+  SYMBIOTIC_STUB_CATALOG,
   translateMetalBlurStub,
   VM_CONSTANTS,
 } from './vmLogic';
@@ -172,3 +176,38 @@ test('planSplitArchiveImport naturally sorts .7z.part & .part volumes and blocks
   );
   assert.throws(() => normalizeSandboxArchiveEntryPath('../etc/passwd'));
 });
+
+test('summarizeSymbioticStubs accounts for telemetry & hardware stubs without stripping essential services', () => {
+  const active = summarizeSymbioticStubs(true, true);
+  assert.equal(active.totalStubs, SYMBIOTIC_STUB_CATALOG.length);
+  assert.ok(active.telemetryStubs >= 8);
+  assert.ok(active.hardwareStubs >= 6);
+  assert.ok(active.savedRamMiB >= 450);
+  assert.ok(active.wifiLabel.includes('10.0.2.15'));
+
+  const disabled = summarizeSymbioticStubs(false, false);
+  assert.equal(disabled.totalStubs, 0);
+  assert.equal(disabled.savedRamMiB, 0);
+
+  assert.ok(KEPT_ESSENTIAL_SERVICES.includes('launchd'));
+  assert.ok(KEPT_ESSENTIAL_SERVICES.includes('SpringBoard'));
+  assert.ok(KEPT_ESSENTIAL_SERVICES.includes('mDNSResponder'));
+  assert.ok(SYMBIOTIC_STUB_CATALOG.some((s) => s.daemon === 'purplebuddy'));
+});
+
+test('computePowerVolumeButtonState toggles display blackout and clamps volume 0..100', () => {
+  const locked = computePowerVolumeButtonState({ asleep: false, volumePercent: 65 }, 'POWER_LOCK');
+  assert.equal(locked.asleep, true);
+  assert.ok(locked.uartDetail.includes('Blackout'));
+
+  const woken = computePowerVolumeButtonState(locked, 'POWER_LOCK');
+  assert.equal(woken.asleep, false);
+  assert.ok(woken.uartDetail.includes('WAKE'));
+
+  const louder = computePowerVolumeButtonState({ asleep: false, volumePercent: 95 }, 'VOLUME_UP');
+  assert.equal(louder.volumePercent, 100);
+
+  const quieter = computePowerVolumeButtonState({ asleep: false, volumePercent: 5 }, 'VOLUME_DOWN');
+  assert.equal(quieter.volumePercent, 0);
+});
+

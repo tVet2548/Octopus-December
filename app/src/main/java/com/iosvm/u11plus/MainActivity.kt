@@ -243,10 +243,11 @@ class MainActivity : AppCompatActivity() {
                         }
                         binding.tvSelfTestReport.text =
                             if (s.verboseBoot) {
-                                "Đã khởi chạy D10AP MTTCG (-v)! Quan sát luồng UART Verbose Boot bên dưới hoặc mở Khung Hình."
+                                "Đã khởi chạy D10AP MTTCG (-v)! Đang mở Khung Hình 750×1334 & luồng UART."
                             } else {
-                                "Đã khởi chạy D10AP MTTCG! Mở Khung Hình 750×1334 để xem Logo Apple Boot & SpringBoard."
+                                "Đã khởi chạy D10AP MTTCG! Đang mở Khung Hình 750×1334 để vẽ Logo Apple Boot."
                             }
+                        startActivity(Intent(this@MainActivity, VmDisplayActivity::class.java))
                     } else {
                         binding.tvSelfTestReport.text =
                             "Không thể khởi chạy D10AP VM. Kiểm tra log lỗi trong Console."
@@ -420,18 +421,25 @@ class MainActivity : AppCompatActivity() {
             val uartLines = vmObj.optLong("uartLinesEmitted")
             val gpuFrames = vmObj.optLong("gpuFramesPresented")
             val sbReady = vmObj.optBoolean("springBoardReady")
+            val guestFb = vmObj.optBoolean("guestOwnsFramebuffer")
             val vcpus = vmObj.optInt("vcpuThreads")
             val fmt = vmObj.optString("sourceFormat")
+            val stubsCount = vmObj.optInt("stubbedServicesCount")
+            val savedMiB = vmObj.optInt("estimatedRamSavedMiB")
             val slirpIp = vmObj.optString("slirpGuestIp")
             val tx = vmObj.optLong("slirpTxFrames")
             val rx = vmObj.optLong("slirpRxFrames")
 
             binding.tvVmRuntimeBanner.text = if (running) {
-                val stage = if (sbReady) "SpringBoard" else "AppleLogo/XNU"
+                val stage = when {
+                    guestFb -> "Guest FB Active"
+                    sbReady -> "SpringBoard"
+                    else -> "AppleLogo/Boot"
+                }
                 String.format(
                     Locale.US,
-                    "D10AP (%d vCPU · %s · %s): %d insns · GPU %dF · NAT %s",
-                    vcpus, fmt, stage, insns, gpuFrames, slirpIp
+                    "D10AP (%d vCPU · %s · %s): %d insns · GPU %dF · Stubs:%d (-%dMiB) · Wi-Fi %s",
+                    vcpus, fmt, stage, insns, gpuFrames, stubsCount, savedMiB, slirpIp
                 )
             } else {
                 String.format(

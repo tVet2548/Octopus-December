@@ -70,6 +70,7 @@ endif()
 
 add_library(d10ap_machine STATIC
     src/d10ap_machine.cpp
+    src/paravirt_stubs.cpp
 )
 target_include_directories(d10ap_machine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 

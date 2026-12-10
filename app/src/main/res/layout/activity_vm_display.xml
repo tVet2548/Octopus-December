@@ -15,6 +15,70 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
+    <!-- Screen Blackout Overlay (Emulated Power Lock Off State; keeps Bubble accessible above) -->
+    <FrameLayout
+        android:id="@+id/screenBlackoutOverlay"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="#FF000000"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone"
+        app:layout_constraintBottom_toTopOf="@id/bottomBezelToolbar"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:fontFamily="monospace"
+            android:gravity="center"
+            android:padding="16dp"
+            android:text="Màn hình iOS đang tắt (Power Sleep)\nMở Bubble cạnh trái → Nguồn để bật lại"
+            android:textColor="#66CBD5E1"
+            android:textSize="11sp" />
+    </FrameLayout>
+
+    <!-- iOS-style Volume HUD Overlay -->
+    <LinearLayout
+        android:id="@+id/volumeHudOverlay"
+        android:layout_width="210dp"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="24dp"
+        android:background="@drawable/bg_game_turbo_glass"
+        android:elevation="10dp"
+        android:gravity="center_vertical"
+        android:orientation="vertical"
+        android:padding="12dp"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <TextView
+            android:id="@+id/tvVolumeHud"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:gravity="center"
+            android:text="Âm lượng iOS: 65%"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <ProgressBar
+            android:id="@+id/pbVolumeHud"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="6dp"
+            android:layout_marginTop="8dp"
+            android:max="100"
+            android:progress="65"
+            android:progressTint="#4FD1C5" />
+    </LinearLayout>
+
     <!-- Optional Floating Mini-Console (Frosted Glass Corner Overlay) -->
     <LinearLayout
         android:id="@+id/miniConsoleOverlay"
@@ -86,13 +150,20 @@
             android:textSize="10sp" />
     </LinearLayout>
 
-    <!-- MIUI Game Turbo Edge Swipe Handle (Zero SYSTEM_ALERT_WINDOW needed on Android 9) -->
-    <View
+    <!-- MIUI Game Turbo Floating Bubble (Zero SYSTEM_ALERT_WINDOW needed on Android 9) -->
+    <TextView
         android:id="@+id/gameTurboHandle"
-        android:layout_width="12dp"
-        android:layout_height="96dp"
+        android:layout_width="38dp"
+        android:layout_height="56dp"
         android:background="@drawable/bg_game_turbo_handle"
         android:contentDescription="Mở thanh công cụ Game Turbo"
+        android:elevation="14dp"
+        android:fontFamily="monospace"
+        android:gravity="center"
+        android:text="iOS"
+        android:textColor="#93C5FD"
+        android:textSize="11sp"
+        android:textStyle="bold"
         app:layout_constraintBottom_toTopOf="@id/bottomBezelToolbar"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent"
@@ -245,6 +316,16 @@
                 android:textColor="#E2E8F0"
                 android:textSize="12sp"
                 android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvGtHardwareState"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:fontFamily="monospace"
+                android:text="Màn hình: Bật · Âm lượng: 65%"
+                android:textColor="#4FD1C5"
+                android:textSize="11sp" />
 
             <LinearLayout
                 android:layout_width="match_parent"

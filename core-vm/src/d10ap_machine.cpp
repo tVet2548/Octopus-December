@@ -1360,6 +1360,14 @@ void D10ApMachine::handleUartWrite(uint64_t offset, uint32_t value) {
 }
 
 uint64_t D10ApMachine::readPhysical(uint64_t addr, uint8_t sizeBytes, const Arm64VcpuState* cpu) {
+    if (sizeBytes > 1U && cpu && ((cpu->sctlrEl1 & 1ULL) != 0ULL) &&
+        ((addr & 0xFFFULL) + sizeBytes > 0x1000ULL)) {
+        uint64_t val = 0ULL;
+        for (uint8_t i = 0; i < sizeBytes; ++i) {
+            val |= (readPhysical(addr + i, 1U, cpu) & 0xFFULL) << (i * 8U);
+        }
+        return val;
+    }
     const uint64_t paddr = translateGuestAddress(addr, cpu);
 
     if (paddr >= kGuestDramBase && paddr + sizeBytes <= kGuestDramBase + guestRamSize_) {
@@ -1413,6 +1421,13 @@ uint64_t D10ApMachine::readPhysical(uint64_t addr, uint8_t sizeBytes, const Arm6
 }
 
 void D10ApMachine::writePhysical(uint64_t addr, uint64_t value, uint8_t sizeBytes, const Arm64VcpuState* cpu) {
+    if (sizeBytes > 1U && cpu && ((cpu->sctlrEl1 & 1ULL) != 0ULL) &&
+        ((addr & 0xFFFULL) + sizeBytes > 0x1000ULL)) {
+        for (uint8_t i = 0; i < sizeBytes; ++i) {
+            writePhysical(addr + i, (value >> (i * 8U)) & 0xFFULL, 1U, cpu);
+        }
+        return;
+    }
     const uint64_t paddr = translateGuestAddress(addr, cpu);
 
     if (paddr >= kGuestDramBase && paddr + sizeBytes <= kGuestDramBase + guestRamSize_) {
@@ -1515,7 +1530,7 @@ void D10ApMachine::dumpLastTraceToLogger(const char* reasonTag, const Arm64VcpuS
         const auto& e = cpu.traceRing[static_cast<size_t>((startSeq + i) % kTraceRingCapacity)];
         char line[160];
         std::snprintf(line, sizeof(line),
-                      "  [-%02zu] PC=0x%016llx OPC=0x%08x ESR=0x%016llx FAR=0x%016llx",
+                      "  [-%03zu] PC=0x%016llx OPC=0x%08x ESR=0x%016llx FAR=0x%016llx",
                       count - i,
                       static_cast<unsigned long long>(e.pc),
                       e.insn,
@@ -1809,19 +1824,18 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         } else if ((insn & 0xFFF8FF00U) == 0xD5087800U) { // AT S1E1R/W/P, S1E0R/W -> PAR_EL1
             const uint32_t rt = insn & 0x1FU;
             const uint64_t va = readReg(rt);
-            const bool highVa = ((va >> 55) & 1ULL) != 0ULL;
-            const uint64_t ttbr = highVa ? cpu.ttbr1El1 : cpu.ttbr0El1;
-            const uint64_t tsz = highVa ? ((cpu.tcrEl1 >> 16) & 0x3FULL) : (cpu.tcrEl1 & 0x3FULL);
-            const uint32_t tgCode = highVa
-                ? static_cast<uint32_t>((cpu.tcrEl1 >> 30) & 3ULL)
-                : static_cast<uint32_t>((cpu.tcrEl1 >> 14) & 3ULL);
-            uint64_t pa = 0;
-            if (walkPageTables(va, ttbr, tsz, tgCode, highVa, pa)) {
-                cpu.parEl1 = (pa & 0x0000FFFFFFFFF000ULL) | (0xFFULL << 56);
+            if ((cpu.sctlrEl1 & 1ULL) == 0ULL) {
+                cpu.parEl1 = (va & 0x0000FFFFFFFFF000ULL) | (0xFFULL << 56);
             } else {
-                const uint64_t fallbackPa = translateGuestAddress(va, &cpu);
-                if (fallbackPa != va || (fallbackPa >= kGuestDramBase && fallbackPa < kGuestDramBase + guestRamSize_)) {
-                    cpu.parEl1 = (fallbackPa & 0x0000FFFFFFFFF000ULL) | (0xFFULL << 56);
+                const bool highVa = ((va >> 55) & 1ULL) != 0ULL;
+                const uint64_t ttbr = highVa ? cpu.ttbr1El1 : cpu.ttbr0El1;
+                const uint64_t tsz = highVa ? ((cpu.tcrEl1 >> 16) & 0x3FULL) : (cpu.tcrEl1 & 0x3FULL);
+                const uint32_t tgCode = highVa
+                    ? static_cast<uint32_t>((cpu.tcrEl1 >> 30) & 3ULL)
+                    : static_cast<uint32_t>((cpu.tcrEl1 >> 14) & 3ULL);
+                uint64_t pa = 0;
+                if (walkPageTables(va, ttbr, tsz, tgCode, highVa, pa)) {
+                    cpu.parEl1 = (pa & 0x0000FFFFFFFFF000ULL) | (0xFFULL << 56);
                 } else {
                     cpu.parEl1 = 0x1ULL | (0x5ULL << 1); // Translation fault F=1, FST=Level1
                 }
@@ -1840,7 +1854,7 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         switch (sysEnc) {
             case encodeSysReg(3, 0, 0, 0, 0): val = kGuestMidrEl1; break;          // MIDR_EL1
             case encodeSysReg(3, 0, 0, 0, 5): val = cpu.mpidrEl1; break;           // MPIDR_EL1 (matched to DT cpu0 reg)
-            case encodeSysReg(3, 0, 0, 4, 0): val = 0x0000000000000101ULL; break;  // ID_AA64PFR0_EL1
+            case encodeSysReg(3, 0, 0, 4, 0): val = 0x0000000000000011ULL; break;  // ID_AA64PFR0_EL1 (EL0=A64, EL1=A64)
             case encodeSysReg(3, 0, 0, 5, 0): val = 0x0000000010305406ULL; break;  // ID_AA64DFR0_EL1
             case encodeSysReg(3, 0, 0, 6, 0): val = 0x0000000000011120ULL; break;  // ID_AA64ISAR0_EL1
             case encodeSysReg(3, 0, 0, 7, 0): val = 0x0000000000101122ULL; break;  // ID_AA64MMFR0_EL1 (TGran16=1!)
@@ -2037,6 +2051,50 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
                               msgStr.c_str(),
                               panicStr.c_str());
                 DualLogger::instance().log(LogStream::UartKernel, trapBuf);
+
+                // Unwind frame pointers and verify DT page-table mapping right at trap time
+                auto readGuestU64Safe = [&](uint64_t va, uint64_t& outVal) -> bool {
+                    if (guestRam_ == nullptr || va == 0ULL) return false;
+                    const uint64_t pa = translateGuestAddress(va, &cpu);
+                    if (pa < kGuestDramBase || pa + 8U > kGuestDramBase + guestRamSize_) return false;
+                    std::memcpy(&outVal, guestRam_ + (pa - kGuestDramBase), 8U);
+                    return true;
+                };
+                std::string btStr;
+                uint64_t fp = cpu.x[29];
+                for (int depth = 0; depth < 8 && fp != 0ULL && (fp & 7ULL) == 0ULL; ++depth) {
+                    uint64_t nextFp = 0ULL, retLr = 0ULL;
+                    if (!readGuestU64Safe(fp, nextFp) || !readGuestU64Safe(fp + 8ULL, retLr)) break;
+                    char fbuf[40];
+                    std::snprintf(fbuf, sizeof(fbuf), "%s0x%llx",
+                                  (depth > 0 ? " <- " : ""),
+                                  static_cast<unsigned long long>(retLr));
+                    btStr += fbuf;
+                    if (nextFp <= fp) break;
+                    fp = nextFp;
+                }
+                uint64_t dtWalkPa = 0ULL;
+                const bool dtMapped = (loadedKernel_.deviceTreeVirt != 0ULL) &&
+                    walkPageTables(loadedKernel_.deviceTreeVirt, cpu.ttbr1El1,
+                                   (cpu.tcrEl1 >> 16) & 0x3FULL,
+                                   static_cast<uint32_t>((cpu.tcrEl1 >> 30) & 3ULL),
+                                   true, dtWalkPa);
+                char ctxBuf[512];
+                std::snprintf(ctxBuf, sizeof(ctxBuf),
+                              "[XNU_TRAP_CTX #%u] FP=0x%llx SP=0x%llx BT=[%s] | dtVA=0x%llx walk=%s(0x%llx) x0..x3=[0x%llx,0x%llx,0x%llx,0x%llx]",
+                              cpu.trapLogCount,
+                              static_cast<unsigned long long>(cpu.x[29]),
+                              static_cast<unsigned long long>(cpu.spSel ? cpu.sp : cpu.spEl0),
+                              btStr.c_str(),
+                              static_cast<unsigned long long>(loadedKernel_.deviceTreeVirt),
+                              dtMapped ? "OK" : "UNMAPPED",
+                              static_cast<unsigned long long>(dtWalkPa),
+                              static_cast<unsigned long long>(cpu.x[0]),
+                              static_cast<unsigned long long>(cpu.x[1]),
+                              static_cast<unsigned long long>(cpu.x[2]),
+                              static_cast<unsigned long long>(cpu.x[3]));
+                DualLogger::instance().log(LogStream::UartKernel, ctxBuf);
+
                 if (cpu.trapLogCount <= 8U) {
                     DualLogger::instance().flush();
                 }
@@ -2201,26 +2259,31 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         }
     }
 
-    // 5d. EXTR (bits 28..23 == 100111)
-    if ((insn & 0x1FE00000U) == 0x13800000U) {
-        const bool is64 = (insn >> 31) & 1U;
-        const uint32_t rm = (insn >> 16) & 0x1FU;
-        const uint32_t imms = (insn >> 10) & 0x3FU;
-        const uint32_t rn = (insn >> 5) & 0x1FU;
-        const uint32_t rd = insn & 0x1FU;
-        const uint32_t width = is64 ? 64U : 32U;
-        const uint32_t lsb = imms & (width - 1U);
-        uint64_t hi = readReg(rn);
-        uint64_t lo = readReg(rm);
-        if (!is64) {
-            hi &= 0xFFFFFFFFULL;
-            lo &= 0xFFFFFFFFULL;
+    // 5d. EXTR (bits 28..23 == 100111, o21 == 0; N bit 22 must equal sf bit 31)
+    if ((insn & 0x1FA00000U) == 0x13800000U) {
+        const bool is64 = ((insn >> 31) & 1U) != 0U;
+        const bool nBit = ((insn >> 22) & 1U) != 0U;
+        if (is64 == nBit) {
+            const uint32_t rm = (insn >> 16) & 0x1FU;
+            const uint32_t imms = (insn >> 10) & 0x3FU;
+            const uint32_t rn = (insn >> 5) & 0x1FU;
+            const uint32_t rd = insn & 0x1FU;
+            if (is64 || imms < 32U) {
+                const uint32_t width = is64 ? 64U : 32U;
+                const uint32_t lsb = imms & (width - 1U);
+                uint64_t hi = readReg(rn);
+                uint64_t lo = readReg(rm);
+                if (!is64) {
+                    hi &= 0xFFFFFFFFULL;
+                    lo &= 0xFFFFFFFFULL;
+                }
+                uint64_t res = (lsb == 0) ? lo : ((lo >> lsb) | (hi << (width - lsb)));
+                if (!is64) res &= 0xFFFFFFFFULL;
+                writeReg(rd, res);
+                cpu.pc = nextPc;
+                return true;
+            }
         }
-        uint64_t res = (lsb == 0) ? lo : ((lo >> lsb) | (hi << (width - lsb)));
-        if (!is64) res &= 0xFFFFFFFFULL;
-        writeReg(rd, res);
-        cpu.pc = nextPc;
-        return true;
     }
 
     // 6. B / BL unconditional
@@ -2481,9 +2544,21 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
                 res = (b == 0) ? 0ULL : (a / b);
                 break;
             case 3: // SDIV
-                if (b == 0) res = 0ULL;
-                else if (is64) res = static_cast<uint64_t>(static_cast<int64_t>(a) / static_cast<int64_t>(b));
-                else res = static_cast<uint64_t>(static_cast<int32_t>(a) / static_cast<int32_t>(b)) & 0xFFFFFFFFULL;
+                if (b == 0) {
+                    res = 0ULL;
+                } else if (is64) {
+                    const int64_t sa = static_cast<int64_t>(a);
+                    const int64_t sb = static_cast<int64_t>(b);
+                    res = (sa == std::numeric_limits<int64_t>::min() && sb == -1LL)
+                        ? static_cast<uint64_t>(sa)
+                        : static_cast<uint64_t>(sa / sb);
+                } else {
+                    const int32_t sa = static_cast<int32_t>(a);
+                    const int32_t sb = static_cast<int32_t>(b);
+                    res = (sa == std::numeric_limits<int32_t>::min() && sb == -1)
+                        ? (static_cast<uint64_t>(sa) & 0xFFFFFFFFULL)
+                        : (static_cast<uint64_t>(sa / sb) & 0xFFFFFFFFULL);
+                }
                 break;
             case 8:  res = applyShift64(a, 0, static_cast<uint32_t>(b), is64); break; // LSLV
             case 9:  res = applyShift64(a, 1, static_cast<uint32_t>(b), is64); break; // LSRV
@@ -3024,44 +3099,54 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
             const uint32_t lanes = (q ? 16U : 8U) >> topBit;
             bool handledShift = true;
 
+            auto writeLocalElem = [](uint64_t& lo, uint64_t& hi, uint32_t esizeLog2, uint32_t elemIdx, uint64_t val) {
+                const uint32_t ebitsLocal = 8U << esizeLog2;
+                const uint32_t bitOff = elemIdx * ebitsLocal;
+                uint64_t& word = (bitOff >= 64U) ? hi : lo;
+                const uint64_t emask = (ebitsLocal == 64U) ? ~0ULL : ((1ULL << ebitsLocal) - 1ULL);
+                const uint32_t sh = bitOff & 63U;
+                word = (word & ~(emask << sh)) | ((val & emask) << sh);
+            };
+
             if (u == 0U && (opcode == 0x10U || opcode == 0x11U) && topBit <= 2U) {
-                // SHRN{2} (0x10) / RSHRN{2} (0x11): narrow 2*ebits -> ebits (always 8/4/2 elements into 64 bits)
+                // SHRN{2} (0x10) / RSHRN{2} (0x11): narrow 2*ebits -> ebits (8/4/2 elements into low/high 64 bits)
+                // Compute in locals BEFORE modifying rd so in-place rd == rn never clobbers source lanes!
                 const uint32_t narrowLanes = 8U >> topBit;
                 const uint32_t sh = std::clamp<uint32_t>((2U * ebits) - imm7, 1U, ebits);
                 const uint32_t baseIdx = q ? narrowLanes : 0U;
-                if (!q) {
-                    cpu.vLo[rd] = 0ULL;
-                    cpu.vHi[rd] = 0ULL;
-                } else {
-                    cpu.vHi[rd] = 0ULL;
-                }
+                uint64_t newLo = q ? cpu.vLo[rd] : 0ULL;
+                uint64_t newHi = 0ULL;
                 for (uint32_t i = 0; i < narrowLanes; ++i) {
                     uint64_t val = readVecElem(rn, topBit + 1U, i);
                     if (opcode == 0x11U) {
                         val += (1ULL << (sh - 1U));
                     }
-                    writeVecElem(rd, topBit, baseIdx + i, (val >> sh) & mask);
+                    writeLocalElem(newLo, newHi, topBit, baseIdx + i, (val >> sh) & mask);
                 }
+                cpu.vLo[rd] = newLo;
+                cpu.vHi[rd] = newHi;
             } else if ((opcode == 0x14U) && topBit <= 2U) {
-                // SSHLL{2} (u=0) / USHLL{2} (u=1): widen ebits -> 2*ebits
+                // SSHLL{2} (u=0) / USHLL{2} (u=1): widen ebits -> 2*ebits (locals prevent rd==rn clobber)
                 const uint32_t wideLanes = 8U >> topBit;
                 const uint32_t sh = imm7 - ebits;
                 const uint32_t srcBase = q ? wideLanes : 0U;
                 const uint64_t wmask = (ebits * 2U == 64U) ? ~0ULL : ((1ULL << (ebits * 2U)) - 1ULL);
-                cpu.vLo[rd] = 0ULL;
-                cpu.vHi[rd] = 0ULL;
+                uint64_t newLo = 0ULL;
+                uint64_t newHi = 0ULL;
                 for (uint32_t i = 0; i < wideLanes; ++i) {
                     uint64_t v = readVecElem(rn, topBit, srcBase + i);
                     if (u == 0U) {
                         v = static_cast<uint64_t>(signExtend(v, static_cast<int>(ebits)));
                     }
                     const uint64_t out = (sh >= 64U) ? 0ULL : ((v << sh) & wmask);
-                    writeVecElem(rd, topBit + 1U, i, out);
+                    writeLocalElem(newLo, newHi, topBit + 1U, i, out);
                 }
-            } else if (opcode == 0x00U || opcode == 0x02U || opcode == 0x04U || opcode == 0x08U || opcode == 0x0AU) {
-                if (!q) {
-                    cpu.vHi[rd] = 0ULL;
-                }
+                cpu.vLo[rd] = newLo;
+                cpu.vHi[rd] = newHi;
+            } else if (opcode == 0x00U || opcode == 0x02U || opcode == 0x04U ||
+                       (opcode == 0x08U && u == 1U) || opcode == 0x0AU) {
+                uint64_t newLo = cpu.vLo[rd];
+                uint64_t newHi = q ? cpu.vHi[rd] : 0ULL;
                 for (uint32_t i = 0; i < lanes; ++i) {
                     const uint64_t raw = readVecElem(rn, topBit, i);
                     const uint64_t old = readVecElem(rd, topBit, i);
@@ -3080,8 +3165,10 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
                         uint64_t shifted = 0ULL;
                         if (u == 0U) {
                             const int64_t sv = signExtend(raw, static_cast<int>(ebits));
-                            const uint64_t r = (opcode == 0x04U && sh > 0U && sh < 64U) ? (1ULL << (sh - 1U)) : 0ULL;
-                            const int64_t sadj = (sv + static_cast<int64_t>(r));
+                            const __int128 r = (opcode == 0x04U && sh > 0U && sh < 64U)
+                                ? (static_cast<__int128>(1) << (sh - 1U))
+                                : static_cast<__int128>(0);
+                            const __int128 sadj = static_cast<__int128>(sv) + r;
                             shifted = (sh >= 64U) ? (sv < 0 ? mask : 0ULL) : (static_cast<uint64_t>(sadj >> sh) & mask);
                         } else {
                             const unsigned __int128 base = static_cast<unsigned __int128>(raw) +
@@ -3097,8 +3184,10 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
                             res = shifted;
                         }
                     }
-                    writeVecElem(rd, topBit, i, res);
+                    writeLocalElem(newLo, newHi, topBit, i, res);
                 }
+                cpu.vLo[rd] = newLo;
+                cpu.vHi[rd] = newHi;
             } else {
                 handledShift = false;
             }
@@ -3718,7 +3807,7 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
             case 0x0U: selem = 4U; rpt = 1U; break; // LD4/ST4
             default: break;
         }
-        if (selem > 0U && !(size == 3U && !q)) {
+        if (selem > 0U) {
             const uint32_t regBytes = q ? 16U : 8U;
             const uint32_t ebytes = 1U << size;
             const uint32_t elems = regBytes / ebytes;

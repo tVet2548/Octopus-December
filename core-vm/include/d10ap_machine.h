@@ -95,7 +95,7 @@ private:
         uint64_t farEl1 = 0;
     };
 
-    static constexpr size_t kTraceRingCapacity = 50U;
+    static constexpr size_t kTraceRingCapacity = 256U;
 
     struct Arm64VcpuState {
         uint32_t cpuId = 0;

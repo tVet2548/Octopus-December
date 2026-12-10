@@ -1276,24 +1276,93 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
     args.memSizeActual = guestRamSize;
     std::memcpy(guestRam + topOff, &args, sizeof(args));
 
+    // Read back directly from Guest RAM to prove exact byte-level placement before CPU0 starts
+    AppleArm64BootArgs argsReadBack{};
+    std::memcpy(&argsReadBack, guestRam + topOff, sizeof(argsReadBack));
+
     result.ok = true;
     result.kernelVirtBase = minVirt;
     result.kernelPhysBase = physBase;
     result.entryPcVirt = entryPcVirt;
     result.entryPcPhys = physBase + (entryPcVirt - minVirt);
     result.bootArgsPhys = guestPhysBase + topOff;
-    result.topOfKernelPhys = args.topOfKernelData;
-    result.deviceTreeVirt = dtVirt;
+    result.topOfKernelPhys = argsReadBack.topOfKernelData;
+    result.deviceTreeVirt = argsReadBack.deviceTreeP;
     result.segmentsMapped = mapped;
+
+    // Verify DeviceTree directly from Guest RAM using boot_args.deviceTreeP -> PA mapping
+    std::string dtReadbackDiag = "unmapped";
+    if (argsReadBack.deviceTreeP != 0ULL && argsReadBack.deviceTreeLength >= 44U) {
+        const uint64_t rbDtPhys = (argsReadBack.deviceTreeP >= argsReadBack.virtBase)
+            ? (argsReadBack.physBase + (argsReadBack.deviceTreeP - argsReadBack.virtBase))
+            : argsReadBack.deviceTreeP;
+        const uint64_t rbDtOff = (rbDtPhys >= guestPhysBase) ? (rbDtPhys - guestPhysBase) : UINT64_MAX;
+        if (rbDtOff != UINT64_MAX && rbDtOff + argsReadBack.deviceTreeLength <= guestRamSize) {
+            DtNode ramRoot;
+            size_t parsePos = 0;
+            if (parseAppleDtNodeRec(guestRam + rbDtOff, argsReadBack.deviceTreeLength, parsePos, 0U, ramRoot)) {
+                const bool inTopBounds =
+                    (rbDtPhys >= argsReadBack.physBase) &&
+                    (rbDtPhys + argsReadBack.deviceTreeLength <= argsReadBack.topOfKernelData) &&
+                    (result.bootArgsPhys >= argsReadBack.physBase) &&
+                    (result.bootArgsPhys + sizeof(AppleArm64BootArgs) <= argsReadBack.topOfKernelData);
+
+                std::ostringstream oss;
+                oss << "ramParse=OK parsedBytes=" << parsePos << "/" << argsReadBack.deviceTreeLength
+                    << " inTopOfKernel=" << (inTopBounds ? "YES" : "NO")
+                    << " rootProps=" << ramRoot.props.size()
+                    << " rootChildren=" << ramRoot.children.size();
+
+                bool foundCpus = false;
+                for (const auto& child : ramRoot.children) {
+                    const DtProperty* pName = findDtProp(child, "name");
+                    if (!pName || readDtCString(pName->value) != "cpus") continue;
+                    foundCpus = true;
+                    oss << " /cpus(props=" << child.props.size() << ",children=" << child.children.size() << ")";
+                    for (size_t ci = 0; ci < child.children.size(); ++ci) {
+                        const auto& cn = child.children[ci];
+                        const auto* cName = findDtProp(cn, "name");
+                        const auto* cType = findDtProp(cn, "device_type");
+                        const auto* cReg = findDtProp(cn, "reg");
+                        const auto* cId = findDtProp(cn, "cpu-id");
+                        const auto* cState = findDtProp(cn, "state");
+                        const auto* cTb = findDtProp(cn, "timebase-frequency");
+                        const auto* cClus = findDtProp(cn, "cluster-id");
+
+                        const uint64_t regVal = cReg ? (cReg->value.size() >= 8 ? readLe64(cReg->value.data())
+                                                     : (cReg->value.size() >= 4 ? readLe32(cReg->value.data()) : 0ULL)) : 0ULL;
+                        const uint32_t idVal = (cId && cId->value.size() >= 4) ? readLe32(cId->value.data()) : 0U;
+                        const uint32_t tbVal = (cTb && cTb->value.size() >= 4) ? readLe32(cTb->value.data()) : 0U;
+                        const uint32_t clVal = (cClus && cClus->value.size() >= 4) ? readLe32(cClus->value.data()) : 0U;
+
+                        oss << " [" << (cName ? readDtCString(cName->value) : ("child" + std::to_string(ci)))
+                            << ":type=" << (cType ? readDtCString(cType->value) : "-")
+                            << ",reg=0x" << std::hex << regVal << std::dec
+                            << ",id=" << idVal
+                            << ",state=" << (cState ? readDtCString(cState->value) : "-")
+                            << ",tb=" << tbVal
+                            << ",cluster=" << clVal << "]";
+                    }
+                    break;
+                }
+                if (!foundCpus) {
+                    oss << " /cpus=NOT_FOUND";
+                }
+                dtReadbackDiag = oss.str();
+            } else {
+                dtReadbackDiag = "ramParse=FAILED (header/node invalid at rbDtPhys)";
+            }
+        }
+    }
 
     char dtLogBuf[256];
     if (result.hasDeviceTree) {
         std::snprintf(dtLogBuf, sizeof(dtLogBuf),
                       "DT=%s VA=0x%llx PA=0x%llx len=%u cpus=%u cpu0=%s reg=0x%llx id=%u state=\"%s\"%s",
                       result.deviceTreeModel.c_str(),
-                      static_cast<unsigned long long>(dtVirt),
+                      static_cast<unsigned long long>(argsReadBack.deviceTreeP),
                       static_cast<unsigned long long>(dtPhys),
-                      dtLen,
+                      argsReadBack.deviceTreeLength,
                       result.cpuNodeCount,
                       result.hasCpu0Node ? "OK" : "MISSING",
                       static_cast<unsigned long long>(result.bootCpuReg),
@@ -1308,6 +1377,22 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
         LogStream::UartKernel,
         "[XNU_LOADER] Loaded real ARM64 Mach-O (" + result.sourceFormat +
         ", segs=" + std::to_string(mapped) + ", " + dtLogBuf + ")");
+
+    char bootDiagBuf[512];
+    std::snprintf(bootDiagBuf, sizeof(bootDiagBuf),
+                  "[XNU_LOADER_DT_DIAG] bootArgsPA=0x%llx rev=%u ver=%u virtBase=0x%llx physBase=0x%llx "
+                  "topOfKernelData=0x%llx dtP=0x%llx dtLen=%u cmd=\"%s\" | %s",
+                  static_cast<unsigned long long>(result.bootArgsPhys),
+                  argsReadBack.revision,
+                  argsReadBack.version,
+                  static_cast<unsigned long long>(argsReadBack.virtBase),
+                  static_cast<unsigned long long>(argsReadBack.physBase),
+                  static_cast<unsigned long long>(argsReadBack.topOfKernelData),
+                  static_cast<unsigned long long>(argsReadBack.deviceTreeP),
+                  argsReadBack.deviceTreeLength,
+                  argsReadBack.commandLine,
+                  dtReadbackDiag.c_str());
+    DualLogger::instance().log(LogStream::UartKernel, bootDiagBuf);
     return result;
 }
 

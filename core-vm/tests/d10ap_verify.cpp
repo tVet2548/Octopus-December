@@ -472,7 +472,103 @@ int main() {
     assert(st3.sourceFormat == "prealigned-mmap");
     vm.stop();
 
+    // Part D: Verify 0xdac0112a (CLZ X10, X9) and newly added ARM64 ISA groups
+    {
+        const std::vector<uint32_t> isaCodeFixed = {
+            0xD2C01FE9U, // 0: MOVZ X9, #0x00FF, LSL #32
+            0xDAC0112AU, // 1: CLZ X10, X9 (exact opcode from 989,602 halt)
+            0xF100615FU, // 2: CMP X10, #24
+            0x540005A1U, // 3: B.NE +45 -> 48
+
+            0xDAC0152BU, // 4: CLS X11, X9
+            0xF1005D7FU, // 5: CMP X11, #23
+            0x54000541U, // 6: B.NE +42 -> 48
+
+            0xD2800060U, // 7: MOV X0, #3
+            0xD28000A1U, // 8: MOV X1, #5
+            0x9E670000U, // 9: FMOV D0, X0
+            0x9E670021U, // 10: FMOV D1, X1
+            0x0EE1E002U, // 11: PMULL V2.1Q, V0.1D, V1.1D
+            0x9E660042U, // 12: FMOV X2, D2
+            0xF1003C5FU, // 13: CMP X2, #15
+            0x54000441U, // 14: B.NE +34 -> 48
+
+            0x5F445408U, // 15: SHL D8, D0, #4
+            0x9E660103U, // 16: FMOV X3, D8
+            0xF100C07FU, // 17: CMP X3, #48
+            0x540003C1U, // 18: B.NE +30 -> 48
+
+            0x1E60100BU, // 19: FMOV D11, #2.0
+            0x1E6F100CU, // 20: FMOV D12, #1.5
+            0x1E6C496DU, // 21: FMAX D13, D11, D12
+            0x1E64418EU, // 22: FRINTN D14, D12
+            0x1E6C2170U, // 23: FCMPE D11, D12
+            0x1E6C0563U, // 24: FCCMP D11, D12, #3, EQ
+            0x9E60018EU, // 25: FCVTNS X14, D12 (rounds 1.5 -> 2)
+            0x9E42F9CFU, // 26: SCVTF D15, X14, #2 (2/4 = 0.5)
+            0x9E58F9EFU, // 27: FCVTZS X15, D15, #2 (0.5*4 = 2)
+            0xF10009FFU, // 28: CMP X15, #2
+            0x54000261U, // 29: B.NE +19 -> 48
+
+            0xD10043FFU, // 30: SUB SP, SP, #16
+            0xF90003E9U, // 31: STR X9, [SP]
+            0x4D4087E7U, // 32: LD1 {V7.D}[1], [SP]
+            0x9EAE00F0U, // 33: FMOV X16, V7.D[1]
+            0x910043FFU, // 34: ADD SP, SP, #16
+            0xEB09021FU, // 35: CMP X16, X9
+            0x54000181U, // 36: B.NE +12 -> 48
+
+            0xD2C00049U, // 37: MOVZ X9, #0x2, LSL #32
+            0xF2A14189U, // 38: MOVK X9, #0x0A0C, LSL #16
+            0xF2800409U, // 39: MOVK X9, #0x0020
+            0xD2800A0AU, // 40: MOV X10, #'P' (0x50)
+            0xB900012AU, // 41: STR W10, [X9]
+            0xD280096AU, // 42: MOV X10, #'K' (0x4B)
+            0xB900012AU, // 43: STR W10, [X9]
+            0xD280014AU, // 44: MOV X10, #'\n' (0x0A)
+            0xB900012AU, // 45: STR W10, [X9]
+            0xD503207FU, // 46: WFI
+            0x17FFFFFFU, // 47: B -1
+
+            // 48+: FAIL
+            0xD2C00049U, 0xF2A14189U, 0xF2800409U,
+            0xD28008CAU, 0xB900012AU,
+            0xD280014AU, 0xB900012AU,
+            0xD503207FU, 0x17FFFFFFU
+        };
+        const auto isaMachO = buildMiniArm64MachO(isaCodeFixed);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(isaMachO.data()), static_cast<std::streamsize>(isaMachO.size()));
+        }
+        assert(vm.start(cfg));
+        bool sawPk = false;
+        for (int i = 0; i < 40; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] PK")) {
+                    sawPk = true;
+                    break;
+                }
+                if (endsWith(l, "] F")) {
+                    std::cerr << "ARM64 Part D ISA probe hit FAIL branch!\n";
+                    return 1;
+                }
+            }
+            if (sawPk) break;
+        }
+        if (!sawPk) {
+            const auto stErr = vm.status();
+            std::cerr << "Part D sawPk=false pc=0x" << std::hex << stErr.guestPc << std::dec
+                      << " halt=" << stErr.haltReason << "\n";
+        }
+        assert(sawPk);
+        vm.stop();
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK\n";
     return 0;
 }

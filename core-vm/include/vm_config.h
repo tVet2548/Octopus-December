@@ -26,9 +26,15 @@ inline constexpr uint64_t kD10ApAicSize = 0x10000ULL;
 inline constexpr uint64_t kD10ApTimerBase = 0x20E100000ULL;
 inline constexpr uint64_t kD10ApTimerSize = 0x1000ULL;
 inline constexpr uint64_t kD10ApPmgrBase = 0x20E020000ULL;
-inline constexpr uint64_t kD10ApPmgrSize = 0x10000ULL;
+inline constexpr uint64_t kD10ApPmgrSize = 0xE0000ULL; // Covers T8010 PMGR PS regs through 0x20E0FFFFF
 inline constexpr uint64_t kD10ApPmuGpioBase = 0x20E140000ULL;
-inline constexpr uint64_t kD10ApPmuGpioSize = 0x2000ULL;
+inline constexpr uint64_t kD10ApPmuGpioSize = 0x4000ULL;
+inline constexpr uint64_t kD10ApWdtBase = 0x2102B0000ULL;
+inline constexpr uint64_t kD10ApWdtSize = 0x10000ULL;
+inline constexpr uint64_t kD10ApAmccBase = 0x200000000ULL;
+inline constexpr uint64_t kD10ApAmccSize = 0x00800000ULL; // AMCC / MCC / KTRR aperture
+inline constexpr uint64_t kD10ApSocMmioBase = 0x200000000ULL;
+inline constexpr uint64_t kD10ApSocMmioEnd = 0x280000000ULL;
 inline constexpr uint64_t kD10ApParavirtBase = 0x20F000000ULL;
 inline constexpr uint64_t kD10ApParavirtSize = 0x10000ULL;
 

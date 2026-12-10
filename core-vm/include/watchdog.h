@@ -56,6 +56,7 @@ private:
     static uint64_t nowMs();
 
     mutable std::mutex mutex_;
+    std::mutex joinMutex_;
     std::condition_variable cv_;
     std::thread worker_;
     std::atomic<bool> running_{false};

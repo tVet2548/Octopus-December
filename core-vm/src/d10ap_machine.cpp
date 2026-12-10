@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 
@@ -27,9 +29,102 @@ uint64_t steadyNowMs() {
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+uint64_t monotonicCounterTicks() {
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return static_cast<uint64_t>(ts.tv_sec) * kGuestCntFrqHz +
+               (static_cast<uint64_t>(ts.tv_nsec) * 24ULL) / 1000ULL;
+    }
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return static_cast<uint64_t>((ns * 24LL) / 1000LL);
+}
+
+constexpr uint32_t encodeSysReg(uint32_t op0, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2) {
+    return ((op0 & 1U) << 14) | ((op1 & 7U) << 11) | ((crn & 15U) << 7) |
+           ((crm & 15U) << 3) | (op2 & 7U);
+}
+
 int64_t signExtend(uint64_t val, int bits) {
     const uint64_t shift = 64 - static_cast<uint64_t>(bits);
     return static_cast<int64_t>(val << shift) >> shift;
+}
+
+uint32_t floatToBits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+
+float bitsToFloat(uint32_t u) {
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+uint64_t doubleToBits(double d) {
+    uint64_t u = 0;
+    std::memcpy(&u, &d, 8);
+    return u;
+}
+
+double bitsToDouble(uint64_t u) {
+    double d = 0.0;
+    std::memcpy(&d, &u, 8);
+    return d;
+}
+
+uint64_t decodeFpImm64(uint32_t imm8, bool isDouble) {
+    const uint64_t sign = (imm8 >> 7) & 1ULL;
+    const uint64_t expBit = (imm8 >> 6) & 1ULL;
+    const uint64_t expRest = (imm8 >> 4) & 3ULL;
+    const uint64_t frac = imm8 & 0xFULL;
+    if (isDouble) {
+        const uint64_t exp = ((expBit ^ 1ULL) << 10) | (expBit ? 0x3FCULL : 0ULL) | expRest;
+        return (sign << 63) | (exp << 52) | (frac << 48);
+    }
+    const uint64_t exp = ((expBit ^ 1ULL) << 7) | (expBit ? 0x7CULL : 0ULL) | expRest;
+    return (sign << 31) | (exp << 23) | (frac << 19);
+}
+
+uint64_t expandAdvSimdModImm64(uint32_t op, uint32_t cmode, uint32_t abcdefgh) {
+    const uint64_t imm = abcdefgh & 0xFFULL;
+    const uint32_t sel = (cmode >> 1) & 0x7U;
+    uint64_t lane32 = 0;
+    if (sel <= 3U) {
+        lane32 = imm << (sel * 8U);
+        if (op != 0U && ((cmode & 1U) == 0U)) {
+            lane32 = (~lane32) & 0xFFFFFFFFULL;
+        }
+        return (lane32 << 32) | lane32;
+    }
+    if (sel == 4U || sel == 5U) {
+        const uint64_t lane16 = imm << ((sel == 5U) ? 8U : 0U);
+        const uint64_t mask16 = (op != 0U && ((cmode & 1U) == 0U)) ? (~lane16 & 0xFFFFULL) : lane16;
+        return mask16 | (mask16 << 16) | (mask16 << 32) | (mask16 << 48);
+    }
+    if (cmode == 12U || cmode == 13U) {
+        const uint64_t ones = (cmode == 12U) ? 0xFFULL : 0xFFFFULL;
+        const uint32_t sh = (cmode == 12U) ? 8U : 16U;
+        lane32 = (imm << sh) | ones;
+        if (op != 0U) lane32 = (~lane32) & 0xFFFFFFFFULL;
+        return (lane32 << 32) | lane32;
+    }
+    if (cmode == 14U) {
+        if (op == 0U) {
+            uint64_t out = 0;
+            for (int i = 0; i < 8; ++i) out |= (imm << (i * 8));
+            return out;
+        }
+        uint64_t out = 0;
+        for (int b = 0; b < 8; ++b) {
+            if ((imm >> b) & 1ULL) out |= (0xFFULL << (b * 8));
+        }
+        return out;
+    }
+    // cmode == 15: FMOV vector imm
+    const uint64_t fpBits = decodeFpImm64(static_cast<uint32_t>(imm), op != 0U);
+    return (op != 0U) ? fpBits : ((fpBits << 32) | fpBits);
 }
 
 uint64_t applyShift64(uint64_t v, uint32_t shiftType, uint32_t amount, bool is64) {
@@ -187,8 +282,12 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
         haltReason_.clear();
         unhandledOpcode_ = 0;
         unhandledOpcodePc_ = 0;
+        fatalHaltTriggered_.store(false);
+        traceDumpRequested_.store(false);
+        traceDumped_.store(false);
         uartLineBuf_.clear();
         uartLinesCount_ = 0;
+        uartRegs_.fill(0U);
         insnCount_.store(0);
         gpuFramesPresented_.store(0);
         guestFbWrites_.store(0);
@@ -316,12 +415,25 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
     if (cfg.watchdogAutoAbort30s) {
         watchdog_.start(
             [this](WatchdogState /*st*/, const std::string& reason) {
+                if (fatalHaltTriggered_.load()) {
+                    return;
+                }
+                traceDumpRequested_.store(true);
                 {
                     std::lock_guard<std::mutex> lock(stateMutex_);
                     lastError_ = reason;
                     haltReason_ = reason;
                 }
                 running_.store(false);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                if (!traceDumped_.exchange(true)) {
+                    Arm64VcpuState snap;
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex_);
+                        snap = vcpu0Snapshot_;
+                    }
+                    dumpLastTraceToLogger("WATCHDOG_KERNEL_HANG", snap);
+                }
             },
             kWatchdogUartWarnMs,
             kWatchdogUartHangMs,
@@ -710,8 +822,12 @@ SnapshotResult D10ApMachine::loadSnapshot(const std::string& snapshotPath, const
         haltReason_.clear();
         unhandledOpcode_ = 0;
         unhandledOpcodePc_ = 0;
+        fatalHaltTriggered_.store(false);
+        traceDumpRequested_.store(false);
+        traceDumped_.store(false);
         uartLineBuf_.clear();
         uartLinesCount_ = hdr.uartLinesCount;
+        uartRegs_.fill(0U);
         insnCount_.store(hdr.insnCount);
         gpuFramesPresented_.store(0);
         fbOffset_ = hdr.fbOffset;
@@ -751,12 +867,25 @@ SnapshotResult D10ApMachine::loadSnapshot(const std::string& snapshotPath, const
     if (cfg.watchdogAutoAbort30s) {
         watchdog_.start(
             [this](WatchdogState /*st*/, const std::string& reason) {
+                if (fatalHaltTriggered_.load()) {
+                    return;
+                }
+                traceDumpRequested_.store(true);
                 {
                     std::lock_guard<std::mutex> lock(stateMutex_);
                     lastError_ = reason;
                     haltReason_ = reason;
                 }
                 running_.store(false);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                if (!traceDumped_.exchange(true)) {
+                    Arm64VcpuState snap;
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex_);
+                        snap = vcpu0Snapshot_;
+                    }
+                    dumpLastTraceToLogger("WATCHDOG_KERNEL_HANG", snap);
+                }
             },
             kWatchdogUartWarnMs,
             kWatchdogUartHangMs,
@@ -899,12 +1028,8 @@ VmRuntimeStatus D10ApMachine::status() const {
     };
 }
 
-bool D10ApMachine::walkPageTables(uint64_t va, uint64_t ttbr, bool is16kGranule, uint64_t& outPa) const {
+bool D10ApMachine::walkPageTables(uint64_t va, uint64_t ttbr, uint64_t tsz, uint32_t tgCode, bool isHighVa, uint64_t& outPa) const {
     if (guestRam_ == nullptr || ttbr == 0) return false;
-    const uint64_t tablePhys = ttbr & 0x0000FFFFFFFFF000ULL;
-    if (tablePhys < kGuestDramBase || tablePhys >= kGuestDramBase + guestRamSize_) {
-        return false;
-    }
 
     auto readPhys64 = [&](uint64_t pa, uint64_t& outVal) -> bool {
         if (pa < kGuestDramBase || pa + 8 > kGuestDramBase + guestRamSize_) return false;
@@ -912,44 +1037,69 @@ bool D10ApMachine::walkPageTables(uint64_t va, uint64_t ttbr, bool is16kGranule,
         return true;
     };
 
-    if (is16kGranule) {
-        const int shifts[4] = {47, 36, 25, 14};
-        uint64_t curTable = tablePhys & ~0x3FFFULL;
-        for (int lvl = 0; lvl < 4; ++lvl) {
-            if (lvl == 0) {
-                const uint64_t topBits = (va >> 47) & 0x7FFFULL;
-                if (topBits == 0ULL || topBits == 0x7FFFULL) {
-                    continue;
-                }
-            }
-            const uint64_t idx = (va >> shifts[lvl]) & 0x7FFULL;
-            uint64_t desc = 0;
-            if (!readPhys64(curTable + idx * 8ULL, desc)) return false;
-            if ((desc & 1ULL) == 0ULL) return false;
-            const bool isTableOrPage = ((desc & 3ULL) == 3ULL);
-            if (!isTableOrPage || lvl == 3) {
-                const uint64_t mask = (lvl == 3) ? 0x3FFFULL : ((1ULL << shifts[lvl]) - 1ULL);
-                outPa = (desc & 0x0000FFFFFFFFC000ULL) | (va & mask);
-                return true;
-            }
-            curTable = desc & 0x0000FFFFFFFFC000ULL;
+    // Decode granule shift & per-level index bits according to ARMv8 VMSAv8-64
+    uint32_t granuleShift = 12U;
+    uint32_t stride = 9U;
+    if ((isHighVa && tgCode == 1U) || (!isHighVa && tgCode == 2U)) {
+        granuleShift = 14U; // 16 KiB Apple A10/XNU granule
+        stride = 11U;
+    } else if ((isHighVa && tgCode == 3U) || (!isHighVa && tgCode == 1U)) {
+        granuleShift = 16U; // 64 KiB granule
+        stride = 13U;
+    }
+
+    const uint32_t effTsz = std::clamp<uint32_t>(static_cast<uint32_t>(tsz), 16U, 39U);
+    const uint32_t iaBits = 64U - effTsz;
+
+    // Determine initial lookup level and exact top-level alignment (handles 64B/4KB/16KB root tables)
+    int startLevel = -1;
+    uint32_t topLevelWidth = 0;
+    for (int lvl = 0; lvl < 4; ++lvl) {
+        const uint32_t shift = granuleShift + static_cast<uint32_t>(3 - lvl) * stride;
+        if (shift < iaBits) {
+            startLevel = lvl;
+            topLevelWidth = std::min<uint32_t>(stride, iaBits - shift);
+            break;
         }
-    } else {
-        const int shifts[4] = {39, 30, 21, 12};
-        uint64_t curTable = tablePhys & ~0xFFFULL;
-        for (int lvl = 0; lvl < 4; ++lvl) {
-            const uint64_t idx = (va >> shifts[lvl]) & 0x1FFULL;
-            uint64_t desc = 0;
-            if (!readPhys64(curTable + idx * 8ULL, desc)) return false;
-            if ((desc & 1ULL) == 0ULL) return false;
-            const bool isTableOrPage = ((desc & 3ULL) == 3ULL);
-            if (!isTableOrPage || lvl == 3) {
-                const uint64_t mask = (lvl == 3) ? 0xFFFULL : ((1ULL << shifts[lvl]) - 1ULL);
-                outPa = (desc & 0x0000FFFFFFFFF000ULL) | (va & mask);
-                return true;
-            }
-            curTable = desc & 0x0000FFFFFFFFF000ULL;
+    }
+    if (startLevel < 0 || topLevelWidth == 0) return false;
+
+    const uint32_t rootAlignShift = std::min<uint32_t>(
+        granuleShift, std::max<uint32_t>(6U, topLevelWidth + 3U));
+    const uint64_t rootAlignMask = ~((1ULL << rootAlignShift) - 1ULL);
+    const uint64_t pageMask = (1ULL << granuleShift) - 1ULL;
+    const uint64_t oaMask = 0x0000FFFFFFFFFFFFULL;
+
+    uint64_t curTable = (ttbr & oaMask) & rootAlignMask;
+    if (curTable < kGuestDramBase || curTable >= kGuestDramBase + guestRamSize_) {
+        return false;
+    }
+
+    for (int lvl = startLevel; lvl < 4; ++lvl) {
+        const uint32_t shift = granuleShift + static_cast<uint32_t>(3 - lvl) * stride;
+        const uint32_t width = (lvl == startLevel) ? topLevelWidth : stride;
+        const uint64_t idxMask = (1ULL << width) - 1ULL;
+        const uint64_t idx = (va >> shift) & idxMask;
+
+        uint64_t desc = 0;
+        if (!readPhys64(curTable + idx * 8ULL, desc)) return false;
+        if ((desc & 1ULL) == 0ULL) return false;
+
+        const uint64_t descType = desc & 3ULL;
+        if (lvl == 3) {
+            if (descType != 3ULL) return false;
+            outPa = ((desc & oaMask) & ~pageMask) | (va & pageMask);
+            return true;
         }
+        if (descType == 1ULL) {
+            const uint64_t blockMask = (1ULL << shift) - 1ULL;
+            outPa = ((desc & oaMask) & ~blockMask) | (va & blockMask);
+            return true;
+        }
+        if (descType != 3ULL) {
+            return false;
+        }
+        curTable = (desc & oaMask) & ~pageMask;
     }
     return false;
 }
@@ -957,12 +1107,14 @@ bool D10ApMachine::walkPageTables(uint64_t va, uint64_t ttbr, bool is16kGranule,
 uint64_t D10ApMachine::translateGuestAddress(uint64_t addr, const Arm64VcpuState* cpu) const {
     const bool mmuOn = cpu && ((cpu->sctlrEl1 & 1ULL) != 0ULL);
     if (mmuOn) {
-        const bool highVa = (addr >> 55) & 1ULL;
+        const bool highVa = ((addr >> 55) & 1ULL) != 0ULL;
         const uint64_t ttbr = highVa ? cpu->ttbr1El1 : cpu->ttbr0El1;
-        const bool is16k = highVa ? (((cpu->tcrEl1 >> 30) & 3ULL) == 1ULL)
-                                  : (((cpu->tcrEl1 >> 14) & 3ULL) == 2ULL);
+        const uint64_t tsz = highVa ? ((cpu->tcrEl1 >> 16) & 0x3FULL) : (cpu->tcrEl1 & 0x3FULL);
+        const uint32_t tgCode = highVa
+            ? static_cast<uint32_t>((cpu->tcrEl1 >> 30) & 3ULL)
+            : static_cast<uint32_t>((cpu->tcrEl1 >> 14) & 3ULL);
         uint64_t walkedPa = 0;
-        if (walkPageTables(addr, ttbr, is16k, walkedPa)) {
+        if (walkPageTables(addr, ttbr, tsz, tgCode, highVa, walkedPa)) {
             return walkedPa;
         }
     }
@@ -984,6 +1136,16 @@ void D10ApMachine::raiseAicIrq(uint32_t irqNum) {
     if ((aic_.irqMask[word] & (1U << bit)) == 0U) {
         aic_.irqPending[word] |= (1U << bit);
     }
+}
+
+bool D10ApMachine::hasPendingAicIrq() const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    for (uint32_t w = 0; w < 8; ++w) {
+        if ((aic_.irqPending[w] & ~aic_.irqMask[w]) != 0U) {
+            return true;
+        }
+    }
+    return false;
 }
 
 uint32_t D10ApMachine::popAicIrq() {
@@ -1169,6 +1331,12 @@ void D10ApMachine::flushUartChar(char ch) {
 void D10ApMachine::handleUartWrite(uint64_t offset, uint32_t value) {
     if (offset == 0x020) {
         flushUartChar(static_cast<char>(value & 0xFFU));
+    } else if (offset <= 0x01C) {
+        uartRegs_[static_cast<size_t>((offset >> 2) & 7U)] = value;
+    } else if (offset == 0x028) {
+        uartRegs_[6] = value;
+    } else if (offset == 0x02C) {
+        uartRegs_[7] = value;
     }
 }
 
@@ -1184,7 +1352,12 @@ uint64_t D10ApMachine::readPhysical(uint64_t addr, uint8_t sizeBytes, const Arm6
 
     if (paddr >= kD10ApUart0Base && paddr < kD10ApUart0Base + kD10ApUart0Size) {
         const uint64_t off = paddr - kD10ApUart0Base;
-        if (off == 0x010) return 0x6ULL;
+        if (off == 0x010) return 0x6ULL; // UTRSTAT: Tx buffer empty + transmitter empty
+        if (off == 0x018) return 0x0ULL; // UFSTAT: Tx/Rx FIFO empty, not full
+        if (off == 0x01C) return 0x1ULL; // UMSTAT: CTS asserted
+        if (off <= 0x00C) return uartRegs_[static_cast<size_t>((off >> 2) & 7U)];
+        if (off == 0x028) return uartRegs_[6];
+        if (off == 0x02C) return uartRegs_[7];
         return 0;
     }
 
@@ -1199,20 +1372,20 @@ uint64_t D10ApMachine::readPhysical(uint64_t addr, uint8_t sizeBytes, const Arm6
     if (paddr >= kD10ApAicBase && paddr < kD10ApAicBase + kD10ApAicSize) {
         const uint64_t off = paddr - kD10ApAicBase;
         if (off == 0x0000) return (1ULL << 16) | 256ULL;
-        if (off == 0x2000) return 0ULL;
+        if (off == 0x0004) return 256ULL;
+        if (off == 0x0010 || off == 0x2000) return cpu ? cpu->cpuId : 0ULL;
         if (off == 0x2004) return popAicIrq();
         return 0;
     }
 
     if (paddr >= kD10ApTimerBase && paddr < kD10ApTimerBase + kD10ApTimerSize) {
-        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        return static_cast<uint64_t>((ns * 24LL) / 1000LL);
+        return monotonicCounterTicks();
     }
 
     if ((paddr >= kD10ApPmgrBase && paddr < kD10ApPmgrBase + kD10ApPmgrSize) ||
         (paddr >= kD10ApPmuGpioBase && paddr < kD10ApPmuGpioBase + kD10ApPmuGpioSize) ||
-        (paddr >= kD10ApParavirtBase && paddr < kD10ApParavirtBase + kD10ApParavirtSize)) {
+        (paddr >= kD10ApParavirtBase && paddr < kD10ApParavirtBase + kD10ApParavirtSize) ||
+        (paddr >= kD10ApSocMmioBase && paddr < kD10ApSocMmioEnd)) {
         std::lock_guard<std::mutex> lock(stateMutex_);
         return paravirtStubs_.handleMmioRead(paddr, sizeBytes);
     }
@@ -1257,14 +1430,6 @@ void D10ApMachine::writePhysical(uint64_t addr, uint64_t value, uint8_t sizeByte
         return;
     }
 
-    if ((paddr >= kD10ApPmgrBase && paddr < kD10ApPmgrBase + kD10ApPmgrSize) ||
-        (paddr >= kD10ApPmuGpioBase && paddr < kD10ApPmuGpioBase + kD10ApPmuGpioSize) ||
-        (paddr >= kD10ApParavirtBase && paddr < kD10ApParavirtBase + kD10ApParavirtSize)) {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        paravirtStubs_.handleMmioWrite(paddr, value, sizeBytes);
-        return;
-    }
-
     if (paddr >= kD10ApAicBase && paddr < kD10ApAicBase + kD10ApAicSize) {
         const uint64_t off = paddr - kD10ApAicBase;
         std::lock_guard<std::mutex> lock(stateMutex_);
@@ -1277,8 +1442,69 @@ void D10ApMachine::writePhysical(uint64_t addr, uint64_t value, uint8_t sizeByte
         } else if (off >= 0x4000 && off < 0x4020) {
             const size_t w = static_cast<size_t>((off - 0x4000) / 4);
             aic_.irqPending[w] |= static_cast<uint32_t>(value);
+        } else if (off >= 0x4080 && off < 0x40A0) {
+            const size_t w = static_cast<size_t>((off - 0x4080) / 4);
+            aic_.irqPending[w] &= ~static_cast<uint32_t>(value);
         }
+        return;
     }
+
+    if ((paddr >= kD10ApPmgrBase && paddr < kD10ApPmgrBase + kD10ApPmgrSize) ||
+        (paddr >= kD10ApPmuGpioBase && paddr < kD10ApPmuGpioBase + kD10ApPmuGpioSize) ||
+        (paddr >= kD10ApParavirtBase && paddr < kD10ApParavirtBase + kD10ApParavirtSize) ||
+        (paddr >= kD10ApSocMmioBase && paddr < kD10ApSocMmioEnd)) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        paravirtStubs_.handleMmioWrite(paddr, value, sizeBytes);
+        return;
+    }
+}
+
+void D10ApMachine::readPhysical128(uint64_t addr, uint64_t& outLo, uint64_t& outHi, const Arm64VcpuState* cpu) {
+    outLo = readPhysical(addr, 8, cpu);
+    outHi = readPhysical(addr + 8, 8, cpu);
+}
+
+void D10ApMachine::writePhysical128(uint64_t addr, uint64_t lo, uint64_t hi, const Arm64VcpuState* cpu) {
+    writePhysical(addr, lo, 8, cpu);
+    writePhysical(addr + 8, hi, 8, cpu);
+}
+
+void D10ApMachine::recordTraceEntry(Arm64VcpuState& cpu, uint64_t pc, uint32_t insn) {
+    const size_t slot = static_cast<size_t>(cpu.traceWriteSeq % kTraceRingCapacity);
+    cpu.traceRing[slot] = InsnTraceEntry{pc, insn, cpu.esrEl1, cpu.farEl1};
+    cpu.traceWriteSeq++;
+}
+
+void D10ApMachine::dumpLastTraceToLogger(const char* reasonTag, const Arm64VcpuState& cpu) {
+    const uint64_t total = cpu.traceWriteSeq;
+    const size_t count = static_cast<size_t>(std::min<uint64_t>(total, kTraceRingCapacity));
+    char hdr[192];
+    std::snprintf(hdr, sizeof(hdr),
+                  "[TRACE_DUMP:%s] CPU%u last %zu insns (total_seq=%llu PC=0x%016llx SP=0x%016llx SCTLR=0x%llx TCR=0x%llx TTBR1=0x%llx VBAR=0x%llx)",
+                  reasonTag, cpu.cpuId, count,
+                  static_cast<unsigned long long>(total),
+                  static_cast<unsigned long long>(cpu.pc),
+                  static_cast<unsigned long long>(cpu.spSel ? cpu.sp : cpu.spEl0),
+                  static_cast<unsigned long long>(cpu.sctlrEl1),
+                  static_cast<unsigned long long>(cpu.tcrEl1),
+                  static_cast<unsigned long long>(cpu.ttbr1El1),
+                  static_cast<unsigned long long>(cpu.vbarEl1));
+    DualLogger::instance().log(LogStream::UartKernel, hdr);
+
+    const uint64_t startSeq = (total > count) ? (total - count) : 0ULL;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& e = cpu.traceRing[static_cast<size_t>((startSeq + i) % kTraceRingCapacity)];
+        char line[160];
+        std::snprintf(line, sizeof(line),
+                      "  [-%02zu] PC=0x%016llx OPC=0x%08x ESR=0x%016llx FAR=0x%016llx",
+                      count - i,
+                      static_cast<unsigned long long>(e.pc),
+                      e.insn,
+                      static_cast<unsigned long long>(e.esrEl1),
+                      static_cast<unsigned long long>(e.farEl1));
+        DualLogger::instance().log(LogStream::UartKernel, line);
+    }
+    DualLogger::instance().flush();
 }
 
 void D10ApMachine::runNetworkPollLoop() {
@@ -1320,11 +1546,38 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
-        if (!stepInstruction(cpu)) {
+        if (cpu.wfiWaiting) {
+            const uint64_t nowTicks = monotonicCounterTicks();
+            const bool physTimerReady = ((cpu.cntpCtlEl0 & 1ULL) != 0ULL) &&
+                                        ((cpu.cntpCtlEl0 & 2ULL) == 0ULL) &&
+                                        (nowTicks >= cpu.cntpCvalEl0);
+            const bool virtTimerReady = ((cpu.cntvCtlEl0 & 1ULL) != 0ULL) &&
+                                        ((cpu.cntvCtlEl0 & 2ULL) == 0ULL) &&
+                                        (nowTicks >= cpu.cntvCvalEl0);
+            if (physTimerReady || virtTimerReady || hasPendingAicIrq()) {
+                cpu.wfiWaiting = false;
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+        }
+        bool fatalStop = false;
+        if (!stepInstruction(cpu, fatalStop)) {
             cpu.halted = true;
+            insnCount_.fetch_add(localExecuted & 0x3FFU);
+            localExecuted = 0;
             if (cpuIdx == 0) {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                vcpu0Snapshot_ = cpu;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    vcpu0Snapshot_ = cpu;
+                }
+                if (fatalStop && !traceDumped_.exchange(true)) {
+                    fatalHaltTriggered_.store(true);
+                    dumpLastTraceToLogger("FATAL_HALT", cpu);
+                    running_.store(false);
+                    watchdog_.stop();
+                    break;
+                }
             }
             continue;
         }
@@ -1338,14 +1591,22 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
         }
     }
     if (cpuIdx == 0) {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        vcpu0Snapshot_ = cpu;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            vcpu0Snapshot_ = cpu;
+        }
+        if (traceDumpRequested_.load() && !traceDumped_.exchange(true)) {
+            dumpLastTraceToLogger("WATCHDOG_KERNEL_HANG", cpu);
+        }
     }
     insnCount_.fetch_add(localExecuted & 0x3FFU);
 }
 
-bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
+bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
+    outFatalStop = false;
     const uint32_t insn = static_cast<uint32_t>(readPhysical(cpu.pc, 4, &cpu));
+    recordTraceEntry(cpu, cpu.pc, insn);
+
     if (insn == 0) {
         char buf[160];
         std::snprintf(buf, sizeof(buf),
@@ -1359,16 +1620,20 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
             unhandledOpcodePc_ = cpu.pc;
         }
         DualLogger::instance().log(LogStream::UartKernel, std::string("[CPU0 HALT] ") + buf);
+        outFatalStop = true;
         return false;
     }
 
     auto readReg = [&](uint32_t r, bool spAlias = false) -> uint64_t {
-        if (r == 31) return spAlias ? cpu.sp : 0ULL;
+        if (r == 31) return spAlias ? (cpu.spSel ? cpu.sp : cpu.spEl0) : 0ULL;
         return cpu.x[r];
     };
     auto writeReg = [&](uint32_t r, uint64_t v, bool spAlias = false) {
         if (r == 31) {
-            if (spAlias) cpu.sp = v;
+            if (spAlias) {
+                if (cpu.spSel) cpu.sp = v;
+                else cpu.spEl0 = v;
+            }
         } else {
             cpu.x[r] = v;
         }
@@ -1386,6 +1651,7 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
             std::lock_guard<std::mutex> lock(stateMutex_);
             haltReason_ = "Branch to 0x0";
             lastError_ = haltReason_;
+            outFatalStop = true;
             return false;
         }
         cpu.pc = target;
@@ -1395,17 +1661,17 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
     // 1b. ERET
     if (insn == 0xD69F03E0U) {
         cpu.nzcv = static_cast<uint32_t>(cpu.spsrEl1 & 0xF0000000ULL);
+        cpu.spSel = static_cast<uint32_t>(cpu.spsrEl1 & 1ULL);
         cpu.pc = cpu.elrEl1 != 0ULL ? cpu.elrEl1 : nextPc;
         return true;
     }
 
     // 2. Hints, Barriers, CLREX
     if ((insn & 0xFFFFF01FU) == 0xD503201FU || (insn & 0xFFFFF000U) == 0xD5033000U) {
-        if (insn == 0xD503207FU || insn == 0xD503205FU) {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            haltReason_ = (insn == 0xD503207FU) ? "Guest WFI" : "Guest WFE";
-            DualLogger::instance().log(LogStream::UartKernel, "[CPU] " + haltReason_ + " at PC");
-            return false;
+        if (insn == 0xD503207FU) { // WFI: sleep briefly until timer or AIC IRQ fires
+            cpu.wfiWaiting = true;
+            cpu.pc = nextPc;
+            return true;
         }
         if ((insn & 0xFFFFF0FFU) == 0xD503305FU) {
             cpu.exclusiveValid = false; // CLREX
@@ -1430,13 +1696,37 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
         return true;
     }
 
-    // 2c. DC ZVA, Xt & SYS cache/TLBI maintenance ops
-    if ((insn & 0xFFF80000U) == 0xD5080000U) {
-        if ((insn & 0xFFFFFFE0U) == 0xD50B7420U) { // DC ZVA, Xt
+    // 2c. DC ZVA, AT (Address Translate), IC/DC/TLBI/SYSL maintenance ops
+    if ((insn & 0xFFD80000U) == 0xD5080000U) {
+        const bool isSysl = ((insn >> 21) & 1U) != 0U;
+        if (isSysl) {
+            const uint32_t rt = insn & 0x1FU;
+            writeReg(rt, 0ULL);
+        } else if ((insn & 0xFFFFFFE0U) == 0xD50B7420U) { // DC ZVA, Xt
             const uint32_t rt = insn & 0x1FU;
             const uint64_t lineBase = readReg(rt) & ~63ULL;
             for (uint64_t off = 0; off < 64ULL; off += 8ULL) {
                 writePhysical(lineBase + off, 0ULL, 8, &cpu);
+            }
+        } else if ((insn & 0xFFF8FF00U) == 0xD5087800U) { // AT S1E1R/W/P, S1E0R/W -> PAR_EL1
+            const uint32_t rt = insn & 0x1FU;
+            const uint64_t va = readReg(rt);
+            const bool highVa = ((va >> 55) & 1ULL) != 0ULL;
+            const uint64_t ttbr = highVa ? cpu.ttbr1El1 : cpu.ttbr0El1;
+            const uint64_t tsz = highVa ? ((cpu.tcrEl1 >> 16) & 0x3FULL) : (cpu.tcrEl1 & 0x3FULL);
+            const uint32_t tgCode = highVa
+                ? static_cast<uint32_t>((cpu.tcrEl1 >> 30) & 3ULL)
+                : static_cast<uint32_t>((cpu.tcrEl1 >> 14) & 3ULL);
+            uint64_t pa = 0;
+            if (walkPageTables(va, ttbr, tsz, tgCode, highVa, pa)) {
+                cpu.parEl1 = (pa & 0x0000FFFFFFFFF000ULL) | (0xFFULL << 56);
+            } else {
+                const uint64_t fallbackPa = translateGuestAddress(va, &cpu);
+                if (fallbackPa != va || (fallbackPa >= kGuestDramBase && fallbackPa < kGuestDramBase + guestRamSize_)) {
+                    cpu.parEl1 = (fallbackPa & 0x0000FFFFFFFFF000ULL) | (0xFFULL << 56);
+                } else {
+                    cpu.parEl1 = 0x1ULL | (0x5ULL << 1); // Translation fault F=1, FST=Level1
+                }
             }
         }
         cpu.pc = nextPc;
@@ -1447,44 +1737,89 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
     if ((insn & 0xFFF00000U) == 0xD5300000U) { // MRS
         const uint32_t rt = insn & 0x1FU;
         const uint32_t sysEnc = (insn >> 5) & 0x7FFFU;
+        const uint64_t nowTicks = monotonicCounterTicks();
         uint64_t val = 0;
         switch (sysEnc) {
-            case 0x4000U: val = kGuestMidrEl1; break;          // MIDR_EL1
-            case 0x4005U: val = cpu.cpuId; break;              // MPIDR_EL1
-            case 0x4020U: val = 0x0000000000000101ULL; break;  // ID_AA64PFR0_EL1
-            case 0x4038U: val = 0x0000000000001122ULL; break;  // ID_AA64MMFR0_EL1
-            case 0x4030U: val = 0x0000000000011120ULL; break;  // ID_AA64ISAR0_EL1
-            case 0x4080U: val = cpu.sctlrEl1; break;           // SCTLR_EL1
-            case 0x4082U: val = cpu.cpacrEl1; break;           // CPACR_EL1
-            case 0x4100U: val = cpu.ttbr0El1; break;           // TTBR0_EL1
-            case 0x4101U: val = cpu.ttbr1El1; break;           // TTBR1_EL1
-            case 0x4102U: val = cpu.tcrEl1; break;             // TCR_EL1
-            case 0x4200U: val = cpu.spsrEl1; break;            // SPSR_EL1
-            case 0x4201U: val = cpu.elrEl1; break;             // ELR_EL1
-            case 0x4208U: val = cpu.spSel; break;              // SPSel
-            case 0x4212U: val = 4ULL; break;                   // CurrentEL (EL1 = 1 << 2)
-            case 0x4290U: val = cpu.esrEl1; break;             // ESR_EL1
-            case 0x4300U: val = cpu.farEl1; break;             // FAR_EL1
-            case 0x4510U: val = cpu.mairEl1; break;            // MAIR_EL1
-            case 0x4600U: val = cpu.vbarEl1; break;            // VBAR_EL1
-            case 0x4681U: val = cpu.contextidrEl1; break;      // CONTEXTIDR_EL1
-            case 0x4684U: val = cpu.tpidrEl1; break;           // TPIDR_EL1
-            case 0x4708U: val = cpu.cntkctlEl1; break;         // CNTKCTL_EL1
-            case 0x5801U: val = 0x8444C004ULL; break;          // CTR_EL0
-            case 0x5807U: val = 0x4ULL; break;                 // DCZID_EL0 (64B lines)
-            case 0x5A10U: val = cpu.nzcv; break;               // NZCV
-            case 0x5A11U: val = cpu.daif; break;               // DAIF
-            case 0x5E82U: val = cpu.tpidrEl0; break;           // TPIDR_EL0
-            case 0x5E83U: val = cpu.tpidrRoEl0; break;         // TPIDRRO_EL0
-            case 0x5E00U: val = kGuestCntFrqHz; break;         // CNTFRQ_EL0
-            case 0x5E01U:                                      // CNTPCT_EL0
-            case 0x5E02U: {                                    // CNTVCT_EL0
-                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count();
-                val = static_cast<uint64_t>((ns * 24LL) / 1000LL);
+            case encodeSysReg(3, 0, 0, 0, 0): val = kGuestMidrEl1; break;          // MIDR_EL1
+            case encodeSysReg(3, 0, 0, 0, 5): val = 0x80000000ULL | cpu.cpuId; break; // MPIDR_EL1 (RES1 bit 31)
+            case encodeSysReg(3, 0, 0, 4, 0): val = 0x0000000000000101ULL; break;  // ID_AA64PFR0_EL1
+            case encodeSysReg(3, 0, 0, 5, 0): val = 0x0000000010305406ULL; break;  // ID_AA64DFR0_EL1
+            case encodeSysReg(3, 0, 0, 6, 0): val = 0x0000000000011120ULL; break;  // ID_AA64ISAR0_EL1
+            case encodeSysReg(3, 0, 0, 7, 0): val = 0x0000000000101122ULL; break;  // ID_AA64MMFR0_EL1 (TGran16=1!)
+            case encodeSysReg(3, 0, 1, 0, 0): val = cpu.sctlrEl1; break;           // SCTLR_EL1
+            case encodeSysReg(3, 0, 1, 0, 1): val = cpu.actlrEl1; break;           // ACTLR_EL1
+            case encodeSysReg(3, 0, 1, 0, 2): val = cpu.cpacrEl1; break;           // CPACR_EL1
+            case encodeSysReg(3, 0, 2, 0, 0): val = cpu.ttbr0El1; break;           // TTBR0_EL1
+            case encodeSysReg(3, 0, 2, 0, 1): val = cpu.ttbr1El1; break;           // TTBR1_EL1
+            case encodeSysReg(3, 0, 2, 0, 2): val = cpu.tcrEl1; break;             // TCR_EL1
+            case encodeSysReg(3, 0, 4, 0, 0): val = cpu.spsrEl1; break;            // SPSR_EL1
+            case encodeSysReg(3, 0, 4, 0, 1): val = cpu.elrEl1; break;             // ELR_EL1
+            case encodeSysReg(3, 0, 4, 1, 0): val = cpu.spEl0; break;              // SP_EL0
+            case encodeSysReg(3, 0, 4, 2, 0): val = cpu.spSel; break;              // SPSel
+            case encodeSysReg(3, 0, 4, 2, 2): val = 4ULL; break;                   // CurrentEL (EL1 = 1 << 2)
+            case encodeSysReg(3, 0, 5, 1, 0): val = cpu.afsr0El1; break;           // AFSR0_EL1
+            case encodeSysReg(3, 0, 5, 1, 1): val = cpu.afsr1El1; break;           // AFSR1_EL1
+            case encodeSysReg(3, 0, 5, 2, 0): val = cpu.esrEl1; break;             // ESR_EL1
+            case encodeSysReg(3, 0, 6, 0, 0): val = cpu.farEl1; break;             // FAR_EL1
+            case encodeSysReg(3, 0, 7, 4, 0): val = cpu.parEl1; break;             // PAR_EL1
+            case encodeSysReg(3, 0, 10, 2, 0): val = cpu.mairEl1; break;           // MAIR_EL1
+            case encodeSysReg(3, 0, 10, 3, 0): val = cpu.amairEl1; break;          // AMAIR_EL1
+            case encodeSysReg(3, 0, 12, 0, 0): val = cpu.vbarEl1; break;           // VBAR_EL1
+            case encodeSysReg(3, 0, 12, 1, 0): val = hasPendingAicIrq() ? (1ULL << 7) : 0ULL; break; // ISR_EL1
+            case encodeSysReg(3, 0, 13, 0, 1): val = cpu.contextidrEl1; break;     // CONTEXTIDR_EL1
+            case encodeSysReg(3, 0, 13, 0, 4): val = cpu.tpidrEl1; break;          // TPIDR_EL1
+            case encodeSysReg(3, 0, 14, 1, 0): val = cpu.cntkctlEl1; break;        // CNTKCTL_EL1
+            case encodeSysReg(3, 1, 0, 0, 0): val = 0x701FE019ULL; break;          // CCSIDR_EL1
+            case encodeSysReg(3, 1, 0, 0, 1): val = 0x0A200023ULL; break;          // CLIDR_EL1
+            case encodeSysReg(3, 2, 0, 0, 0): val = cpu.csselrEl1; break;          // CSSELR_EL1
+            case encodeSysReg(3, 3, 0, 0, 1): val = 0x8444C004ULL; break;          // CTR_EL0
+            case encodeSysReg(3, 3, 0, 0, 7): val = 0x4ULL; break;                 // DCZID_EL0 (64B lines)
+            case encodeSysReg(3, 3, 4, 2, 0): val = cpu.nzcv; break;               // NZCV
+            case encodeSysReg(3, 3, 4, 2, 1): val = cpu.daif; break;               // DAIF
+            case encodeSysReg(3, 3, 4, 4, 0): val = cpu.fpcr; break;               // FPCR
+            case encodeSysReg(3, 3, 4, 4, 1): val = cpu.fpsr; break;               // FPSR
+            case encodeSysReg(3, 3, 9, 12, 0): val = cpu.pmcrEl0; break;           // PMCR_EL0
+            case encodeSysReg(3, 3, 9, 12, 1): val = cpu.pmcntenEl0; break;        // PMCNTENSET_EL0
+            case encodeSysReg(3, 3, 9, 13, 0): val = nowTicks * 75ULL; break;      // PMCCNTR_EL0 (~1.8GHz cycle counter)
+            case encodeSysReg(3, 3, 13, 0, 2): val = cpu.tpidrEl0; break;          // TPIDR_EL0
+            case encodeSysReg(3, 3, 13, 0, 3): val = cpu.tpidrRoEl0; break;        // TPIDRRO_EL0
+            case encodeSysReg(3, 3, 14, 0, 0): val = kGuestCntFrqHz; break;        // CNTFRQ_EL0 (0x5F00)
+            case encodeSysReg(3, 3, 14, 0, 1): val = nowTicks; break;              // CNTPCT_EL0 (0x5F01)
+            case encodeSysReg(3, 3, 14, 0, 2): val = nowTicks; break;              // CNTVCT_EL0 (0x5F02)
+            case encodeSysReg(3, 3, 14, 2, 0):                                     // CNTP_TVAL_EL0 (0x5F10)
+                val = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(cpu.cntpCvalEl0 - nowTicks)));
+                break;
+            case encodeSysReg(3, 3, 14, 2, 1): {                                   // CNTP_CTL_EL0 (0x5F11)
+                uint64_t ctl = cpu.cntpCtlEl0 & ~4ULL;
+                if ((ctl & 1ULL) != 0ULL && nowTicks >= cpu.cntpCvalEl0) ctl |= 4ULL;
+                val = ctl;
                 break;
             }
-            default: val = 0ULL; break;
+            case encodeSysReg(3, 3, 14, 2, 2): val = cpu.cntpCvalEl0; break;       // CNTP_CVAL_EL0 (0x5F12)
+            case encodeSysReg(3, 3, 14, 3, 0):                                     // CNTV_TVAL_EL0 (0x5F18)
+                val = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(cpu.cntvCvalEl0 - nowTicks)));
+                break;
+            case encodeSysReg(3, 3, 14, 3, 1): {                                   // CNTV_CTL_EL0 (0x5F19)
+                uint64_t ctl = cpu.cntvCtlEl0 & ~4ULL;
+                if ((ctl & 1ULL) != 0ULL && nowTicks >= cpu.cntvCvalEl0) ctl |= 4ULL;
+                val = ctl;
+                break;
+            }
+            case encodeSysReg(3, 3, 14, 3, 2): val = cpu.cntvCvalEl0; break;       // CNTV_CVAL_EL0 (0x5F1A)
+            default: {
+                // Apple A10 implementation-defined registers (S3_x_c15_...)
+                for (uint32_t i = 0; i < cpu.implDefCount; ++i) {
+                    if (cpu.implDefKeys[i] == sysEnc) {
+                        val = cpu.implDefVals[i];
+                        break;
+                    }
+                }
+                if (((sysEnc >> 7) & 0xFU) == 15U && ((sysEnc >> 11) & 0x7U) == 2U && ((sysEnc >> 3) & 0xFU) == 0U) {
+                    // Apple S3_2_c15_c0_x PMU counter fallback -> advance with monotonic cycles
+                    val = nowTicks * 75ULL;
+                }
+                break;
+            }
         }
         writeReg(rt, val);
         cpu.pc = nextPc;
@@ -1494,27 +1829,61 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
         const uint32_t rt = insn & 0x1FU;
         const uint32_t sysEnc = (insn >> 5) & 0x7FFFU;
         const uint64_t val = readReg(rt);
+        const uint64_t nowTicks = monotonicCounterTicks();
         switch (sysEnc) {
-            case 0x4080U: cpu.sctlrEl1 = val; break;
-            case 0x4082U: cpu.cpacrEl1 = val; break;
-            case 0x4100U: cpu.ttbr0El1 = val; break;
-            case 0x4101U: cpu.ttbr1El1 = val; break;
-            case 0x4102U: cpu.tcrEl1 = val; break;
-            case 0x4200U: cpu.spsrEl1 = val; break;
-            case 0x4201U: cpu.elrEl1 = val; break;
-            case 0x4208U: cpu.spSel = static_cast<uint32_t>(val & 1ULL); break;
-            case 0x4290U: cpu.esrEl1 = val; break;
-            case 0x4300U: cpu.farEl1 = val; break;
-            case 0x4510U: cpu.mairEl1 = val; break;
-            case 0x4600U: cpu.vbarEl1 = val; break;
-            case 0x4681U: cpu.contextidrEl1 = val; break;
-            case 0x4684U: cpu.tpidrEl1 = val; break;
-            case 0x4708U: cpu.cntkctlEl1 = val; break;
-            case 0x5A10U: cpu.nzcv = static_cast<uint32_t>(val & 0xF0000000ULL); break;
-            case 0x5A11U: cpu.daif = static_cast<uint32_t>(val & 0x3C0ULL); break;
-            case 0x5E82U: cpu.tpidrEl0 = val; break;
-            case 0x5E83U: cpu.tpidrRoEl0 = val; break;
-            default: break;
+            case encodeSysReg(3, 0, 1, 0, 0): cpu.sctlrEl1 = val; break;
+            case encodeSysReg(3, 0, 1, 0, 1): cpu.actlrEl1 = val; break;
+            case encodeSysReg(3, 0, 1, 0, 2): cpu.cpacrEl1 = val; break;
+            case encodeSysReg(3, 0, 2, 0, 0): cpu.ttbr0El1 = val; break;
+            case encodeSysReg(3, 0, 2, 0, 1): cpu.ttbr1El1 = val; break;
+            case encodeSysReg(3, 0, 2, 0, 2): cpu.tcrEl1 = val; break;
+            case encodeSysReg(3, 0, 4, 0, 0): cpu.spsrEl1 = val; break;
+            case encodeSysReg(3, 0, 4, 0, 1): cpu.elrEl1 = val; break;
+            case encodeSysReg(3, 0, 4, 1, 0): cpu.spEl0 = val; break;
+            case encodeSysReg(3, 0, 4, 2, 0): cpu.spSel = static_cast<uint32_t>(val & 1ULL); break;
+            case encodeSysReg(3, 0, 5, 1, 0): cpu.afsr0El1 = val; break;
+            case encodeSysReg(3, 0, 5, 1, 1): cpu.afsr1El1 = val; break;
+            case encodeSysReg(3, 0, 5, 2, 0): cpu.esrEl1 = val; break;
+            case encodeSysReg(3, 0, 6, 0, 0): cpu.farEl1 = val; break;
+            case encodeSysReg(3, 0, 7, 4, 0): cpu.parEl1 = val; break;
+            case encodeSysReg(3, 0, 10, 2, 0): cpu.mairEl1 = val; break;
+            case encodeSysReg(3, 0, 10, 3, 0): cpu.amairEl1 = val; break;
+            case encodeSysReg(3, 0, 12, 0, 0): cpu.vbarEl1 = val; break;
+            case encodeSysReg(3, 0, 13, 0, 1): cpu.contextidrEl1 = val; break;
+            case encodeSysReg(3, 0, 13, 0, 4): cpu.tpidrEl1 = val; break;
+            case encodeSysReg(3, 0, 14, 1, 0): cpu.cntkctlEl1 = val; break;
+            case encodeSysReg(3, 2, 0, 0, 0): cpu.csselrEl1 = val; break;
+            case encodeSysReg(3, 3, 4, 2, 0): cpu.nzcv = static_cast<uint32_t>(val & 0xF0000000ULL); break;
+            case encodeSysReg(3, 3, 4, 2, 1): cpu.daif = static_cast<uint32_t>(val & 0x3C0ULL); break;
+            case encodeSysReg(3, 3, 4, 4, 0): cpu.fpcr = static_cast<uint32_t>(val); break;
+            case encodeSysReg(3, 3, 4, 4, 1): cpu.fpsr = static_cast<uint32_t>(val); break;
+            case encodeSysReg(3, 3, 9, 12, 0): cpu.pmcrEl0 = val; break;
+            case encodeSysReg(3, 3, 9, 12, 1): cpu.pmcntenEl0 |= val; break;
+            case encodeSysReg(3, 3, 9, 12, 2): cpu.pmcntenEl0 &= ~val; break;
+            case encodeSysReg(3, 3, 13, 0, 2): cpu.tpidrEl0 = val; break;
+            case encodeSysReg(3, 3, 13, 0, 3): cpu.tpidrRoEl0 = val; break;
+            case encodeSysReg(3, 3, 14, 2, 0): cpu.cntpCvalEl0 = nowTicks + static_cast<uint64_t>(signExtend(val, 32)); break;
+            case encodeSysReg(3, 3, 14, 2, 1): cpu.cntpCtlEl0 = val & 3ULL; break;
+            case encodeSysReg(3, 3, 14, 2, 2): cpu.cntpCvalEl0 = val; break;
+            case encodeSysReg(3, 3, 14, 3, 0): cpu.cntvCvalEl0 = nowTicks + static_cast<uint64_t>(signExtend(val, 32)); break;
+            case encodeSysReg(3, 3, 14, 3, 1): cpu.cntvCtlEl0 = val & 3ULL; break;
+            case encodeSysReg(3, 3, 14, 3, 2): cpu.cntvCvalEl0 = val; break;
+            default: {
+                bool stored = false;
+                for (uint32_t i = 0; i < cpu.implDefCount; ++i) {
+                    if (cpu.implDefKeys[i] == sysEnc) {
+                        cpu.implDefVals[i] = val;
+                        stored = true;
+                        break;
+                    }
+                }
+                if (!stored && cpu.implDefCount < cpu.implDefKeys.size()) {
+                    cpu.implDefKeys[cpu.implDefCount] = sysEnc;
+                    cpu.implDefVals[cpu.implDefCount] = val;
+                    cpu.implDefCount++;
+                }
+                break;
+            }
         }
         cpu.pc = nextPc;
         return true;
@@ -1526,8 +1895,9 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
         const uint32_t imm16 = (insn >> 5) & 0xFFFFU;
         if (!isBrk && cpu.vbarEl1 != 0ULL) {
             cpu.elrEl1 = nextPc;
-            cpu.spsrEl1 = cpu.nzcv | cpu.daif | 0x5ULL;
+            cpu.spsrEl1 = cpu.nzcv | cpu.daif | (cpu.spSel & 1U) | 0x4ULL;
             cpu.esrEl1 = (0x15ULL << 26) | imm16;
+            cpu.spSel = 1U;
             cpu.pc = cpu.vbarEl1 + 0x200ULL;
             return true;
         }
@@ -1544,6 +1914,7 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
             unhandledOpcodePc_ = cpu.pc;
         }
         DualLogger::instance().log(LogStream::UartKernel, std::string("[CPU TRAP] ") + buf);
+        outFatalStop = true;
         return false;
     }
 
@@ -1643,7 +2014,7 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
                 const uint64_t fieldMask = (len >= 64U) ? ~0ULL : ((1ULL << len) - 1ULL);
                 const uint64_t shifted = (src & fieldMask) << lsb;
                 if (opc == 0U) { // SBFM
-                    const uint64_t topBit = ((src >> imms) & 1ULL) != 0ULL
+                    const uint64_t topBit = (((src >> imms) & 1ULL) != 0ULL && (lsb + len < 64U))
                         ? (~0ULL << (lsb + len)) : 0ULL;
                     res = shifted | topBit;
                 } else if (opc == 1U) { // BFM
@@ -1966,6 +2337,13 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
             for (uint32_t i = 0; i < w; ++i) {
                 if ((v >> i) & 1ULL) res |= (1ULL << (w - 1U - i));
             }
+        } else if (opcode == 1U) { // REV16
+            const uint32_t lanes = is64 ? 4U : 2U;
+            for (uint32_t i = 0; i < lanes; ++i) {
+                const uint64_t hw = (v >> (i * 16U)) & 0xFFFFULL;
+                const uint64_t swapped = ((hw & 0xFFULL) << 8) | ((hw >> 8) & 0xFFULL);
+                res |= (swapped << (i * 16U));
+            }
         } else if (opcode == 2U || (opcode == 3U && is64)) { // REV32 / REV64 / REV32-in-32
             if (!is64) {
                 res = __builtin_bswap32(static_cast<uint32_t>(v));
@@ -1980,6 +2358,13 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
             if (v == 0) res = is64 ? 64ULL : 32ULL;
             else res = is64 ? static_cast<uint64_t>(__builtin_clzll(v))
                             : static_cast<uint64_t>(__builtin_clz(static_cast<uint32_t>(v)));
+        } else if (opcode == 5U) { // CLS
+            const uint64_t shifted = is64 ? (v ^ (v >> 1)) : ((v ^ (v >> 1)) & 0x7FFFFFFFULL);
+            const uint64_t topMask = is64 ? 0x7FFFFFFFFFFFFFFFULL : 0x7FFFFFFFULL;
+            const uint64_t masked = shifted & topMask;
+            if (masked == 0) res = is64 ? 63ULL : 31ULL;
+            else res = is64 ? static_cast<uint64_t>(__builtin_clzll(masked) - 1)
+                            : static_cast<uint64_t>(__builtin_clz(static_cast<uint32_t>(masked)) - 1);
         } else {
             handled = false;
         }
@@ -1991,7 +2376,7 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
         }
     }
 
-    // 9i. Data-Processing (3 source): MADD / MSUB / MUL / SMADDL / UMADDL
+    // 9i. Data-Processing (3 source): MADD / MSUB / MUL / SMADDL / UMADDL / SMULH / UMULH
     if ((insn & 0x1F000000U) == 0x1B000000U) {
         const bool is64 = (insn >> 31) & 1U;
         const uint32_t op31 = (insn >> 21) & 0x7U;
@@ -2022,51 +2407,106 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
             writeReg(rd, o0 ? (acc - prod) : (acc + prod));
             cpu.pc = nextPc;
             return true;
+        } else if (is64 && !o0 && (op31 == 2U || op31 == 6U)) { // SMULH / UMULH
+            uint64_t hi = 0;
+            if (op31 == 2U) {
+                const __int128 prod = static_cast<__int128>(static_cast<int64_t>(readReg(rn))) *
+                                      static_cast<__int128>(static_cast<int64_t>(readReg(rm)));
+                hi = static_cast<uint64_t>(prod >> 64);
+            } else {
+                const unsigned __int128 prod = static_cast<unsigned __int128>(readReg(rn)) *
+                                               static_cast<unsigned __int128>(readReg(rm));
+                hi = static_cast<uint64_t>(prod >> 64);
+            }
+            writeReg(rd, hi);
+            cpu.pc = nextPc;
+            return true;
         }
     }
 
-    // 10. LDR literal (PC-relative: bits 29..27 == 011, V == 0)
+    // 10. LDR / PRFM literal (PC-relative: bits 29..27 == 011, V=0 or V=1)
     if ((insn & 0x3B000000U) == 0x18000000U) {
         const uint32_t opc = (insn >> 30) & 0x3U;
+        const bool isSimd = ((insn >> 26) & 1U) != 0U;
         const uint32_t rt = insn & 0x1FU;
         const int64_t simm19 = signExtend((insn >> 5) & 0x7FFFFU, 19) * 4;
         const uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(cpu.pc) + simm19);
-        if (opc == 0U) {
-            writeReg(rt, readPhysical(addr, 4, &cpu));
-        } else if (opc == 1U) {
-            writeReg(rt, readPhysical(addr, 8, &cpu));
-        } else if (opc == 2U) {
-            writeReg(rt, static_cast<uint64_t>(signExtend(readPhysical(addr, 4, &cpu), 32)));
+        if (!isSimd) {
+            if (opc == 0U) writeReg(rt, readPhysical(addr, 4, &cpu));
+            else if (opc == 1U) writeReg(rt, readPhysical(addr, 8, &cpu));
+            else if (opc == 2U) writeReg(rt, static_cast<uint64_t>(signExtend(readPhysical(addr, 4, &cpu), 32)));
+            // opc == 3 is PRFM literal (prefetch -> no-op)
+            cpu.pc = nextPc;
+            return true;
+        } else if (opc <= 2U) {
+            if (opc == 0U) { // LDR Sn
+                cpu.vLo[rt] = readPhysical(addr, 4, &cpu) & 0xFFFFFFFFULL;
+                cpu.vHi[rt] = 0ULL;
+            } else if (opc == 1U) { // LDR Dn
+                cpu.vLo[rt] = readPhysical(addr, 8, &cpu);
+                cpu.vHi[rt] = 0ULL;
+            } else { // LDR Qn
+                readPhysical128(addr, cpu.vLo[rt], cpu.vHi[rt], &cpu);
+            }
+            cpu.pc = nextPc;
+            return true;
         }
-        cpu.pc = nextPc;
-        return true;
     }
 
-    // 10b. STP / LDP / LDPSW
-    if ((insn & 0x3E000000U) == 0x28000000U) {
+    // 10b. STP / LDP / LDPSW / STNP / LDNP (both V=0 GPR and V=1 SIMD/FP including 0x6d0a23e9 STP D9, D8)
+    if ((insn & 0x3A000000U) == 0x28000000U) {
         const uint32_t opc = (insn >> 30) & 0x3U;
-        const bool isLoad = (insn >> 22) & 1U;
-        const uint32_t mode = (insn >> 23) & 0x3U; // 1=post, 2=signed-off, 3=pre
-        if (opc <= 2U && (mode == 1U || mode == 2U || mode == 3U)) {
-            const uint8_t sizeBytes = (opc == 2U) ? 8U : 4U;
+        const bool isSimd = ((insn >> 26) & 1U) != 0U;
+        const uint32_t mode = (insn >> 23) & 0x3U; // 0=non-temporal, 1=post, 2=signed-off, 3=pre
+        const bool isLoad = ((insn >> 22) & 1U) != 0U;
+        const uint32_t rt2 = (insn >> 10) & 0x1FU;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rt1 = insn & 0x1FU;
+
+        if (opc <= 2U) {
+            const uint8_t sizeBytes = isSimd
+                ? static_cast<uint8_t>(4U << opc) // S=4, D=8, Q=16
+                : static_cast<uint8_t>((opc == 2U) ? 8U : 4U);
             const int64_t simm7 = signExtend((insn >> 15) & 0x7FU, 7) * sizeBytes;
-            const uint32_t rt2 = (insn >> 10) & 0x1FU;
-            const uint32_t rn = (insn >> 5) & 0x1FU;
-            const uint32_t rt1 = insn & 0x1FU;
             const uint64_t base = readReg(rn, true);
-            const uint64_t addr = (mode == 1U) ? base : static_cast<uint64_t>(static_cast<int64_t>(base) + simm7);
-            if (isLoad) {
-                uint64_t v1 = readPhysical(addr, sizeBytes, &cpu);
-                uint64_t v2 = readPhysical(addr + sizeBytes, sizeBytes, &cpu);
-                if (opc == 1U) { // LDPSW
-                    v1 = static_cast<uint64_t>(signExtend(v1, 32));
-                    v2 = static_cast<uint64_t>(signExtend(v2, 32));
+            const uint64_t addr = (mode == 1U)
+                ? base
+                : static_cast<uint64_t>(static_cast<int64_t>(base) + simm7);
+
+            if (!isSimd) {
+                if (isLoad) {
+                    uint64_t v1 = readPhysical(addr, sizeBytes, &cpu);
+                    uint64_t v2 = readPhysical(addr + sizeBytes, sizeBytes, &cpu);
+                    if (opc == 1U) { // LDPSW
+                        v1 = static_cast<uint64_t>(signExtend(v1, 32));
+                        v2 = static_cast<uint64_t>(signExtend(v2, 32));
+                    }
+                    writeReg(rt1, v1);
+                    writeReg(rt2, v2);
+                } else {
+                    writePhysical(addr, readReg(rt1), sizeBytes, &cpu);
+                    writePhysical(addr + sizeBytes, readReg(rt2), sizeBytes, &cpu);
                 }
-                writeReg(rt1, v1);
-                writeReg(rt2, v2);
             } else {
-                writePhysical(addr, readReg(rt1), sizeBytes, &cpu);
-                writePhysical(addr + sizeBytes, readReg(rt2), sizeBytes, &cpu);
+                if (isLoad) {
+                    if (sizeBytes == 16U) {
+                        readPhysical128(addr, cpu.vLo[rt1], cpu.vHi[rt1], &cpu);
+                        readPhysical128(addr + 16U, cpu.vLo[rt2], cpu.vHi[rt2], &cpu);
+                    } else {
+                        cpu.vLo[rt1] = readPhysical(addr, sizeBytes, &cpu);
+                        cpu.vHi[rt1] = 0ULL;
+                        cpu.vLo[rt2] = readPhysical(addr + sizeBytes, sizeBytes, &cpu);
+                        cpu.vHi[rt2] = 0ULL;
+                    }
+                } else {
+                    if (sizeBytes == 16U) {
+                        writePhysical128(addr, cpu.vLo[rt1], cpu.vHi[rt1], &cpu);
+                        writePhysical128(addr + 16U, cpu.vLo[rt2], cpu.vHi[rt2], &cpu);
+                    } else {
+                        writePhysical(addr, cpu.vLo[rt1], sizeBytes, &cpu);
+                        writePhysical(addr + sizeBytes, cpu.vLo[rt2], sizeBytes, &cpu);
+                    }
+                }
             }
             if (mode == 1U || mode == 3U) {
                 writeReg(rn, static_cast<uint64_t>(static_cast<int64_t>(base) + simm7), true);
@@ -2123,41 +2563,73 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
         }
     }
 
-    // Helper lambda for Load/Store opc decoding (supports LDR/STR and signed LDRSB/LDRSH/LDRSW)
-    auto performSingleLoadStore = [&](uint32_t sizeLog2, uint32_t opc, uint32_t rt, uint64_t addr) -> bool {
+    // Helper lambdas for single-register GPR & SIMD/FP Load/Store (NOTE: V bit 26 is explicitly masked!)
+    auto performSingleLoadStoreGpr = [&](uint32_t sizeLog2, uint32_t opc, uint32_t rt, uint64_t addr) {
+        if (sizeLog2 == 3U && opc == 2U) {
+            return; // PRFM / PRFUM prefetch -> never touch registers
+        }
         const uint8_t sizeBytes = static_cast<uint8_t>(1U << sizeLog2);
         const bool isStore = (opc == 0U);
         if (isStore) {
             writePhysical(addr, readReg(rt), sizeBytes, &cpu);
-            return true;
+            return;
         }
         uint64_t val = readPhysical(addr, sizeBytes, &cpu);
         if (opc == 2U || opc == 3U) {
-            // Signed load: opc=2 extends to 64-bit, opc=3 extends to 32-bit
             if (sizeBytes == 1U) val = static_cast<uint64_t>(signExtend(val, 8));
             else if (sizeBytes == 2U) val = static_cast<uint64_t>(signExtend(val, 16));
             else if (sizeBytes == 4U) val = static_cast<uint64_t>(signExtend(val, 32));
             if (opc == 3U) val &= 0xFFFFFFFFULL;
         }
         writeReg(rt, val);
+    };
+
+    auto performSingleLoadStoreSimd = [&](uint32_t sizeLog2, uint32_t opc, uint32_t rt, uint64_t addr) -> bool {
+        if (opc >= 2U && sizeLog2 != 0U) {
+            return false;
+        }
+        const uint8_t sizeBytes = (opc >= 2U) ? 16U : static_cast<uint8_t>(1U << sizeLog2);
+        const bool isLoad = (opc & 1U) != 0U;
+        if (isLoad) {
+            if (sizeBytes == 16U) {
+                readPhysical128(addr, cpu.vLo[rt], cpu.vHi[rt], &cpu);
+            } else {
+                cpu.vLo[rt] = readPhysical(addr, sizeBytes, &cpu);
+                cpu.vHi[rt] = 0ULL;
+            }
+        } else {
+            if (sizeBytes == 16U) {
+                writePhysical128(addr, cpu.vLo[rt], cpu.vHi[rt], &cpu);
+            } else {
+                writePhysical(addr, cpu.vLo[rt], sizeBytes, &cpu);
+            }
+        }
         return true;
     };
 
-    // 11. Load/Store Unsigned Scaled Offset
+    // 11. Load/Store Unsigned Scaled Offset (GPR V=0: 0x39000000, SIMD V=1: 0x3D000000)
     if ((insn & 0x3B000000U) == 0x39000000U) {
+        const bool isSimd = ((insn >> 26) & 1U) != 0U;
         const uint32_t sizeLog2 = (insn >> 30) & 0x3U;
         const uint32_t opc = (insn >> 22) & 0x3U;
         const uint64_t imm12 = (insn >> 10) & 0xFFFU;
         const uint32_t rn = (insn >> 5) & 0x1FU;
         const uint32_t rt = insn & 0x1FU;
-        const uint64_t addr = readReg(rn, true) + (imm12 << sizeLog2);
-        performSingleLoadStore(sizeLog2, opc, rt, addr);
-        cpu.pc = nextPc;
-        return true;
+        const uint32_t scaleShift = (isSimd && opc >= 2U) ? 4U : sizeLog2;
+        const uint64_t addr = readReg(rn, true) + (imm12 << scaleShift);
+        if (!isSimd) {
+            performSingleLoadStoreGpr(sizeLog2, opc, rt, addr);
+            cpu.pc = nextPc;
+            return true;
+        } else if (performSingleLoadStoreSimd(sizeLog2, opc, rt, addr)) {
+            cpu.pc = nextPc;
+            return true;
+        }
     }
 
-    // 11b. Load/Store Register Offset (bits 29..24 == 111000, bit 21 == 1, bits 11..10 == 10)
+    // 11b. Load/Store Register Offset (GPR V=0 / SIMD V=1)
     if ((insn & 0x3B200C00U) == 0x38200800U) {
+        const bool isSimd = ((insn >> 26) & 1U) != 0U;
         const uint32_t sizeLog2 = (insn >> 30) & 0x3U;
         const uint32_t opc = (insn >> 22) & 0x3U;
         const uint32_t rm = (insn >> 16) & 0x1FU;
@@ -2165,15 +2637,22 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
         const bool shiftScale = ((insn >> 12) & 1U) != 0U;
         const uint32_t rn = (insn >> 5) & 0x1FU;
         const uint32_t rt = insn & 0x1FU;
-        const uint64_t offset = extendValue(readReg(rm), option, shiftScale ? sizeLog2 : 0U, true);
+        const uint32_t scaleShift = (isSimd && opc >= 2U) ? 4U : sizeLog2;
+        const uint64_t offset = extendValue(readReg(rm), option, shiftScale ? scaleShift : 0U, true);
         const uint64_t addr = readReg(rn, true) + offset;
-        performSingleLoadStore(sizeLog2, opc, rt, addr);
-        cpu.pc = nextPc;
-        return true;
+        if (!isSimd) {
+            performSingleLoadStoreGpr(sizeLog2, opc, rt, addr);
+            cpu.pc = nextPc;
+            return true;
+        } else if (performSingleLoadStoreSimd(sizeLog2, opc, rt, addr)) {
+            cpu.pc = nextPc;
+            return true;
+        }
     }
 
-    // 11c. Load/Store Pre-index & Post-index
+    // 11c. Load/Store Pre-index & Post-index (GPR V=0 / SIMD V=1)
     if ((insn & 0x3B200C00U) == 0x38000400U || (insn & 0x3B200C00U) == 0x38000C00U) {
+        const bool isSimd = ((insn >> 26) & 1U) != 0U;
         const uint32_t sizeLog2 = (insn >> 30) & 0x3U;
         const uint32_t opc = (insn >> 22) & 0x3U;
         const bool preIdx = ((insn >> 11) & 1U) != 0U;
@@ -2182,23 +2661,343 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
         const uint32_t rt = insn & 0x1FU;
         const uint64_t base = readReg(rn, true);
         const uint64_t eff = preIdx ? static_cast<uint64_t>(static_cast<int64_t>(base) + simm9) : base;
-        performSingleLoadStore(sizeLog2, opc, rt, eff);
-        writeReg(rn, static_cast<uint64_t>(static_cast<int64_t>(base) + simm9), true);
-        cpu.pc = nextPc;
-        return true;
+        if (!isSimd) {
+            performSingleLoadStoreGpr(sizeLog2, opc, rt, eff);
+            writeReg(rn, static_cast<uint64_t>(static_cast<int64_t>(base) + simm9), true);
+            cpu.pc = nextPc;
+            return true;
+        } else if (performSingleLoadStoreSimd(sizeLog2, opc, rt, eff)) {
+            writeReg(rn, static_cast<uint64_t>(static_cast<int64_t>(base) + simm9), true);
+            cpu.pc = nextPc;
+            return true;
+        }
     }
 
-    // 11d. Unscaled LDUR / STUR / LDURSB / LDURSH / LDURSW
-    if ((insn & 0x3B200C00U) == 0x38000000U) {
+    // 11d. Unscaled LDUR / STUR / PRFUM & Unprivileged LDTR / STTR (GPR V=0 / SIMD V=1)
+    if ((insn & 0x3B200C00U) == 0x38000000U ||
+        (((insn >> 26) & 1U) == 0U && (insn & 0x3B200C00U) == 0x38000800U)) {
+        const bool isSimd = ((insn >> 26) & 1U) != 0U;
         const uint32_t sizeLog2 = (insn >> 30) & 0x3U;
         const uint32_t opc = (insn >> 22) & 0x3U;
         const int64_t simm9 = signExtend((insn >> 12) & 0x1FFU, 9);
         const uint32_t rn = (insn >> 5) & 0x1FU;
         const uint32_t rt = insn & 0x1FU;
         const uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(readReg(rn, true)) + simm9);
-        performSingleLoadStore(sizeLog2, opc, rt, addr);
+        if (!isSimd) {
+            performSingleLoadStoreGpr(sizeLog2, opc, rt, addr);
+            cpu.pc = nextPc;
+            return true;
+        } else if (performSingleLoadStoreSimd(sizeLog2, opc, rt, addr)) {
+            cpu.pc = nextPc;
+            return true;
+        }
+    }
+
+    // 12a. AdvSIMD Modified Immediate: MOVI / MVNI / ORR imm / BIC imm (including MOVI Vd.16B/2D, #0)
+    if ((insn & 0x9FF80C00U) == 0x0F000400U) {
+        const bool q = ((insn >> 30) & 1U) != 0U;
+        const uint32_t op = (insn >> 29) & 1U;
+        const uint32_t abc = (insn >> 16) & 0x7U;
+        const uint32_t cmode = (insn >> 12) & 0xFU;
+        const uint32_t defgh = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+        const uint64_t pattern = expandAdvSimdModImm64(op, cmode, (abc << 5) | defgh);
+        if ((cmode & 0x1U) != 0U && cmode <= 11U) {
+            // ORR / BIC immediate
+            if (op == 0U) {
+                cpu.vLo[rd] |= pattern;
+                cpu.vHi[rd] = q ? (cpu.vHi[rd] | pattern) : 0ULL;
+            } else {
+                cpu.vLo[rd] &= ~pattern;
+                cpu.vHi[rd] = q ? (cpu.vHi[rd] & ~pattern) : 0ULL;
+            }
+        } else {
+            cpu.vLo[rd] = pattern;
+            cpu.vHi[rd] = q ? pattern : 0ULL;
+        }
         cpu.pc = nextPc;
         return true;
+    }
+
+    // 12b. AdvSIMD Three Same Bitwise: AND / BIC / ORR (MOV) / ORN / EOR / BSL / BIT / BIF
+    if ((insn & 0x9F20FC00U) == 0x0E201C00U) {
+        const bool q = ((insn >> 30) & 1U) != 0U;
+        const uint32_t u = (insn >> 29) & 1U;
+        const uint32_t size = (insn >> 22) & 0x3U;
+        const uint32_t rm = (insn >> 16) & 0x1FU;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+        auto bitwiseVec = [&](uint64_t a, uint64_t b, uint64_t d) -> uint64_t {
+            if (u == 0U) {
+                if (size == 0U) return a & b;       // AND
+                if (size == 1U) return a & ~b;      // BIC
+                if (size == 2U) return a | b;       // ORR (MOV Vd, Vn)
+                return a | ~b;                      // ORN
+            }
+            if (size == 0U) return a ^ b;           // EOR
+            if (size == 1U) return (a & d) | (b & ~d); // BSL
+            if (size == 2U) return d ^ ((a ^ d) & b);  // BIT
+            return d ^ ((a ^ d) & ~b);              // BIF
+        };
+        cpu.vLo[rd] = bitwiseVec(cpu.vLo[rn], cpu.vLo[rm], cpu.vLo[rd]);
+        cpu.vHi[rd] = q ? bitwiseVec(cpu.vHi[rn], cpu.vHi[rm], cpu.vHi[rd]) : 0ULL;
+        cpu.pc = nextPc;
+        return true;
+    }
+
+    // 12c. AdvSIMD Copy: DUP (general & element), INS (general & element), UMOV, SMOV
+    if ((insn & 0x9FE08400U) == 0x0E000400U) {
+        const bool q = ((insn >> 30) & 1U) != 0U;
+        const uint32_t op = (insn >> 29) & 1U;
+        const uint32_t imm5 = (insn >> 16) & 0x1FU;
+        const uint32_t imm4 = (insn >> 11) & 0xFU;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+
+        if (imm5 != 0U) {
+            const uint32_t esizeLog2 = static_cast<uint32_t>(__builtin_ctz(imm5));
+            if (esizeLog2 <= 3U) {
+                const uint32_t ebytes = 1U << esizeLog2;
+                const uint32_t ebits = ebytes * 8U;
+                const uint32_t idx = imm5 >> (esizeLog2 + 1U);
+                const uint64_t mask = (ebits == 64U) ? ~0ULL : ((1ULL << ebits) - 1ULL);
+                auto readElem = [&](uint32_t vreg, uint32_t elemIdx) -> uint64_t {
+                    const uint32_t bitOff = elemIdx * ebits;
+                    const uint64_t word = (bitOff >= 64U) ? cpu.vHi[vreg] : cpu.vLo[vreg];
+                    return (word >> (bitOff & 63U)) & mask;
+                };
+                auto writeElem = [&](uint32_t vreg, uint32_t elemIdx, uint64_t val) {
+                    const uint32_t bitOff = elemIdx * ebits;
+                    uint64_t& word = (bitOff >= 64U) ? cpu.vHi[vreg] : cpu.vLo[vreg];
+                    const uint32_t sh = bitOff & 63U;
+                    word = (word & ~(mask << sh)) | ((val & mask) << sh);
+                };
+
+                if (op == 0U && imm4 == 0U) { // DUP Vd, Vn.T[idx]
+                    const uint64_t v = readElem(rn, idx);
+                    const uint32_t total = (q ? 16U : 8U) / ebytes;
+                    cpu.vLo[rd] = 0ULL;
+                    cpu.vHi[rd] = 0ULL;
+                    for (uint32_t i = 0; i < total; ++i) writeElem(rd, i, v);
+                    cpu.pc = nextPc;
+                    return true;
+                } else if (op == 0U && imm4 == 1U) { // DUP Vd, Rn
+                    const uint64_t v = readReg(rn) & mask;
+                    const uint32_t total = (q ? 16U : 8U) / ebytes;
+                    cpu.vLo[rd] = 0ULL;
+                    cpu.vHi[rd] = 0ULL;
+                    for (uint32_t i = 0; i < total; ++i) writeElem(rd, i, v);
+                    cpu.pc = nextPc;
+                    return true;
+                } else if (op == 0U && imm4 == 3U) { // INS Vd.T[idx], Rn
+                    writeElem(rd, idx, readReg(rn) & mask);
+                    cpu.pc = nextPc;
+                    return true;
+                } else if (op == 0U && (imm4 == 5U || imm4 == 7U)) { // SMOV / UMOV Rd, Vn.T[idx]
+                    uint64_t v = readElem(rn, idx);
+                    if (imm4 == 5U) {
+                        v = static_cast<uint64_t>(signExtend(v, static_cast<int>(ebits)));
+                        if (!q) v &= 0xFFFFFFFFULL;
+                    }
+                    writeReg(rd, v);
+                    cpu.pc = nextPc;
+                    return true;
+                } else if (op == 1U) { // INS Vd.T[idx], Vn.T[srcIdx]
+                    const uint32_t srcIdx = imm4 >> esizeLog2;
+                    writeElem(rd, idx, readElem(rn, srcIdx));
+                    cpu.pc = nextPc;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 12d. Scalar FP conversions/moves/arith: FMOV, FABS, FNEG, FSQRT, FCVT, FCSEL, SCVTF/UCVTF, FCVTZS/FCVTZU, FADD/FSUB/FMUL/FDIV, FCMP
+    if ((insn & 0x5F200000U) == 0x1E200000U) {
+        const bool sf = ((insn >> 31) & 1U) != 0U;
+        const uint32_t ptype = (insn >> 22) & 0x3U; // 0=S (32-bit), 1=D (64-bit)
+        const uint32_t rm = (insn >> 16) & 0x1FU;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+
+        // 1-source scalar FP: FMOV(0), FABS(1), FNEG(2), FSQRT(3), FCVT(4/5/7)
+        if ((insn & 0x7F207C00U) == 0x1E204000U) {
+            const uint32_t opc1 = (insn >> 15) & 0x3FU;
+            bool handled1 = true;
+            if (opc1 == 0U && ptype <= 1U) { // FMOV Vd, Vn
+                cpu.vLo[rd] = (ptype == 0U) ? (cpu.vLo[rn] & 0xFFFFFFFFULL) : cpu.vLo[rn];
+            } else if (opc1 == 1U && ptype <= 1U) { // FABS
+                cpu.vLo[rd] = (ptype == 0U)
+                    ? floatToBits(std::fabs(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn]))))
+                    : doubleToBits(std::fabs(bitsToDouble(cpu.vLo[rn])));
+            } else if (opc1 == 2U && ptype <= 1U) { // FNEG
+                cpu.vLo[rd] = (ptype == 0U)
+                    ? floatToBits(-bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn])))
+                    : doubleToBits(-bitsToDouble(cpu.vLo[rn]));
+            } else if (opc1 == 3U && ptype <= 1U) { // FSQRT
+                cpu.vLo[rd] = (ptype == 0U)
+                    ? floatToBits(std::sqrt(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn]))))
+                    : doubleToBits(std::sqrt(bitsToDouble(cpu.vLo[rn])));
+            } else if (ptype == 0U && opc1 == 5U) { // FCVT Dd, Sn
+                cpu.vLo[rd] = doubleToBits(static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn]))));
+            } else if (ptype == 1U && opc1 == 4U) { // FCVT Sd, Dn
+                cpu.vLo[rd] = floatToBits(static_cast<float>(bitsToDouble(cpu.vLo[rn])));
+            } else {
+                handled1 = false;
+            }
+            if (handled1) {
+                cpu.vHi[rd] = 0ULL;
+                cpu.pc = nextPc;
+                return true;
+            }
+        }
+        if ((insn & 0x7F201C00U) == 0x1E201000U && (insn & 0x1FU) == rd) { // FMOV Vd, #imm
+            const uint32_t imm8 = (insn >> 13) & 0xFFU;
+            cpu.vLo[rd] = decodeFpImm64(imm8, ptype == 1U);
+            cpu.vHi[rd] = 0ULL;
+            cpu.pc = nextPc;
+            return true;
+        }
+        // GPR <-> FP & int/float conversions (bits [28:24] == 11110, bit 21 == 1, bits [15:10] == 000000)
+        if ((insn & 0x5F20FC00U) == 0x1E200000U) {
+            const uint32_t rmode = (insn >> 19) & 0x3U;
+            const uint32_t opcode = (insn >> 16) & 0x7U;
+            if (ptype <= 1U && rmode == 0U && opcode == 6U) { // FMOV Rd, Vn
+                writeReg(rd, sf ? cpu.vLo[rn] : (cpu.vLo[rn] & 0xFFFFFFFFULL));
+                cpu.pc = nextPc;
+                return true;
+            }
+            if (ptype <= 1U && rmode == 0U && opcode == 7U) { // FMOV Vd, Rn
+                cpu.vLo[rd] = sf ? readReg(rn) : (readReg(rn) & 0xFFFFFFFFULL);
+                cpu.vHi[rd] = 0ULL;
+                cpu.pc = nextPc;
+                return true;
+            }
+            if (ptype == 2U && sf && rmode == 1U && opcode == 6U) { // FMOV Xd, Vn.D[1]
+                writeReg(rd, cpu.vHi[rn]);
+                cpu.pc = nextPc;
+                return true;
+            }
+            if (ptype == 2U && sf && rmode == 1U && opcode == 7U) { // FMOV Vd.D[1], Xn
+                cpu.vHi[rd] = readReg(rn);
+                cpu.pc = nextPc;
+                return true;
+            }
+            if (ptype <= 1U && rmode == 0U && (opcode == 2U || opcode == 3U)) { // SCVTF / UCVTF
+                const uint64_t src = sf ? readReg(rn) : (readReg(rn) & 0xFFFFFFFFULL);
+                const bool isUnsigned = (opcode == 3U);
+                if (ptype == 0U) {
+                    const float f = isUnsigned
+                        ? (sf ? static_cast<float>(src) : static_cast<float>(static_cast<uint32_t>(src)))
+                        : (sf ? static_cast<float>(static_cast<int64_t>(src)) : static_cast<float>(static_cast<int32_t>(src)));
+                    cpu.vLo[rd] = floatToBits(f);
+                } else {
+                    const double d = isUnsigned
+                        ? (sf ? static_cast<double>(src) : static_cast<double>(static_cast<uint32_t>(src)))
+                        : (sf ? static_cast<double>(static_cast<int64_t>(src)) : static_cast<double>(static_cast<int32_t>(src)));
+                    cpu.vLo[rd] = doubleToBits(d);
+                }
+                cpu.vHi[rd] = 0ULL;
+                cpu.pc = nextPc;
+                return true;
+            }
+            if (ptype <= 1U && rmode == 3U && (opcode == 0U || opcode == 1U)) { // FCVTZS / FCVTZU
+                const double d = (ptype == 0U)
+                    ? static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn])))
+                    : bitsToDouble(cpu.vLo[rn]);
+                uint64_t out = 0;
+                if (opcode == 0U) {
+                    out = sf ? static_cast<uint64_t>(static_cast<int64_t>(d))
+                             : (static_cast<uint64_t>(static_cast<int32_t>(d)) & 0xFFFFFFFFULL);
+                } else {
+                    out = sf ? static_cast<uint64_t>(d)
+                             : (static_cast<uint64_t>(static_cast<uint32_t>(d)) & 0xFFFFFFFFULL);
+                }
+                writeReg(rd, out);
+                cpu.pc = nextPc;
+                return true;
+            }
+        }
+        // FCMP (bits [21]=1, [15:10]=001000, [4:3]=00)
+        if ((insn & 0xFF20FC18U) == 0x1E202000U && ptype <= 1U) {
+            const bool cmpZero = ((insn >> 3) & 1U) != 0U;
+            const double a = (ptype == 0U) ? static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn]))) : bitsToDouble(cpu.vLo[rn]);
+            const double b = cmpZero ? 0.0 : ((ptype == 0U) ? static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rm]))) : bitsToDouble(cpu.vLo[rm]));
+            if (std::isnan(a) || std::isnan(b)) cpu.nzcv = 0x30000000U; // Unordered: N=0,Z=0,C=1,V=1
+            else if (a == b) cpu.nzcv = 0x60000000U;                    // Equal: Z=1,C=1
+            else if (a < b) cpu.nzcv = 0x80000000U;                     // Less: N=1
+            else cpu.nzcv = 0x20000000U;                                // Greater: C=1
+            cpu.pc = nextPc;
+            return true;
+        }
+        // FCSEL (bits [21]=1, [11:10]=11)
+        if ((insn & 0xFF200C00U) == 0x1E200C00U && ptype <= 1U) {
+            const uint32_t cond = (insn >> 12) & 0xFU;
+            const uint64_t chosen = checkCondition(cond, cpu.nzcv) ? cpu.vLo[rn] : cpu.vLo[rm];
+            cpu.vLo[rd] = (ptype == 0U) ? (chosen & 0xFFFFFFFFULL) : chosen;
+            cpu.vHi[rd] = 0ULL;
+            cpu.pc = nextPc;
+            return true;
+        }
+        // Scalar FP 2-src: FMUL(0), FDIV(1), FADD(2), FSUB(3)
+        if ((insn & 0xFF200C00U) == 0x1E200800U && ptype <= 1U) {
+            const uint32_t fop = (insn >> 12) & 0xFU;
+            if (fop <= 3U) {
+                if (ptype == 0U) {
+                    const float a = bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn]));
+                    const float b = bitsToFloat(static_cast<uint32_t>(cpu.vLo[rm]));
+                    float r = 0.0f;
+                    if (fop == 0U) r = a * b;
+                    else if (fop == 1U) r = a / b;
+                    else if (fop == 2U) r = a + b;
+                    else r = a - b;
+                    cpu.vLo[rd] = floatToBits(r);
+                } else {
+                    const double a = bitsToDouble(cpu.vLo[rn]);
+                    const double b = bitsToDouble(cpu.vLo[rm]);
+                    double r = 0.0;
+                    if (fop == 0U) r = a * b;
+                    else if (fop == 1U) r = a / b;
+                    else if (fop == 2U) r = a + b;
+                    else r = a - b;
+                    cpu.vLo[rd] = doubleToBits(r);
+                }
+                cpu.vHi[rd] = 0ULL;
+                cpu.pc = nextPc;
+                return true;
+            }
+        }
+    }
+
+    // 12e. Scalar FP 3-src: FMADD / FMSUB / FNMADD / FNMSUB
+    if ((insn & 0xFF000000U) == 0x1F000000U) {
+        const uint32_t ptype = (insn >> 22) & 0x3U;
+        if (ptype <= 1U) {
+            const bool o1 = ((insn >> 21) & 1U) != 0U;
+            const bool o0 = ((insn >> 15) & 1U) != 0U;
+            const uint32_t rm = (insn >> 16) & 0x1FU;
+            const uint32_t ra = (insn >> 10) & 0x1FU;
+            const uint32_t rn = (insn >> 5) & 0x1FU;
+            const uint32_t rd = insn & 0x1FU;
+            if (ptype == 0U) {
+                const float a = bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn]));
+                const float b = bitsToFloat(static_cast<uint32_t>(cpu.vLo[rm]));
+                const float c = bitsToFloat(static_cast<uint32_t>(cpu.vLo[ra]));
+                float res = o0 ? (c - a * b) : (c + a * b);
+                if (o1) res = -res;
+                cpu.vLo[rd] = floatToBits(res);
+            } else {
+                const double a = bitsToDouble(cpu.vLo[rn]);
+                const double b = bitsToDouble(cpu.vLo[rm]);
+                const double c = bitsToDouble(cpu.vLo[ra]);
+                double res = o0 ? (c - a * b) : (c + a * b);
+                if (o1) res = -res;
+                cpu.vLo[rd] = doubleToBits(res);
+            }
+            cpu.vHi[rd] = 0ULL;
+            cpu.pc = nextPc;
+            return true;
+        }
     }
 
     // Never silently skip unknown instructions as NOP! Record exact PC + opcode and halt cleanly.
@@ -2214,6 +3013,7 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu) {
         lastError_ = buf;
     }
     DualLogger::instance().log(LogStream::UartKernel, std::string("[CPU0 HALT] ") + buf);
+    outFatalStop = true;
     return false;
 }
 

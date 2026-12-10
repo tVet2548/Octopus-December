@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace iosvm {
@@ -36,10 +37,10 @@ public:
     void reset(bool stubsEnabled, bool slirpWifiEnabled);
 
     /// Handles guest MMIO reads to PMGR (0x20E020000), PMU/GPIO (0x20E140000),
-    /// and the Paravirt Service Bridge (0x20F000000).
+    /// AMCC/KTRR/WDT SoC MMIO (0x200000000..0x280000000), and Paravirt Bridge (0x20F000000).
     uint64_t handleMmioRead(uint64_t paddr, uint8_t sizeBytes);
 
-    /// Handles guest MMIO writes to PMGR/PMU/Paravirt Bridge without stalling XNU.
+    /// Handles guest MMIO writes to PMGR/PMU/SoC MMIO/Paravirt Bridge without stalling XNU.
     bool handleMmioWrite(uint64_t paddr, uint64_t value, uint8_t sizeBytes);
 
     ParavirtStubSummary summary() const;
@@ -51,7 +52,8 @@ private:
     bool enabled_ = true;
     bool slirpWifiEnabled_ = true;
     uint64_t intercepts_ = 0;
-    uint32_t pmgrScratch_[64]{};
+    std::unordered_map<uint64_t, uint32_t> pmgrScratch_;
+    std::unordered_map<uint64_t, uint64_t> socMmioScratch_;
 };
 
 } // namespace iosvm

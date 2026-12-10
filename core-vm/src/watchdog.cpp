@@ -45,8 +45,11 @@ void VmWatchdog::start(AbortCallback onAbort,
 void VmWatchdog::stop() {
     running_.store(false);
     cv_.notify_all();
-    if (worker_.joinable()) {
-        worker_.join();
+    {
+        std::lock_guard<std::mutex> joinLock(joinMutex_);
+        if (worker_.joinable()) {
+            worker_.join();
+        }
     }
     std::lock_guard<std::mutex> lock(mutex_);
     if (state_ == WatchdogState::BootMonitoring ||

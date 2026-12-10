@@ -88,11 +88,24 @@ public:
     VmRuntimeStatus status() const;
 
 private:
+    struct InsnTraceEntry {
+        uint64_t pc = 0;
+        uint32_t insn = 0;
+        uint64_t esrEl1 = 0;
+        uint64_t farEl1 = 0;
+    };
+
+    static constexpr size_t kTraceRingCapacity = 50U;
+
     struct Arm64VcpuState {
         uint32_t cpuId = 0;
         std::array<uint64_t, 31> x{}; // x0..x30 (x29=FP, x30=LR)
-        uint64_t sp = 0;
-        uint64_t spEl0 = 0;
+        std::array<uint64_t, 32> vLo{}; // SIMD/FP V0..V31 bits [63:0]
+        std::array<uint64_t, 32> vHi{}; // SIMD/FP V0..V31 bits [127:64]
+        uint32_t fpcr = 0;
+        uint32_t fpsr = 0;
+        uint64_t sp = 0;    // SP_EL1
+        uint64_t spEl0 = 0; // SP_EL0
         uint64_t pc = 0;
         uint32_t nzcv = 0; // bit 31=N, 30=Z, 29=C, 28=V
         uint32_t daif = 0x3C0U;
@@ -104,17 +117,35 @@ private:
         uint64_t ttbr1El1 = 0;
         uint64_t tcrEl1 = 0;
         uint64_t mairEl1 = 0;
+        uint64_t amairEl1 = 0;
         uint64_t sctlrEl1 = 0;
+        uint64_t actlrEl1 = 0;
         uint64_t cpacrEl1 = 0x300000ULL;
         uint64_t vbarEl1 = 0;
         uint64_t elrEl1 = 0;
         uint64_t spsrEl1 = 0;
         uint64_t esrEl1 = 0;
         uint64_t farEl1 = 0;
+        uint64_t parEl1 = 0;
+        uint64_t afsr0El1 = 0;
+        uint64_t afsr1El1 = 0;
+        uint64_t csselrEl1 = 0;
         uint64_t cntkctlEl1 = 0;
+        uint64_t cntpCtlEl0 = 0;
+        uint64_t cntpCvalEl0 = 0;
+        uint64_t cntvCtlEl0 = 0;
+        uint64_t cntvCvalEl0 = 0;
+        uint64_t pmcrEl0 = 0;
+        uint64_t pmcntenEl0 = 0;
         uint64_t contextidrEl1 = 0;
+        std::array<uint64_t, 64> implDefKeys{};
+        std::array<uint64_t, 64> implDefVals{};
+        uint32_t implDefCount = 0;
+        std::array<InsnTraceEntry, kTraceRingCapacity> traceRing{};
+        uint64_t traceWriteSeq = 0;
         bool exclusiveValid = false;
         uint64_t exclusiveAddr = 0;
+        bool wfiWaiting = false;
         bool halted = false;
     };
 
@@ -139,16 +170,21 @@ private:
 
     void runCpuLoop(uint32_t cpuIdx);
     void runNetworkPollLoop();
-    bool stepInstruction(Arm64VcpuState& cpu);
+    bool stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop);
+    void recordTraceEntry(Arm64VcpuState& cpu, uint64_t pc, uint32_t insn);
+    void dumpLastTraceToLogger(const char* reasonTag, const Arm64VcpuState& cpu);
 
     uint64_t readPhysical(uint64_t addr, uint8_t sizeBytes, const Arm64VcpuState* cpu = nullptr);
     void writePhysical(uint64_t addr, uint64_t value, uint8_t sizeBytes, const Arm64VcpuState* cpu = nullptr);
+    void readPhysical128(uint64_t addr, uint64_t& outLo, uint64_t& outHi, const Arm64VcpuState* cpu = nullptr);
+    void writePhysical128(uint64_t addr, uint64_t lo, uint64_t hi, const Arm64VcpuState* cpu = nullptr);
     uint64_t translateGuestAddress(uint64_t addr, const Arm64VcpuState* cpu = nullptr) const;
-    bool walkPageTables(uint64_t va, uint64_t ttbr, bool is16kGranule, uint64_t& outPa) const;
+    bool walkPageTables(uint64_t va, uint64_t ttbr, uint64_t tsz, uint32_t tgCode, bool isHighVa, uint64_t& outPa) const;
 
     void handleUartWrite(uint64_t offset, uint32_t value);
     void flushUartChar(char ch);
     void raiseAicIrq(uint32_t irqNum);
+    bool hasPendingAicIrq() const;
     uint32_t popAicIrq();
     void markRamDirty(uint64_t offsetBytes, size_t lenBytes);
     uint64_t readNvmeMmio(uint64_t offset);
@@ -161,6 +197,9 @@ private:
     mutable std::mutex stateMutex_;
     mutable std::mutex fbMutex_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> fatalHaltTriggered_{false};
+    std::atomic<bool> traceDumpRequested_{false};
+    std::atomic<bool> traceDumped_{false};
     VmBootConfig config_{};
     LoadedXnuImage loadedKernel_{};
 
@@ -174,6 +213,7 @@ private:
     NvmeMmioRegs nvmeRegs_{};
     SlirpNicMmioRegs slirpNicRegs_{};
     Arm64VcpuState vcpu0Snapshot_{};
+    std::array<uint32_t, 8> uartRegs_{};
 
     AicState aic_{};
     std::string uartLineBuf_;

@@ -54,18 +54,20 @@ void ParavirtStubRegistry::reset(bool stubsEnabled, bool slirpWifiEnabled) {
     enabled_ = stubsEnabled;
     slirpWifiEnabled_ = slirpWifiEnabled;
     intercepts_ = 0;
-    for (uint32_t& slot : pmgrScratch_) {
-        slot = 0x00000F0FU; // Apple PMGR expected power state == target state (0xF == 0xF)
-    }
+    pmgrScratch_.clear();
+    socMmioScratch_.clear();
 }
 
 uint64_t ParavirtStubRegistry::handleMmioRead(uint64_t paddr, uint8_t sizeBytes) {
-    // 1. Apple T8010 PMGR Power & Clock Gate (0x20E020000)
+    // 1. Apple T8010 PMGR Power & Clock Gate (0x20E020000..0x20E0FFFFF)
     if (paddr >= kD10ApPmgrBase && paddr < kD10ApPmgrBase + kD10ApPmgrSize) {
         intercepts_++;
-        const uint64_t off = paddr - kD10ApPmgrBase;
-        const size_t idx = static_cast<size_t>((off >> 2) & 63U);
-        const uint32_t val = pmgrScratch_[idx] | 0x00000F0FU;
+        const uint64_t aligned = paddr & ~0x3ULL;
+        auto it = pmgrScratch_.find(aligned);
+        // Mirror requested power target nibble [3:0] into actual state [7:4] and ready bit 31
+        const uint32_t val = (it != pmgrScratch_.end())
+            ? it->second
+            : 0x00000F0FU;
         if (sizeBytes == 8) {
             return static_cast<uint64_t>(val) | (static_cast<uint64_t>(val) << 32);
         }
@@ -99,17 +101,37 @@ uint64_t ParavirtStubRegistry::handleMmioRead(uint64_t paddr, uint8_t sizeBytes)
         }
     }
 
+    // 4. Apple T8010 AMCC / MCC / KTRR (0x200000000..0x2007FFFFF) & WDT / General SoC MMIO
+    if (paddr >= kD10ApSocMmioBase && paddr < kD10ApSocMmioEnd) {
+        intercepts_++;
+        const uint64_t aligned = paddr & ~0x3ULL;
+        auto it = socMmioScratch_.find(aligned);
+        if (it != socMmioScratch_.end()) {
+            return it->second;
+        }
+        if (paddr >= kD10ApAmccBase && paddr < kD10ApAmccBase + kD10ApAmccSize) {
+            // Return unlocked/ready non-stalling AMCC defaults unless guest wrote explicit bounds/locks
+            const uint64_t off = paddr - kD10ApAmccBase;
+            if ((off & 0xFFFULL) == 0x680ULL || (off & 0xFFFULL) == 0x684ULL) {
+                return 0ULL; // RORGN_LOCK / KTRR unlocked
+            }
+            return 0ULL;
+        }
+        return 0ULL;
+    }
+
     return 0ULL;
 }
 
-bool ParavirtStubRegistry::handleMmioWrite(uint64_t paddr, uint64_t value, uint8_t /*sizeBytes*/) {
+bool ParavirtStubRegistry::handleMmioWrite(uint64_t paddr, uint64_t value, uint8_t sizeBytes) {
     if (paddr >= kD10ApPmgrBase && paddr < kD10ApPmgrBase + kD10ApPmgrSize) {
         intercepts_++;
-        const uint64_t off = paddr - kD10ApPmgrBase;
-        const size_t idx = static_cast<size_t>((off >> 2) & 63U);
+        const uint64_t aligned = paddr & ~0x3ULL;
         // Mirror requested power target nibble [3:0] immediately into actual state [7:4]
         const uint32_t target = static_cast<uint32_t>(value & 0xFU);
-        pmgrScratch_[idx] = static_cast<uint32_t>(value & ~0xF0U) | (target << 4) | 0x80000000U;
+        if (pmgrScratch_.size() < 4096U || pmgrScratch_.count(aligned) > 0) {
+            pmgrScratch_[aligned] = (static_cast<uint32_t>(value) & ~0xF0U) | (target << 4);
+        }
         return true;
     }
 
@@ -120,6 +142,15 @@ bool ParavirtStubRegistry::handleMmioWrite(uint64_t paddr, uint64_t value, uint8
 
     if (paddr >= kD10ApParavirtBase && paddr < kD10ApParavirtBase + kD10ApParavirtSize) {
         intercepts_++;
+        return true;
+    }
+
+    if (paddr >= kD10ApSocMmioBase && paddr < kD10ApSocMmioEnd) {
+        intercepts_++;
+        const uint64_t aligned = paddr & ~0x3ULL;
+        if (socMmioScratch_.size() < 4096U || socMmioScratch_.count(aligned) > 0) {
+            socMmioScratch_[aligned] = (sizeBytes == 8) ? value : (value & 0xFFFFFFFFULL);
+        }
         return true;
     }
 

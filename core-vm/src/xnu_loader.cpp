@@ -6,6 +6,11 @@
 #include "lzfse.h"
 #endif
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -25,6 +30,23 @@ constexpr uint32_t kCpuTypeArm64 = 0x0100000CU;
 constexpr uint32_t kLcUnixThread = 0x5U;
 constexpr uint32_t kLcSegment64 = 0x19U;
 constexpr uint32_t kLcMain = 0x80000028U;
+constexpr uint32_t kPrealignedMagic = 0x3141504BU; // "KPA1"
+constexpr uint32_t kPrealignedVersion = 1U;
+constexpr uint32_t kPrealignedHeaderBytes = 0x4000U; // 16 KiB host-page-aligned offset
+
+struct PrealignedKernelHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t headerBytes;
+    uint32_t segmentsMapped;
+    uint64_t kernelLoadOffset;
+    uint64_t imageSizeBytes;
+    uint64_t totalKernelSpan;
+    uint64_t minVirt;
+    uint64_t entryPcVirt;
+    uint64_t sourceFileBytes;
+};
+static_assert(sizeof(PrealignedKernelHeader) == 64, "PrealignedKernelHeader must remain 64 bytes");
 
 uint32_t readBe32(const uint8_t* p) {
     return (static_cast<uint32_t>(p[0]) << 24) |
@@ -224,7 +246,9 @@ struct DeviceTreeSummary {
     uint32_t cpu0Id = 0;
     std::string cpu0State;
     bool cpu0StatePatched = false;
+    uint64_t cpu0TimebaseHz = 0;
     uint32_t clearedExternalFlags = 0;
+    uint32_t patchedClockProps = 0;
 };
 
 bool looksLikeAsn1Container(const std::vector<uint8_t>& blob) {
@@ -280,6 +304,45 @@ void setDtPropValue(DtNode& node, const char* key, const std::vector<uint8_t>& v
     prop.rawLengthFlags = static_cast<uint32_t>(val.size() & 0x7FFFFFFFU);
     prop.value = val;
     node.props.push_back(std::move(prop));
+}
+
+uint64_t readDtUint(const DtProperty& prop) {
+    if (prop.value.size() >= 8U) {
+        return readLe64(prop.value.data());
+    }
+    if (prop.value.size() >= 4U) {
+        return readLe32(prop.value.data());
+    }
+    return 0ULL;
+}
+
+std::vector<uint8_t> encodeDtUintSized(uint64_t v, size_t widthBytes) {
+    const size_t n = (widthBytes >= 8U) ? 8U : 4U;
+    std::vector<uint8_t> out(n, 0U);
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = static_cast<uint8_t>((v >> (i * 8U)) & 0xFFU);
+    }
+    return out;
+}
+
+bool patchDtUintProp(DtNode& node, const char* key, uint64_t targetVal, bool onlyIfZero, bool createIfMissing) {
+    if (DtProperty* existing = findDtPropMut(node, key)) {
+        const uint64_t curVal = readDtUint(*existing);
+        const size_t width = (existing->value.size() >= 8U) ? 8U : 4U;
+        const bool needsWidthFix = (existing->value.size() < 4U);
+        const bool shouldUpdate = onlyIfZero ? (curVal == 0ULL) : (curVal != targetVal || needsWidthFix);
+        if (shouldUpdate) {
+            existing->value = encodeDtUintSized(targetVal, width);
+            existing->rawLengthFlags = static_cast<uint32_t>(existing->value.size() & 0x7FFFFFFFU);
+            return true;
+        }
+        return false;
+    }
+    if (createIfMissing) {
+        setDtPropValue(node, key, encodeDtUintSized(targetVal, 4U));
+        return true;
+    }
+    return false;
 }
 
 bool parseAppleDtNodeRec(const uint8_t* data, size_t len, size_t& pos, uint32_t depth, DtNode& outNode) {
@@ -408,13 +471,26 @@ DeviceTreeSummary inspectAndPrepareAppleDeviceTree(std::vector<uint8_t>& blob, b
         }
     }
 
-    // Locate `/cpus` node and inspect / normalize `cpu0` for XNU ml_parse_cpu_topology()
+    // Locate `/cpus` node and inspect / normalize `cpu0`..`cpuN` for XNU ml_parse_cpu_topology() + rtclock_init()
+    constexpr uint64_t kAppleA10ClockHz = 2340000000ULL; // 2.34 GHz Hurricane nominal
     for (auto& child : root.children) {
         const DtProperty* pName = findDtProp(child, "name");
         if (!pName || readDtCString(pName->value) != "cpus") {
             continue;
         }
         out.hasCpusNode = true;
+
+        if (prepareForBoot) {
+            if (patchDtUintProp(child, "timebase-frequency", kGuestCntFrqHz, true, false)) {
+                out.patchedClockProps++;
+                modified = true;
+            }
+            if (patchDtUintProp(child, "clock-frequency", kAppleA10ClockHz, true, false)) {
+                out.patchedClockProps++;
+                modified = true;
+            }
+        }
+
         DtNode* cpu0Ptr = nullptr;
         for (auto& cpuNode : child.children) {
             const DtProperty* cType = findDtProp(cpuNode, "device_type");
@@ -423,6 +499,17 @@ DeviceTreeSummary inspectAndPrepareAppleDeviceTree(std::vector<uint8_t>& blob, b
             const std::string cTypeStr = cType ? readDtCString(cType->value) : std::string();
             const bool isCpu = (cTypeStr == "cpu") || (cNameStr.rfind("cpu", 0) == 0);
             if (!isCpu) continue;
+
+            if (prepareForBoot) {
+                if (patchDtUintProp(cpuNode, "timebase-frequency", kGuestCntFrqHz, false, true)) {
+                    out.patchedClockProps++;
+                    modified = true;
+                }
+                if (patchDtUintProp(cpuNode, "clock-frequency", kAppleA10ClockHz, true, false)) {
+                    out.patchedClockProps++;
+                    modified = true;
+                }
+            }
 
             if (cpu0Ptr == nullptr || cNameStr == "cpu0") {
                 cpu0Ptr = &cpuNode;
@@ -446,6 +533,9 @@ DeviceTreeSummary inspectAndPrepareAppleDeviceTree(std::vector<uint8_t>& blob, b
             }
             if (const DtProperty* pState = findDtProp(*cpu0Ptr, "state")) {
                 out.cpu0State = readDtCString(pState->value);
+            }
+            if (const DtProperty* pTb = findDtProp(*cpu0Ptr, "timebase-frequency")) {
+                out.cpu0TimebaseHz = readDtUint(*pTb);
             }
 
             if (prepareForBoot) {
@@ -1094,6 +1184,56 @@ IosSandboxInspection processIosSandboxArtifacts(const std::string& sandboxRoot) 
                 const auto m = inspectArm64Macho(decoded);
                 if (m.validArm64) {
                     writeFileBytes(fwDir / "kernelcache.raw", decoded);
+                    // Also materialize 32 MiB-aligned flat physical kernel image for single-mmap boot
+                    const uint64_t totalSpan = (m.maxVirt > m.minVirt) ? (m.maxVirt - m.minVirt) : 0ULL;
+                    const uint64_t imageSize = (totalSpan + 0xFFFULL) & ~0xFFFULL;
+                    const uint64_t kLoadOff = 0x04000000ULL + (m.minVirt & 0x01FFFFFFULL);
+                    if (totalSpan > 0ULL && imageSize <= 128ULL * 1024ULL * 1024ULL) {
+                        std::vector<uint8_t> prealigned(
+                            static_cast<size_t>(kPrealignedHeaderBytes + imageSize), 0U);
+                        const uint32_t ncmds = readLe32(decoded.data() + 16);
+                        const uint32_t sizeofcmds = readLe32(decoded.data() + 20);
+                        size_t cOff = 32;
+                        uint32_t segsCopied = 0;
+                        for (uint32_t i = 0; i < ncmds && cOff + 8 <= 32ULL + sizeofcmds; ++i) {
+                            const uint32_t cmd = readLe32(decoded.data() + cOff);
+                            const uint32_t cmdsize = readLe32(decoded.data() + cOff + 4);
+                            if (cmdsize < 8 || cOff + cmdsize > 32ULL + sizeofcmds) break;
+                            if (cmd == kLcSegment64 && cmdsize >= 72) {
+                                const uint64_t vmaddr = readLe64(decoded.data() + cOff + 24);
+                                const uint64_t vmsize = readLe64(decoded.data() + cOff + 32);
+                                const uint64_t fileoff = readLe64(decoded.data() + cOff + 40);
+                                const uint64_t filesize = readLe64(decoded.data() + cOff + 48);
+                                if (vmsize > 0 && vmaddr >= m.minVirt && fileoff + filesize <= decoded.size()) {
+                                    const uint64_t dstRel = vmaddr - m.minVirt;
+                                    if (dstRel + vmsize <= imageSize) {
+                                        const size_t copyBytes = static_cast<size_t>(std::min(vmsize, filesize));
+                                        if (copyBytes > 0) {
+                                            std::memcpy(prealigned.data() + kPrealignedHeaderBytes + dstRel,
+                                                        decoded.data() + fileoff, copyBytes);
+                                        }
+                                        segsCopied++;
+                                    }
+                                }
+                            }
+                            cOff += cmdsize;
+                        }
+                        if (segsCopied > 0) {
+                            PrealignedKernelHeader hdr{};
+                            hdr.magic = kPrealignedMagic;
+                            hdr.version = kPrealignedVersion;
+                            hdr.headerBytes = kPrealignedHeaderBytes;
+                            hdr.segmentsMapped = segsCopied;
+                            hdr.kernelLoadOffset = kLoadOff;
+                            hdr.imageSizeBytes = imageSize;
+                            hdr.totalKernelSpan = totalSpan;
+                            hdr.minVirt = m.minVirt;
+                            hdr.entryPcVirt = m.entryVirt;
+                            hdr.sourceFileBytes = decoded.size();
+                            std::memcpy(prealigned.data(), &hdr, sizeof(hdr));
+                            writeFileBytes(fwDir / "kernel_prealigned.bin", prealigned);
+                        }
+                    }
                     DualLogger::instance().log(
                         LogStream::UartKernel,
                         "[PROCESS] Materialized firmware/kernelcache.raw (" + fmt +
@@ -1156,86 +1296,162 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
 
     const fs::path fwDir = fs::path(sandboxRoot) / "firmware";
     const fs::path kCand = findBestKernelCandidate(fwDir);
-    if (kCand.empty()) {
-        result.errorMessage = "Chưa có kernelcache trong ios11_sandbox/firmware/. Hãy nhập gói IPSW hoặc chạy 'Xử lý file iOS' trước khi boot.";
-        DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
-        return result;
-    }
+    const fs::path prealignedPath = fwDir / "kernel_prealigned.bin";
 
-    std::vector<uint8_t> rawInput;
-    if (!readFileBytes(kCand, rawInput)) {
-        result.errorMessage = "Không thể đọc tệp kernel: " + kCand.filename().string();
-        DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
-        return result;
-    }
-
-    std::vector<uint8_t> kernelBlob;
-    std::string decodeErr;
-    bool encrypted = false;
-    if (!decodeAnyPayloadBytes(rawInput, kernelBlob, result.sourceFormat, encrypted, decodeErr)) {
-        result.errorMessage = decodeErr;
-        DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
-        return result;
-    }
-    if (kCand.filename() == "kernelcache.raw") result.sourceFormat = "macho-raw";
-    else if (kCand.filename() == "kernelcache.d10ap.patched") result.sourceFormat = "macho-patched";
-
-    const MachoSummary macho = inspectArm64Macho(kernelBlob);
-    if (!macho.validArm64) {
-        result.errorMessage = "Kernelcache (" + kCand.filename().string() + ") không phải ARM64 Mach-O hợp lệ: " + macho.reason;
-        DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
-        return result;
-    }
-
-    const uint32_t ncmds = readLe32(kernelBlob.data() + 16);
-    const uint32_t sizeofcmds = readLe32(kernelBlob.data() + 20);
-    const uint64_t minVirt = macho.minVirt;
-    const uint64_t maxVirt = macho.maxVirt;
-    const uint64_t entryPcVirt = macho.entryVirt;
-
-    // XNU 16KB bootstrap page tables use 32 MiB (1<<25) L2 block descriptors and expect
-    // (virtBase - physBase) to be 32 MiB aligned, matching iBoot kernel_phys_base placement.
-    constexpr uint64_t kL2BlockAlignMask = 0x01FFFFFFULL;
-    const uint64_t kernelLoadOffset = 0x04000000ULL + (minVirt & kL2BlockAlignMask);
-    const uint64_t totalKernelSpan = maxVirt - minVirt;
-    if (kernelLoadOffset + totalKernelSpan + 0x200000ULL >= guestRamSize) {
-        result.errorMessage = "Kích thước kernel vượt giới hạn 1.5 GiB Guest RAM";
-        DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
-        return result;
-    }
-
-    // Map all LC_SEGMENT_64 regions and zero-fill BSS (vmsize > filesize)
-    size_t cmdOff = 32;
+    uint64_t minVirt = 0;
+    uint64_t entryPcVirt = 0;
+    uint64_t kernelLoadOffset = 0;
+    uint64_t totalKernelSpan = 0;
     uint32_t mapped = 0;
-    for (uint32_t i = 0; i < ncmds; ++i) {
-        if (cmdOff + 8 > 32ULL + sizeofcmds) break;
-        const uint32_t cmd = readLe32(kernelBlob.data() + cmdOff);
-        const uint32_t cmdsize = readLe32(kernelBlob.data() + cmdOff + 4);
-        if (cmdsize < 8 || cmdOff + cmdsize > 32ULL + sizeofcmds) break;
+    bool mappedViaPrealignedMmap = false;
 
-        if (cmd == kLcSegment64 && cmdsize >= 72) {
-            const uint64_t vmaddr = readLe64(kernelBlob.data() + cmdOff + 24);
-            const uint64_t vmsize = readLe64(kernelBlob.data() + cmdOff + 32);
-            const uint64_t fileoff = readLe64(kernelBlob.data() + cmdOff + 40);
-            const uint64_t filesize = readLe64(kernelBlob.data() + cmdOff + 48);
-            if (vmsize > 0 && vmaddr >= minVirt && fileoff + filesize <= kernelBlob.size()) {
-                const uint64_t dstOff = kernelLoadOffset + (vmaddr - minVirt);
-                if (dstOff + vmsize <= guestRamSize) {
-                    std::memset(guestRam + dstOff, 0, static_cast<size_t>(vmsize));
-                    const size_t copyBytes = static_cast<size_t>(std::min(vmsize, filesize));
-                    if (copyBytes > 0) {
-                        std::memcpy(guestRam + dstOff, kernelBlob.data() + fileoff, copyBytes);
+    // Fast path: if firmware/kernel_prealigned.bin exists and matches raw Mach-O size/freshness,
+    // map it directly into Guest RAM in a single contiguous mmap(MAP_PRIVATE | MAP_FIXED) call.
+    {
+        struct stat stPre{};
+        if (::stat(prealignedPath.c_str(), &stPre) == 0 &&
+            stPre.st_size > static_cast<off_t>(kPrealignedHeaderBytes)) {
+            const int fd = ::open(prealignedPath.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                PrealignedKernelHeader hdr{};
+                const ssize_t rd = ::pread(fd, &hdr, sizeof(hdr), 0);
+                bool validPre = (rd == static_cast<ssize_t>(sizeof(hdr))) &&
+                                (hdr.magic == kPrealignedMagic) &&
+                                (hdr.version == kPrealignedVersion) &&
+                                (hdr.headerBytes >= 4096U) &&
+                                ((hdr.headerBytes & 0xFFFU) == 0U) &&
+                                (hdr.segmentsMapped > 0U) &&
+                                (hdr.imageSizeBytes > 0U) &&
+                                ((hdr.kernelLoadOffset & 0xFFFULL) == 0ULL) &&
+                                (static_cast<uint64_t>(stPre.st_size) >= hdr.headerBytes + hdr.imageSizeBytes) &&
+                                (hdr.kernelLoadOffset + hdr.imageSizeBytes + 0x200000ULL < guestRamSize);
+
+                if (validPre && !kCand.empty()) {
+                    struct stat stRaw{};
+                    if (::stat(kCand.c_str(), &stRaw) == 0) {
+                        if (hdr.sourceFileBytes != 0ULL &&
+                            hdr.sourceFileBytes != static_cast<uint64_t>(stRaw.st_size)) {
+                            validPre = false;
+                        }
+                        if (stRaw.st_mtime > stPre.st_mtime) {
+                            validPre = false;
+                        }
                     }
-                    mapped++;
                 }
+
+                if (validPre) {
+                    void* resMap = ::mmap(guestRam + hdr.kernelLoadOffset,
+                                          static_cast<size_t>(hdr.imageSizeBytes),
+                                          PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_FIXED,
+                                          fd,
+                                          static_cast<off_t>(hdr.headerBytes));
+                    if (resMap != MAP_FAILED) {
+                        minVirt = hdr.minVirt;
+                        entryPcVirt = hdr.entryPcVirt;
+                        kernelLoadOffset = hdr.kernelLoadOffset;
+                        totalKernelSpan = std::max(hdr.totalKernelSpan, hdr.imageSizeBytes);
+                        mapped = hdr.segmentsMapped;
+                        result.sourceFormat = "prealigned-mmap";
+                        mappedViaPrealignedMmap = true;
+                        DualLogger::instance().log(
+                            LogStream::UartKernel,
+                            "[XNU_LOADER] Single contiguous mmap(MAP_FIXED) mapped firmware/kernel_prealigned.bin (" +
+                            std::to_string(hdr.imageSizeBytes) + " bytes @ offset 0x" +
+                            [&]() {
+                                char b[32];
+                                std::snprintf(b, sizeof(b), "%llx",
+                                              static_cast<unsigned long long>(hdr.kernelLoadOffset));
+                                return std::string(b);
+                            }() + ")");
+                    }
+                }
+                ::close(fd);
             }
         }
-        cmdOff += cmdsize;
     }
 
-    if (mapped == 0) {
-        result.errorMessage = "Không nạp được segment nào của kernelcache vào Guest RAM";
-        return result;
+    if (!mappedViaPrealignedMmap) {
+        if (kCand.empty()) {
+            result.errorMessage = "Chưa có kernelcache trong ios11_sandbox/firmware/. Hãy nhập gói IPSW hoặc chạy 'Xử lý file iOS' trước khi boot.";
+            DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
+            return result;
+        }
+
+        std::vector<uint8_t> rawInput;
+        if (!readFileBytes(kCand, rawInput)) {
+            result.errorMessage = "Không thể đọc tệp kernel: " + kCand.filename().string();
+            DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
+            return result;
+        }
+
+        std::vector<uint8_t> kernelBlob;
+        std::string decodeErr;
+        bool encrypted = false;
+        if (!decodeAnyPayloadBytes(rawInput, kernelBlob, result.sourceFormat, encrypted, decodeErr)) {
+            result.errorMessage = decodeErr;
+            DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
+            return result;
+        }
+        if (kCand.filename() == "kernelcache.raw") result.sourceFormat = "macho-raw";
+        else if (kCand.filename() == "kernelcache.d10ap.patched") result.sourceFormat = "macho-patched";
+
+        const MachoSummary macho = inspectArm64Macho(kernelBlob);
+        if (!macho.validArm64) {
+            result.errorMessage = "Kernelcache (" + kCand.filename().string() + ") không phải ARM64 Mach-O hợp lệ: " + macho.reason;
+            DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
+            return result;
+        }
+
+        const uint32_t ncmds = readLe32(kernelBlob.data() + 16);
+        const uint32_t sizeofcmds = readLe32(kernelBlob.data() + 20);
+        minVirt = macho.minVirt;
+        const uint64_t maxVirt = macho.maxVirt;
+        entryPcVirt = macho.entryVirt;
+
+        // XNU 16KB bootstrap page tables use 32 MiB (1<<25) L2 block descriptors and expect
+        // (virtBase - physBase) to be 32 MiB aligned, matching iBoot kernel_phys_base placement.
+        constexpr uint64_t kL2BlockAlignMask = 0x01FFFFFFULL;
+        kernelLoadOffset = 0x04000000ULL + (minVirt & kL2BlockAlignMask);
+        totalKernelSpan = maxVirt - minVirt;
+        if (kernelLoadOffset + totalKernelSpan + 0x200000ULL >= guestRamSize) {
+            result.errorMessage = "Kích thước kernel vượt giới hạn 1.5 GiB Guest RAM";
+            DualLogger::instance().log(LogStream::UartKernel, "[XNU_LOADER] LỖI: " + result.errorMessage);
+            return result;
+        }
+
+        // Map all LC_SEGMENT_64 regions and zero-fill BSS (vmsize > filesize)
+        size_t cmdOff = 32;
+        for (uint32_t i = 0; i < ncmds; ++i) {
+            if (cmdOff + 8 > 32ULL + sizeofcmds) break;
+            const uint32_t cmd = readLe32(kernelBlob.data() + cmdOff);
+            const uint32_t cmdsize = readLe32(kernelBlob.data() + cmdOff + 4);
+            if (cmdsize < 8 || cmdOff + cmdsize > 32ULL + sizeofcmds) break;
+
+            if (cmd == kLcSegment64 && cmdsize >= 72) {
+                const uint64_t vmaddr = readLe64(kernelBlob.data() + cmdOff + 24);
+                const uint64_t vmsize = readLe64(kernelBlob.data() + cmdOff + 32);
+                const uint64_t fileoff = readLe64(kernelBlob.data() + cmdOff + 40);
+                const uint64_t filesize = readLe64(kernelBlob.data() + cmdOff + 48);
+                if (vmsize > 0 && vmaddr >= minVirt && fileoff + filesize <= kernelBlob.size()) {
+                    const uint64_t dstOff = kernelLoadOffset + (vmaddr - minVirt);
+                    if (dstOff + vmsize <= guestRamSize) {
+                        std::memset(guestRam + dstOff, 0, static_cast<size_t>(vmsize));
+                        const size_t copyBytes = static_cast<size_t>(std::min(vmsize, filesize));
+                        if (copyBytes > 0) {
+                            std::memcpy(guestRam + dstOff, kernelBlob.data() + fileoff, copyBytes);
+                        }
+                        mapped++;
+                    }
+                }
+            }
+            cmdOff += cmdsize;
+        }
+
+        if (mapped == 0) {
+            result.errorMessage = "Không nạp được segment nào của kernelcache vào Guest RAM";
+            return result;
+        }
     }
 
     // Map real DeviceTree right after kernel image (inside [physBase .. topOfKernelData))
@@ -1267,6 +1483,8 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     result.bootCpuState = dtSum.cpu0State;
                     result.cpu0StatePatched = dtSum.cpu0StatePatched;
                     result.dtClearedExternalFlags = dtSum.clearedExternalFlags;
+                    result.bootCpuTimebaseHz = dtSum.cpu0TimebaseHz;
+                    result.dtPatchedClockProps = dtSum.patchedClockProps;
                 } else if (!dtSum.valid) {
                     DualLogger::instance().log(
                         LogStream::UartKernel,
@@ -1393,12 +1611,14 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                         const auto* cId = findDtProp(cn, "cpu-id");
                         const auto* cState = findDtProp(cn, "state");
                         const auto* cTb = findDtProp(cn, "timebase-frequency");
+                        const auto* cClk = findDtProp(cn, "clock-frequency");
                         const auto* cClus = findDtProp(cn, "cluster-id");
 
                         const uint64_t regVal = cReg ? (cReg->value.size() >= 8 ? readLe64(cReg->value.data())
                                                      : (cReg->value.size() >= 4 ? readLe32(cReg->value.data()) : 0ULL)) : 0ULL;
                         const uint32_t idVal = (cId && cId->value.size() >= 4) ? readLe32(cId->value.data()) : 0U;
-                        const uint32_t tbVal = (cTb && cTb->value.size() >= 4) ? readLe32(cTb->value.data()) : 0U;
+                        const uint64_t tbVal = cTb ? readDtUint(*cTb) : 0ULL;
+                        const uint64_t clkVal = cClk ? readDtUint(*cClk) : 0ULL;
                         const uint32_t clVal = (cClus && cClus->value.size() >= 4) ? readLe32(cClus->value.data()) : 0U;
 
                         oss << " [" << (cName ? readDtCString(cName->value) : ("child" + std::to_string(ci)))
@@ -1407,6 +1627,7 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                             << ",id=" << idVal
                             << ",state=" << (cState ? readDtCString(cState->value) : "-")
                             << ",tb=" << tbVal
+                            << ",clk=" << clkVal
                             << ",cluster=" << clVal << "]";
                     }
                     break;
@@ -1421,19 +1642,21 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
         }
     }
 
-    char dtLogBuf[256];
+    char dtLogBuf[320];
     if (result.hasDeviceTree) {
         std::snprintf(dtLogBuf, sizeof(dtLogBuf),
-                      "DT=%s VA=0x%llx PA=0x%llx len=%u extFlagsCleared=%u cpus=%u cpu0=%s reg=0x%llx id=%u state=\"%s\"%s",
+                      "DT=%s VA=0x%llx PA=0x%llx len=%u extFlagsCleared=%u clockPropsPatched=%u cpus=%u cpu0=%s reg=0x%llx id=%u tb=%llu state=\"%s\"%s",
                       result.deviceTreeModel.c_str(),
                       static_cast<unsigned long long>(argsReadBack.deviceTreeP),
                       static_cast<unsigned long long>(dtPhys),
                       argsReadBack.deviceTreeLength,
                       result.dtClearedExternalFlags,
+                      result.dtPatchedClockProps,
                       result.cpuNodeCount,
                       result.hasCpu0Node ? "OK" : "MISSING",
                       static_cast<unsigned long long>(result.bootCpuReg),
                       result.bootCpuId,
+                      static_cast<unsigned long long>(result.bootCpuTimebaseHz),
                       result.bootCpuState.c_str(),
                       result.cpu0StatePatched ? "(patched->running)" : "");
     } else {

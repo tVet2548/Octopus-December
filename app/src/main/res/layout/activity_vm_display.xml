@@ -10,12 +10,12 @@
         android:id="@+id/vmSurfaceView"
         android:layout_width="0dp"
         android:layout_height="0dp"
-        app:layout_constraintBottom_toTopOf="@id/bottomBezelToolbar"
+        app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
-    <!-- Screen Blackout Overlay (Emulated Power Lock Off State; keeps Bubble accessible above) -->
+    <!-- Screen Blackout Overlay (Emulated Power Lock Off State) -->
     <FrameLayout
         android:id="@+id/screenBlackoutOverlay"
         android:layout_width="0dp"
@@ -24,41 +24,17 @@
         android:clickable="true"
         android:focusable="true"
         android:visibility="gone"
-        app:layout_constraintBottom_toTopOf="@id/bottomBezelToolbar"
+        app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent">
+        app:layout_constraintTop_toTopOf="parent" />
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center"
-            android:fontFamily="monospace"
-            android:gravity="center"
-            android:padding="16dp"
-            android:text="Màn hình iOS đang tắt (Power Sleep)\nMở Bubble cạnh trái → Nguồn để bật lại"
-            android:textColor="#66CBD5E1"
-            android:textSize="11sp" />
-    </FrameLayout>
-
-    <!-- Real VM Execution Diagnostics Banner (hidden as soon as guest writes real pixels to 0x850000000) -->
+    <!-- Diagnostics banner stays hidden (all logs go silently to ios11_sandbox/logs/uart_kernel.log) -->
     <TextView
         android:id="@+id/tvVmDiagnosticsBanner"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginStart="14dp"
-        android:layout_marginTop="10dp"
-        android:layout_marginEnd="14dp"
-        android:background="@drawable/bg_game_turbo_glass"
-        android:elevation="6dp"
-        android:fontFamily="monospace"
-        android:paddingStart="10dp"
-        android:paddingTop="6dp"
-        android:paddingEnd="10dp"
-        android:paddingBottom="6dp"
-        android:text="Guest Linear FB 0x850000000 · Chờ nhân XNU thật xuất pixel"
-        android:textColor="#93C5FD"
-        android:textSize="10sp"
+        android:visibility="gone"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
@@ -172,7 +148,7 @@
             android:textSize="10sp" />
     </LinearLayout>
 
-    <!-- MIUI Game Turbo Floating Bubble (Zero SYSTEM_ALERT_WINDOW needed on Android 9) -->
+    <!-- MIUI Game Turbo Floating Bubble (hidden by default; toolbar opens via left-edge swipe or Edge Sense) -->
     <TextView
         android:id="@+id/gameTurboHandle"
         android:layout_width="38dp"
@@ -186,6 +162,7 @@
         android:textColor="#93C5FD"
         android:textSize="11sp"
         android:textStyle="bold"
+        android:visibility="gone"
         app:layout_constraintBottom_toTopOf="@id/bottomBezelToolbar"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent"
@@ -505,16 +482,18 @@
         </LinearLayout>
     </ScrollView>
 
-    <!-- Bottom Bezel Quick Toolbar (anchored outside 750x1334 guest area) -->
+    <!-- Bottom Bezel Quick Toolbar (hidden by default; revealed with floating toolbar on left-edge swipe / Edge Sense) -->
     <LinearLayout
         android:id="@+id/bottomBezelToolbar"
         android:layout_width="0dp"
         android:layout_height="64dp"
         android:background="@color/vm_bezel_bar"
+        android:elevation="12dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="12dp"
         android:paddingEnd="12dp"
+        android:visibility="gone"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent">

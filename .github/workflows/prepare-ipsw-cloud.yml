@@ -83,6 +83,7 @@ jobs:
           rm -f "$IPSW_FILE"
 
           test -f ios11_sandbox/firmware/kernelcache.raw
+          test -f ios11_sandbox/firmware/kernel_prealigned.bin
           test -f ios11_sandbox/firmware/devicetree.raw
           test -f ios11_sandbox/firmware/devicetree.d10ap.raw
           test -f ios11_sandbox/ios11_rootfs.img

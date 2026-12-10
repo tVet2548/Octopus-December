@@ -46,6 +46,8 @@ TARGET_PRODUCT_TYPE = "iPhone9,1"
 TARGET_BOARD_CONFIG = "D10AP"
 TARGET_BUILD_VERSION = "15G77"
 TARGET_IOS_VERSION = "11.4.1"
+APPLE_A10_TIMEBASE_HZ = 24_000_000
+APPLE_A10_CLOCK_HZ = 2_340_000_000
 
 PARAVIRT_OVERRIDE_TARGETS = [
     "/usr/libexec/awdd",
@@ -490,6 +492,128 @@ def _serialize_adt_node(props: List[Tuple[str, bytes]], children: List[bytes]) -
     return bytes(buf)
 
 
+def _parse_adt_node_ordered(blob: bytes, pos: int, depth: int = 0) -> Tuple[Dict[str, Any], int]:
+    if depth > 32 or pos + 8 > len(blob):
+        raise ValueError("Truncated Apple DeviceTree node header")
+    n_props, n_children = struct.unpack_from("<II", blob, pos)
+    pos += 8
+    if (depth == 0 and n_props == 0) or n_props > 512 or n_children > 512:
+        raise ValueError(f"Invalid Apple DeviceTree node header (props={n_props}, children={n_children})")
+
+    props: List[Tuple[str, bytes]] = []
+    for _ in range(n_props):
+        if pos + 36 > len(blob):
+            raise ValueError("Truncated DeviceTree property header")
+        raw_name = blob[pos : pos + 32]
+        prop_name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="strict")
+        if not prop_name or any(ord(c) < 0x20 or ord(c) >= 0x7F for c in prop_name):
+            raise ValueError("Non-ASCII DeviceTree property name")
+        prop_len = struct.unpack_from("<I", blob, pos + 32)[0] & 0x7FFFFFFF
+        pos += 36
+        padded_len = (prop_len + 3) & ~3
+        if pos + padded_len > len(blob):
+            raise ValueError(f"Truncated DeviceTree property value for '{prop_name}'")
+        props.append((prop_name, blob[pos : pos + prop_len]))
+        pos += padded_len
+
+    children: List[Dict[str, Any]] = []
+    for _ in range(n_children):
+        child_node, pos = _parse_adt_node_ordered(blob, pos, depth + 1)
+        children.append(child_node)
+
+    return {"props": props, "children": children}, pos
+
+
+def _serialize_adt_tree_ordered(node: Dict[str, Any]) -> bytes:
+    child_blobs = [_serialize_adt_tree_ordered(ch) for ch in node["children"]]
+    return _serialize_adt_node(node["props"], child_blobs)
+
+
+def _decode_dt_uint(val: bytes) -> int:
+    if len(val) >= 8:
+        return struct.unpack_from("<Q", val, 0)[0]
+    if len(val) >= 4:
+        return struct.unpack_from("<I", val, 0)[0]
+    return 0
+
+
+def _encode_dt_uint_matching_len(value: int, orig_len: int) -> bytes:
+    if orig_len >= 8:
+        return struct.pack("<Q", value)
+    return struct.pack("<I", value & 0xFFFFFFFF)
+
+
+def _patch_dt_uint_prop(
+    props: List[Tuple[str, bytes]],
+    key: str,
+    target_val: int,
+    only_if_zero: bool,
+    create_if_missing: bool,
+) -> bool:
+    for idx, (k, v) in enumerate(props):
+        if k == key:
+            cur_val = _decode_dt_uint(v)
+            needs_width_fix = len(v) < 4
+            should_update = (cur_val == 0) if only_if_zero else (cur_val != target_val or needs_width_fix)
+            if should_update:
+                width = 8 if len(v) >= 8 else 4
+                props[idx] = (k, _encode_dt_uint_matching_len(target_val, width))
+                return True
+            return False
+    if create_if_missing:
+        props.append((key, struct.pack("<I", target_val & 0xFFFFFFFF)))
+        return True
+    return False
+
+
+def patch_apple_devicetree_clocks(
+    blob: bytes,
+    timebase_hz: int = APPLE_A10_TIMEBASE_HZ,
+    fallback_clock_hz: int = APPLE_A10_CLOCK_HZ,
+) -> Tuple[bytes, int]:
+    """
+    Patches `/cpus` and `/cpus/cpu*` DeviceTree `timebase-frequency` to 24,000,000 Hz
+    (preserving 32-bit/64-bit property length) and non-zero `clock-frequency` if zero.
+    """
+    root, _ = _parse_adt_node_ordered(blob, 0, 0)
+    patched_count = 0
+
+    for child in root["children"]:
+        c_name = ""
+        for k, v in child["props"]:
+            if k == "name":
+                c_name = v.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                break
+        if c_name != "cpus":
+            continue
+
+        if _patch_dt_uint_prop(child["props"], "timebase-frequency", timebase_hz, only_if_zero=True, create_if_missing=False):
+            patched_count += 1
+        if _patch_dt_uint_prop(child["props"], "clock-frequency", fallback_clock_hz, only_if_zero=True, create_if_missing=False):
+            patched_count += 1
+
+        for cpu_node in child["children"]:
+            n_str = ""
+            t_str = ""
+            for k, v in cpu_node["props"]:
+                if k == "name":
+                    n_str = v.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                elif k == "device_type":
+                    t_str = v.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            if not (t_str == "cpu" or n_str.startswith("cpu")):
+                continue
+
+            if _patch_dt_uint_prop(cpu_node["props"], "timebase-frequency", timebase_hz, only_if_zero=False, create_if_missing=True):
+                patched_count += 1
+            if _patch_dt_uint_prop(cpu_node["props"], "clock-frequency", fallback_clock_hz, only_if_zero=True, create_if_missing=False):
+                patched_count += 1
+        break
+
+    if patched_count == 0:
+        return blob, 0
+    return _serialize_adt_tree_ordered(root), patched_count
+
+
 def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
     """
     Recursively parses an Apple DeviceTree (`n_properties`, `n_children`, followed by
@@ -519,6 +643,9 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
     cpu0_reg: Optional[int] = None
     cpu0_id: Optional[int] = None
     cpu0_state = ""
+    cpu0_timebase_hz = 0
+    cpu0_clock_hz = 0
+    cpus_timebase_hz: List[int] = []
 
     for child in root["children"]:
         cname = child["props"].get("name", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
@@ -530,6 +657,9 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
             t_str = cprops.get("device_type", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
             if t_str == "cpu" or n_str.startswith("cpu"):
                 cpus_count += 1
+                tb_val = _decode_dt_uint(cprops.get("timebase-frequency", b""))
+                clk_val = _decode_dt_uint(cprops.get("clock-frequency", b""))
+                cpus_timebase_hz.append(tb_val)
                 if not cpu0_found or n_str == "cpu0":
                     cpu0_found = True
                     reg_b = cprops.get("reg", b"")
@@ -541,6 +671,8 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
                     if len(id_b) >= 4:
                         cpu0_id = struct.unpack_from("<I", id_b, 0)[0]
                     cpu0_state = cprops.get("state", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                    cpu0_timebase_hz = tb_val
+                    cpu0_clock_hz = clk_val
         break
 
     return {
@@ -553,6 +685,9 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
         "cpu0_reg": cpu0_reg,
         "cpu0_id": cpu0_id,
         "cpu0_state": cpu0_state,
+        "cpu0_timebase_hz": cpu0_timebase_hz,
+        "cpu0_clock_hz": cpu0_clock_hz,
+        "cpus_timebase_hz": cpus_timebase_hz,
     }
 
 
@@ -709,6 +844,83 @@ def patch_kernelcache_ktrr_amfi(kernel_bytes: bytes) -> Tuple[bytes, Dict[str, o
         "anchors_found": anchors_found,
     }
     return bytes(patched), report
+
+
+def build_prealigned_kernel_image(kernel_bytes: bytes) -> Tuple[bytes, Dict[str, Any]]:
+    """
+    Pre-flattens an ARM64 Mach-O kernelcache into a 32 MiB-aligned flat physical image
+    (`firmware/kernel_prealigned.bin`) with a 16 KiB page-aligned header (`KPA1`) so Android 9
+    can map the entire XNU kernel in a single contiguous `mmap(MAP_PRIVATE | MAP_FIXED)` call.
+    """
+    macho = inspect_macho_arm64(kernel_bytes)
+    if not macho.valid_arm64_macho:
+        raise ValueError(f"Cannot prealign invalid ARM64 Mach-O: {macho.error}")
+
+    header_bytes = 0x4000  # 16 KiB page-aligned file offset for mmap()
+    l2_block_align_mask = 0x01FFFFFF
+    kernel_load_offset = 0x04000000 + (macho.min_virt & l2_block_align_mask)
+    total_kernel_span = macho.max_virt - macho.min_virt
+    image_size_bytes = (total_kernel_span + 0xFFF) & ~0xFFF
+
+    buf = bytearray(header_bytes + image_size_bytes)
+    ncmds, sizeofcmds = struct.unpack_from("<II", kernel_bytes, 16)
+    off = 32
+    cmd_end = 32 + sizeofcmds
+    segments_mapped = 0
+
+    for _ in range(ncmds):
+        if off + 8 > cmd_end:
+            break
+        cmd, cmdsize = struct.unpack_from("<II", kernel_bytes, off)
+        if cmdsize < 8 or off + cmdsize > cmd_end:
+            break
+        if cmd == LC_SEGMENT_64 and cmdsize >= 72:
+            _segname, vmaddr, vmsize, fileoff, filesize = struct.unpack_from(
+                "<16sQQQQ", kernel_bytes, off + 8
+            )
+            if vmsize > 0 and vmaddr >= macho.min_virt and fileoff + filesize <= len(kernel_bytes):
+                dst_rel = vmaddr - macho.min_virt
+                if dst_rel + vmsize <= image_size_bytes:
+                    copy_bytes = min(vmsize, filesize)
+                    if copy_bytes > 0:
+                        buf[header_bytes + dst_rel : header_bytes + dst_rel + copy_bytes] = kernel_bytes[
+                            fileoff : fileoff + copy_bytes
+                        ]
+                    segments_mapped += 1
+        off += cmdsize
+
+    if segments_mapped == 0:
+        raise ValueError("No LC_SEGMENT_64 regions mapped into kernel_prealigned.bin")
+
+    # Pack PrealignedKernelHeader (64 bytes, matches C++ xnu_loader.cpp layout)
+    struct.pack_into(
+        "<IIIIQQQQQQ",
+        buf,
+        0,
+        0x3141504B,  # "KPA1"
+        1,
+        header_bytes,
+        segments_mapped,
+        kernel_load_offset,
+        image_size_bytes,
+        total_kernel_span,
+        macho.min_virt,
+        macho.entry_pc_virt,
+        len(kernel_bytes),
+    )
+
+    meta = {
+        "file": "firmware/kernel_prealigned.bin",
+        "header_bytes": header_bytes,
+        "kernel_load_offset": hex(kernel_load_offset),
+        "image_size_bytes": image_size_bytes,
+        "total_kernel_span": total_kernel_span,
+        "segments_mapped": segments_mapped,
+        "min_virt": hex(macho.min_virt),
+        "entry_pc_virt": hex(macho.entry_pc_virt),
+        "total_file_bytes": len(buf),
+    }
+    return bytes(buf), meta
 
 
 def locate_d10ap_paths(manifest: dict) -> Dict[str, str]:
@@ -933,13 +1145,17 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
         patched_kernel, patch_report = patch_kernelcache_ktrr_amfi(decompressed_kernel)
         (firmware_dir / "kernelcache.d10ap.im4p.payload").write_bytes(kernel_im4p.payload)
         (firmware_dir / "kernelcache.raw").write_bytes(patched_kernel)
+        prealigned_kernel, prealigned_meta = build_prealigned_kernel_image(patched_kernel)
+        (firmware_dir / "kernel_prealigned.bin").write_bytes(prealigned_kernel)
 
         dt_raw = zf.read(paths["devicetree"])
         dt_im4p = parse_im4p_or_img4(dt_raw)
         dt_payload, dt_format = decompress_im4p_payload(dt_im4p, require_decompression=True)
         dt_payload, dt_cleared_ext = normalize_apple_devicetree_flags(dt_payload)
+        dt_payload, dt_patched_clocks = patch_apple_devicetree_clocks(dt_payload)
         dt_info = parse_apple_devicetree(dt_payload)
         dt_info["cleared_external_flags"] = dt_cleared_ext
+        dt_info["patched_clock_props"] = dt_patched_clocks
         (firmware_dir / "devicetree.d10ap.raw").write_bytes(dt_payload)
         (firmware_dir / "devicetree.raw").write_bytes(dt_payload)
 
@@ -1012,6 +1228,7 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
             "entry_pc_virt": hex(macho_info.entry_pc_virt),
         },
         "kernel_patch_report": patch_report,
+        "kernel_prealigned": prealigned_meta,
         "devicetree_format": dt_format,
         "devicetree_verification": dt_info,
         "ramdisk_file": ramdisk_extracted,
@@ -1118,6 +1335,16 @@ def run_self_test() -> None:
         result = prepare_sandbox_from_ipsw(fake_ipsw, sandbox_out)
         assert result["kernel_macho_verification"]["valid_arm64_macho"] is True
         assert result["kernel_patch_report"]["patch_count"] == 1
+        pre_path = sandbox_out / "firmware" / "kernel_prealigned.bin"
+        assert pre_path.exists()
+        pre_bytes = pre_path.read_bytes()
+        magic, ver, hdr_bytes, segs, load_off, img_sz, span, min_va, entry_va, src_sz = struct.unpack_from(
+            "<IIIIQQQQQQ", pre_bytes, 0
+        )
+        assert magic == 0x3141504B and ver == 1 and hdr_bytes == 0x4000 and segs >= 1
+        assert (min_va - (0x800000000 + load_off)) & 0x01FFFFFF == 0
+        assert len(pre_bytes) == hdr_bytes + img_sz
+        assert src_sz == result["kernel_raw_size_bytes"]
         assert result["devicetree_verification"]["valid"] is True
         assert result["devicetree_verification"]["cleared_external_flags"] == 1
         out_dt_bytes = (sandbox_out / "firmware" / "devicetree.d10ap.raw").read_bytes()
@@ -1127,6 +1354,47 @@ def run_self_test() -> None:
         assert result["devicetree_verification"]["cpu0_found"] is True
         assert result["devicetree_verification"]["cpu0_reg"] == 0
         assert result["devicetree_verification"]["cpu0_state"] == "running"
+        assert result["devicetree_verification"]["cpu0_timebase_hz"] == APPLE_A10_TIMEBASE_HZ
+
+        # Verify patching on multi-CPU DT with zero timebase-frequency (32-bit & 64-bit) & zero clock-frequency
+        cpu0_zero = _serialize_adt_node(
+            [
+                ("name", b"cpu0\x00"),
+                ("device_type", b"cpu\x00"),
+                ("reg", struct.pack("<I", 0)),
+                ("state", b"running\x00"),
+                ("timebase-frequency", struct.pack("<I", 0)),
+                ("clock-frequency", struct.pack("<I", 0)),
+            ],
+            [],
+        )
+        cpu1_zero64 = _serialize_adt_node(
+            [
+                ("name", b"cpu1\x00"),
+                ("device_type", b"cpu\x00"),
+                ("reg", struct.pack("<I", 1)),
+                ("state", b"waiting\x00"),
+                ("timebase-frequency", struct.pack("<Q", 0)),
+                ("clock-frequency", struct.pack("<Q", 0)),
+            ],
+            [],
+        )
+        zero_dt = _serialize_adt_node(
+            [("name", b"device-tree\x00"), ("model", b"iPhone9,1\x00")],
+            [_serialize_adt_node([("name", b"cpus\x00")], [cpu0_zero, cpu1_zero64])],
+        )
+        patched_zero_dt, patched_cnt = patch_apple_devicetree_clocks(zero_dt)
+        assert patched_cnt == 4
+        parsed_zero_dt = parse_apple_devicetree(patched_zero_dt)
+        assert parsed_zero_dt["cpu0_timebase_hz"] == APPLE_A10_TIMEBASE_HZ
+        assert parsed_zero_dt["cpu0_clock_hz"] == APPLE_A10_CLOCK_HZ
+        assert parsed_zero_dt["cpus_timebase_hz"] == [APPLE_A10_TIMEBASE_HZ, APPLE_A10_TIMEBASE_HZ]
+        # Verify 64-bit property length preserved on cpu1
+        ordered_root, _ = _parse_adt_node_ordered(patched_zero_dt, 0, 0)
+        cpu1_props = dict(ordered_root["children"][0]["children"][1]["props"])
+        assert len(cpu1_props["timebase-frequency"]) == 8
+        assert len(cpu1_props["clock-frequency"]) == 8
+
         assert result["rootfs_is_raw_block_device"] is True
         assert result["rootfs_image_format"] == "raw-gpt-disk"
         assert result["setup_wizard_skipped"] is True
@@ -1136,6 +1404,7 @@ def run_self_test() -> None:
             "patch_count": result["kernel_patch_report"]["patch_count"],
             "devicetree_model": result["devicetree_verification"]["metadata"]["model"],
             "cpu0_reg": result["devicetree_verification"]["cpu0_reg"],
+            "cpu0_timebase_hz": result["devicetree_verification"]["cpu0_timebase_hz"],
             "rootfs_format": result["rootfs_image_format"],
         }))
 

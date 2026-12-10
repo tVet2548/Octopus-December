@@ -14,8 +14,10 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.View
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.iosvm.u11plus.databinding.ActivityVmDisplayBinding
@@ -53,7 +55,6 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
     @Volatile private var measuredFps = 60
     @Volatile private var cacheHitLabel = "Cache:..."
     @Volatile private var fbStageLabel = "FB:Chờ"
-    @Volatile private var diagnosticsText = "Guest Linear FB 0x850000000 · Chờ nhân XNU thật xuất pixel"
     @Volatile private var guestOwnsFb = false
     @Volatile private var isDisplayAsleep = false
     @Volatile private var guestVolumePercent = 65
@@ -98,8 +99,10 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         binding = ActivityVmDisplayBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        applyImmersiveFullscreen()
 
         if (!NativeVmBridge.isNativeLoaded) {
             Toast.makeText(
@@ -114,10 +117,19 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
         settingsStore = VmSettingsStore(this)
         val baseDir = getExternalFilesDir(null) ?: filesDir
         sandboxRoot = File(baseDir, "ios11_sandbox").apply { mkdirs() }
+        // Ensure DualLogger writes early-boot, UART, trap, and runtime logs silently to uart_kernel.log
+        NativeVmBridge.nativeInitSandbox(sandboxRoot.absolutePath)
         val prefs = settingsStore.load()
         vsyncEnabled = prefs.vsyncEnabled
         reduceShaderLoad = prefs.reduceShaderLoad
         edgeSenseHomeEnabled = prefs.edgeSenseHomeEnabled
+
+        // Keep all toolbars, handles, and debug banners hidden by default
+        binding.tvVmDiagnosticsBanner.visibility = View.GONE
+        binding.gameTurboHandle.visibility = View.GONE
+        binding.gameTurboDrawer.visibility = View.GONE
+        binding.bottomBezelToolbar.visibility = View.GONE
+        binding.miniConsoleOverlay.visibility = View.GONE
 
         glThread = HandlerThread("Metal2GlesRender").apply { start() }
         glHandler = Handler(glThread.looper)
@@ -125,7 +137,51 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
         updateVsyncButtonUi()
         binding.vmSurfaceView.holder.addCallback(this)
 
+        val density = resources.displayMetrics.density
+        val leftEdgeThresholdPx = 36f * density
+        val swipeOpenThresholdPx = 28f * density
+        var trackingLeftEdgeSwipe = false
+        var leftEdgeDownX = 0f
+        var leftEdgeDownY = 0f
+        var leftEdgeOpenedThisGesture = false
+
         binding.vmSurfaceView.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    leftEdgeOpenedThisGesture = false
+                    trackingLeftEdgeSwipe = (event.pointerCount == 1 && event.x <= leftEdgeThresholdPx)
+                    leftEdgeDownX = event.x
+                    leftEdgeDownY = event.y
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (trackingLeftEdgeSwipe && !leftEdgeOpenedThisGesture && event.pointerCount == 1) {
+                        val dx = event.x - leftEdgeDownX
+                        val dy = kotlin.math.abs(event.y - leftEdgeDownY)
+                        if (dx > swipeOpenThresholdPx && dx > dy * 1.2f) {
+                            leftEdgeOpenedThisGesture = true;
+                            val cancelEv = MotionEvent.obtain(event)
+                            cancelEv.action = MotionEvent.ACTION_CANCEL
+                            touchMapper.processMotionEvent(cancelEv, view.width, view.height, 0)
+                            cancelEv.recycle()
+                            openFloatingControlToolbar()
+                            return@setOnTouchListener true
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val consumedBySwipe = leftEdgeOpenedThisGesture
+                    trackingLeftEdgeSwipe = false
+                    leftEdgeOpenedThisGesture = false
+                    if (consumedBySwipe) {
+                        return@setOnTouchListener true
+                    }
+                }
+            }
+
+            if (leftEdgeOpenedThisGesture) {
+                return@setOnTouchListener true
+            }
+
             if (view.width > 0 && view.height > 0) {
                 val samples = touchMapper.processMotionEvent(
                     event = event,
@@ -185,34 +241,26 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
             finish()
         }
 
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (isFloatingControlToolbarVisible()) {
+                    closeFloatingControlToolbar()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+
         setupGameTurboSidebar()
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupGameTurboSidebar() {
-        var dragStartX = 0f
-        binding.gameTurboHandle.setOnTouchListener { _, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    dragStartX = ev.rawX
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (ev.rawX - dragStartX > 24f) {
-                        openGameTurboDrawer()
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    openGameTurboDrawer()
-                    true
-                }
-                else -> false
-            }
-        }
+        binding.gameTurboHandle.visibility = View.GONE
 
         binding.btnCloseGameTurbo.setOnClickListener {
-            closeGameTurboDrawer()
+            closeFloatingControlToolbar()
         }
 
         binding.swGtMiniLog.setOnCheckedChangeListener { _, checked ->
@@ -368,14 +416,30 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
         binding.btnMiniExportZip.setOnClickListener { exportLogsAction() }
     }
 
-    private fun openGameTurboDrawer() {
+    private fun isFloatingControlToolbarVisible(): Boolean {
+        return binding.gameTurboDrawer.visibility == View.VISIBLE ||
+            binding.bottomBezelToolbar.visibility == View.VISIBLE
+    }
+
+    private fun openFloatingControlToolbar() {
+        binding.gameTurboHandle.visibility = View.GONE
         binding.gameTurboDrawer.visibility = View.VISIBLE
+        binding.bottomBezelToolbar.visibility = View.VISIBLE
+        updateHudText()
+    }
+
+    private fun closeFloatingControlToolbar() {
+        binding.gameTurboDrawer.visibility = View.GONE
+        binding.bottomBezelToolbar.visibility = View.GONE
         binding.gameTurboHandle.visibility = View.GONE
     }
 
-    private fun closeGameTurboDrawer() {
-        binding.gameTurboDrawer.visibility = View.GONE
-        binding.gameTurboHandle.visibility = View.VISIBLE
+    private fun toggleFloatingControlToolbar() {
+        if (isFloatingControlToolbarVisible()) {
+            closeFloatingControlToolbar()
+        } else {
+            openFloatingControlToolbar()
+        }
     }
 
     private fun applyDisplaySleepStateUi() {
@@ -405,42 +469,18 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
     private fun updateDiagnosticsBannerUi() {
         try {
             val vmSt = JSONObject(NativeVmBridge.nativeGetD10ApStatusJson())
-            val running = vmSt.optBoolean("running")
-            val guestFb = vmSt.optBoolean("guestOwnsFramebuffer")
-            val guestPc = vmSt.optString("guestPc")
-            val insns = vmSt.optLong("instructionsExecuted")
-            val mmuOn = vmSt.optBoolean("mmuEnabled")
-            val fbWrites = vmSt.optLong("guestFbWrites")
-            val haltReason = vmSt.optString("haltReason")
-            val unOp = vmSt.optString("unhandledOpcode")
-            val unPc = vmSt.optString("unhandledOpcodePc")
-
-            guestOwnsFb = guestFb
-            diagnosticsText = when {
-                guestFb -> "Guest Linear FB Active ($fbWrites writes @ 0x850000000)"
-                running -> "XNU đang chạy · PC=$guestPc · MMU=${if (mmuOn) "ON" else "OFF"} · $insns insns · Chờ guest ghi 0x850000000"
-                haltReason.isNotBlank() -> {
-                    val opInfo = if (unOp.isNotBlank()) " ($unOp @ $unPc)" else ""
-                    "CPU Dừng: $haltReason$opInfo · $insns insns"
-                }
-                else -> "VM chưa chạy · Framebuffer 0x850000000 trống (#000000)"
-            }
+            guestOwnsFb = vmSt.optBoolean("guestOwnsFramebuffer")
         } catch (_: Throwable) {
-            // Keep prior text
+            // Keep prior state
         }
-
-        if (guestOwnsFb || isDisplayAsleep) {
-            binding.tvVmDiagnosticsBanner.visibility = View.GONE
-        } else {
-            binding.tvVmDiagnosticsBanner.visibility = View.VISIBLE
-            binding.tvVmDiagnosticsBanner.text = diagnosticsText
-        }
+        // Keep the display unobstructed; full diagnostics are silently recorded to uart_kernel.log.
+        binding.tvVmDiagnosticsBanner.visibility = View.GONE
     }
 
     private fun triggerIosHome(keyTag: String) {
         NativeVmBridge.nativeSendVirtualKey(keyTag)
         lastTouchSummary = if (keyTag == "EDGE_SENSE_HOME") {
-            "HTC U11+ Edge Sense → Home iOS 11"
+            "HTC U11+ Edge Sense → Toolbar"
         } else {
             "Đã gửi nút Home iOS 11 (AIC GPIO IRQ)"
         }
@@ -453,7 +493,7 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
                 event.keyCode == KeyEvent.KEYCODE_CAMERA ||
                 event.keyCode == KeyEvent.KEYCODE_HEADSETHOOK
             ) {
-                triggerIosHome("EDGE_SENSE_HOME")
+                toggleFloatingControlToolbar()
                 return true
             }
         }
@@ -592,8 +632,48 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
         )
     }
 
+    @Suppress("DEPRECATION")
+    private fun applyImmersiveFullscreen() {
+        window.decorView.systemUiVisibility = (
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                or View.SYSTEM_UI_FLAG_FULLSCREEN
+        )
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyImmersiveFullscreen()
+        }
+    }
+
+    private fun autoSaveSnapshotOnPause() {
+        if (!::sandboxRoot.isInitialized || !NativeVmBridge.isNativeLoaded) return
+        val snapFile = File(sandboxRoot, "snapshot.vm")
+        val latch = CountDownLatch(1)
+        Thread({
+            try {
+                NativeVmBridge.nativeSaveSnapshot(snapFile.absolutePath)
+            } catch (_: Throwable) {
+                // Silent auto-save: failure is non-fatal and logged natively
+            } finally {
+                latch.countDown()
+            }
+        }, "VmAutoSavePause").start()
+        try {
+            latch.await(1500L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        applyImmersiveFullscreen()
         uiHandler.post(miniLogRefreshRunnable)
         if (surfaceReady && presenterInitialized) {
             restartRenderCadence()
@@ -606,10 +686,13 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
         uiHandler.removeCallbacks(hideVolumeHudRunnable)
         Choreographer.getInstance().removeFrameCallback(this)
         glHandler.removeCallbacks(unlockedRenderLoop)
+        autoSaveSnapshotOnPause()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        glThread.quitSafely()
+        if (::glThread.isInitialized) {
+            glThread.quitSafely()
+        }
     }
 }

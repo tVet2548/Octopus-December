@@ -3,8 +3,11 @@
 #include "sandbox_ffi.h"
 #include "vm_config.h"
 
+#include <cerrno>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -31,14 +34,22 @@ uint64_t steadyNowMs() {
 }
 
 uint64_t monotonicCounterTicks() {
+    uint64_t raw = 0ULL;
     struct timespec ts{};
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-        return static_cast<uint64_t>(ts.tv_sec) * kGuestCntFrqHz +
-               (static_cast<uint64_t>(ts.tv_nsec) * 24ULL) / 1000ULL;
+        raw = static_cast<uint64_t>(ts.tv_sec) * kGuestCntFrqHz +
+              (static_cast<uint64_t>(ts.tv_nsec) * 24ULL) / 1000ULL;
+    } else {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        raw = static_cast<uint64_t>((ns * 24LL) / 1000LL);
     }
-    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    return static_cast<uint64_t>((ns * 24LL) / 1000LL);
+    static std::atomic<uint64_t> sLastTicks{0ULL};
+    uint64_t prev = sLastTicks.load(std::memory_order_relaxed);
+    while (raw > prev &&
+           !sLastTicks.compare_exchange_weak(prev, raw, std::memory_order_relaxed)) {
+    }
+    return (raw >= prev) ? raw : prev;
 }
 
 constexpr uint32_t encodeSysReg(uint32_t op0, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2) {
@@ -749,7 +760,10 @@ SnapshotResult D10ApMachine::saveSnapshot(const std::string& snapshotPath) {
             const uint8_t* blkPtr = guestRam_ + static_cast<size_t>(blkIdx) * kSnapshotBlockSize;
             out.write(reinterpret_cast<const char*>(blkPtr), kSnapshotBlockSize);
         }
+        out.flush();
         if (!out.good()) {
+            out.close();
+            fs::remove(tmpPath, ec);
             res.messageVi = "Lỗi ghi luồng nhị phân snapshot.vm";
             return res;
         }
@@ -757,6 +771,7 @@ SnapshotResult D10ApMachine::saveSnapshot(const std::string& snapshotPath) {
 
     fs::rename(tmpPath, snapshotPath, ec);
     if (ec) {
+        fs::remove(tmpPath, ec);
         res.messageVi = "Không thể chốt tệp snapshot.vm: " + ec.message();
         return res;
     }
@@ -941,7 +956,7 @@ void D10ApMachine::setReduceShaderLoad(bool reduce) {
     }
     DualLogger::instance().log(
         LogStream::Metal2Gles,
-        std::string("SpringBoard Gaussian Blur stubbing: ") + (reduce ? "BẬT (Giảm tải Adreno)" : "TẮT"));
+        std::string("SpringBoard Dual Kawase Blur (1/4-res Adreno 540): ") + (reduce ? "BẬT" : "HQ"));
 }
 
 bool D10ApMachine::copyGuestFramebuffer(std::vector<uint8_t>& outRgba) {
@@ -1447,7 +1462,12 @@ uint64_t D10ApMachine::readPhysical(uint64_t addr, uint8_t sizeBytes, const Arm6
     }
 
     if (paddr >= kD10ApTimerBase && paddr < kD10ApTimerBase + kD10ApTimerSize) {
-        return monotonicCounterTicks();
+        const uint64_t off = paddr - kD10ApTimerBase;
+        const uint64_t ticks = monotonicCounterTicks();
+        if ((off & 7ULL) == 4ULL && sizeBytes <= 4U) {
+            return ticks >> 32;
+        }
+        return ticks;
     }
 
     if ((paddr >= kD10ApPmgrBase && paddr < kD10ApPmgrBase + kD10ApPmgrSize) ||
@@ -1722,6 +1742,39 @@ void D10ApMachine::runNetworkPollLoop() {
 }
 
 void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
+    // Pin vCPU thread onto Snapdragon 835's 4 big Kryo 280 Gold cores (CPUs 4..7 @ 2.45 GHz)
+    // and request elevated scheduling priority (non-root safe fallback if host denies -19).
+    {
+        cpu_set_t avail{};
+        CPU_ZERO(&avail);
+        bool pinnedBig = false;
+        if (sched_getaffinity(0, sizeof(avail), &avail) == 0) {
+            cpu_set_t bigCores{};
+            CPU_ZERO(&bigCores);
+            for (int core = 4; core <= 7; ++core) {
+                if (CPU_ISSET(core, &avail)) {
+                    CPU_SET(core, &bigCores);
+                }
+            }
+            if (CPU_COUNT(&bigCores) > 0) {
+                pinnedBig = (sched_setaffinity(0, sizeof(bigCores), &bigCores) == 0);
+            }
+        }
+        int niceApplied = 0;
+        if (setpriority(PRIO_PROCESS, 0, -19) == 0) {
+            niceApplied = -19;
+        } else if (setpriority(PRIO_PROCESS, 0, -8) == 0) {
+            niceApplied = -8;
+        }
+        if (cpuIdx == 0) {
+            char affBuf[160];
+            std::snprintf(affBuf, sizeof(affBuf),
+                          "[CPU0_PERF] Kryo280 big-core pin (4..7)=%s, thread_nice=%d",
+                          pinnedBig ? "ACTIVE" : "HOST_DEFAULT", niceApplied);
+            DualLogger::instance().log(LogStream::UartKernel, affBuf);
+        }
+    }
+
     Arm64VcpuState cpu{};
     cpu.cpuId = cpuIdx;
     cpu.mpidrEl1 = 0x80000000ULL | static_cast<uint64_t>(cpuIdx);

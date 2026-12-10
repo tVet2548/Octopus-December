@@ -1,6 +1,8 @@
 #include "dual_logger.h"
 
+#ifdef __ANDROID__
 #include <android/log.h>
+#endif
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -10,7 +12,9 @@ namespace fs = std::filesystem;
 namespace iosvm {
 
 namespace {
+#ifdef __ANDROID__
 constexpr const char* kLogTag = "iOS11VM_DualLogger";
+#endif
 
 std::string formatTimestampPrefix() {
     using namespace std::chrono;
@@ -38,12 +42,17 @@ DualLogger::~DualLogger() {
 
 bool DualLogger::initialize(const std::string& logsDir) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (initialized_ && logsDir_ == logsDir && uartFile_.is_open() && gpuFile_.is_open()) {
+        return true;
+    }
     std::error_code ec;
     fs::create_directories(logsDir, ec);
     if (ec) {
+#ifdef __ANDROID__
         __android_log_print(ANDROID_LOG_ERROR, kLogTag,
                             "Failed to create logsDir %s: %s",
                             logsDir.c_str(), ec.message().c_str());
+#endif
         return false;
     }
 
@@ -56,7 +65,18 @@ bool DualLogger::initialize(const std::string& logsDir) {
 
     uartFile_.open(uartPath, std::ios::out | std::ios::app);
     gpuFile_.open(gpuPath, std::ios::out | std::ios::app);
+    const bool wasInitialized = initialized_;
     initialized_ = uartFile_.is_open() && gpuFile_.is_open();
+    if (initialized_ && !wasInitialized) {
+        for (const auto& line : uartRing_) {
+            uartFile_ << line << '\n';
+        }
+        for (const auto& line : gpuRing_) {
+            gpuFile_ << line << '\n';
+        }
+        uartFile_.flush();
+        gpuFile_.flush();
+    }
     return initialized_;
 }
 
@@ -74,14 +94,17 @@ void DualLogger::log(LogStream stream, const std::string& line) {
         std::ofstream& out = (stream == LogStream::UartKernel) ? uartFile_ : gpuFile_;
         if (out.is_open()) {
             out << stamped << '\n';
+            out.flush();
         }
     }
 
+#ifdef __ANDROID__
     __android_log_print(
         ANDROID_LOG_INFO,
         stream == LogStream::UartKernel ? "iOS11VM_UART" : "iOS11VM_Metal2GLES",
         "%s",
         stamped.c_str());
+#endif
 }
 
 std::vector<std::string> DualLogger::recentLines(LogStream stream, size_t maxCount) const {

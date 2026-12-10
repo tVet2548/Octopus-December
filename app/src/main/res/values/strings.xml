@@ -8,8 +8,8 @@
     <string name="switch_dummy_stubs">Giảm tải dịch vụ nền an toàn (Dummy Stubs)</string>
     <string name="switch_watchdog_30s">Tự động ngắt nếu treo quá 30 giây (Watchdog)</string>
     <string name="switch_vsync_60hz">Đồng bộ VSync 60Hz (Chống xé hình)</string>
-    <string name="switch_reduce_shader">Giảm tải GPU Adreno (Stub làm mờ SpringBoard)</string>
-    <string name="switch_edge_sense">Cảm ứng viền HTC U11+ (Edge Sense → Home iOS)</string>
+    <string name="switch_reduce_shader">Dual Kawase Blur 1/4-res (Tối ưu Adreno 540 60Hz)</string>
+    <string name="switch_edge_sense">Cảm ứng viền HTC U11+ (Edge Sense → Mở thanh công cụ)</string>
     <string name="btn_boot_xnu">Khởi Động Nhân XNU (D10AP)</string>
     <string name="btn_stop_vm">Dừng VM An Toàn</string>
     <string name="btn_run_selftest">Chạy Kiểm Tra Phần Cứng Ảo</string>

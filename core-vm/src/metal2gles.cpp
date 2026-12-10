@@ -27,7 +27,7 @@ namespace iosvm {
 namespace {
 
 constexpr uint32_t kShaderCacheMagic = 0x4D324743U; // "M2GC"
-constexpr uint32_t kShaderCacheVersion = 1U;
+constexpr uint32_t kShaderCacheVersion = 2U;
 
 constexpr const char* kBlitVertEs310 = R"(#version 310 es
 layout(location = 0) in vec2 aPos;
@@ -49,14 +49,44 @@ void main() {
 }
 )";
 
-constexpr const char* kBlurStubFragEs310 = R"(#version 310 es
+// Pass 1 (Quarter-Resolution Downscale): 5-tap Dual Kawase Blur in GLSL ES 3.10
+constexpr const char* kKawaseDownsampleFragEs310 = R"(#version 310 es
 precision mediump float;
 in vec2 vTexCoord;
-uniform sampler2D uGuestFb;
+uniform sampler2D uSourceTex;
+uniform vec2 uHalfPixel;
+uniform float uOffset;
 out vec4 fragColor;
 void main() {
-    vec4 base = texture(uGuestFb, vTexCoord);
-    fragColor = vec4(base.rgb * 0.88 + vec3(0.04), 0.94);
+    vec2 d = uHalfPixel * uOffset;
+    vec4 sum = texture(uSourceTex, vTexCoord) * 4.0;
+    sum += texture(uSourceTex, vTexCoord - d);
+    sum += texture(uSourceTex, vTexCoord + d);
+    sum += texture(uSourceTex, vTexCoord + vec2(d.x, -d.y));
+    sum += texture(uSourceTex, vTexCoord + vec2(-d.x, d.y));
+    fragColor = sum * 0.125;
+}
+)";
+
+// Pass 2 (Smooth Tent Upscale): 8-tap Dual Kawase Blur preserving iOS 11 translucent vibrancy
+constexpr const char* kKawaseUpsampleFragEs310 = R"(#version 310 es
+precision mediump float;
+in vec2 vTexCoord;
+uniform sampler2D uSourceTex;
+uniform vec2 uHalfPixel;
+uniform float uOffset;
+out vec4 fragColor;
+void main() {
+    vec2 d = uHalfPixel * uOffset;
+    vec4 sum = texture(uSourceTex, vTexCoord + vec2(-d.x * 2.0, 0.0));
+    sum += texture(uSourceTex, vTexCoord + vec2(-d.x,  d.y)) * 2.0;
+    sum += texture(uSourceTex, vTexCoord + vec2(0.0,   d.y * 2.0));
+    sum += texture(uSourceTex, vTexCoord + vec2( d.x,  d.y)) * 2.0;
+    sum += texture(uSourceTex, vTexCoord + vec2( d.x * 2.0, 0.0));
+    sum += texture(uSourceTex, vTexCoord + vec2( d.x, -d.y)) * 2.0;
+    sum += texture(uSourceTex, vTexCoord + vec2(0.0,  -d.y * 2.0));
+    sum += texture(uSourceTex, vTexCoord + vec2(-d.x, -d.y)) * 2.0;
+    fragColor = sum * (1.0 / 12.0);
 }
 )";
 
@@ -87,6 +117,14 @@ GLuint compileGlShader(GLenum type, const char* src, std::string& outLog) {
 
 } // namespace
 
+constexpr const char* Metal2GlesTranslator::kawaseDownsampleGlslEs310() {
+    return kKawaseDownsampleFragEs310;
+}
+
+constexpr const char* Metal2GlesTranslator::kawaseUpsampleGlslEs310() {
+    return kKawaseUpsampleFragEs310;
+}
+
 bool Metal2GlesTranslator::isHeavyBlurShader(const std::string& shaderSourceOrTag) {
     const std::string lower = toLowerAscii(shaderSourceOrTag);
     return lower.find("gaussian") != std::string::npos ||
@@ -103,11 +141,13 @@ ShaderTranslationResult Metal2GlesTranslator::translateSpirvToGlslEs310(
     bool reduceShaderLoad) {
 
     ShaderTranslationResult res;
-    if (reduceShaderLoad && isHeavyBlurShader(shaderTag)) {
+    if (isHeavyBlurShader(shaderTag)) {
         res.ok = true;
-        res.blurStubbed = true;
-        res.glslEs310 = kBlurStubFragEs310;
-        res.diagnostic = "Stubbed heavy SpringBoard blur pass for Adreno 540: " + shaderTag;
+        res.blurStubbed = false;
+        res.dualKawaseBlur = true;
+        res.glslEs310 = kKawaseUpsampleFragEs310;
+        res.diagnostic = std::string("Dual Kawase 2-pass blur GLSL ES 3.10 (1/4-res Adreno 540, ") +
+                         (reduceShaderLoad ? "fast" : "hq") + "): " + shaderTag;
         DualLogger::instance().log(LogStream::Metal2Gles, res.diagnostic);
         return res;
     }
@@ -142,11 +182,13 @@ ShaderTranslationResult Metal2GlesTranslator::translateMetalHintToGlslEs310(
     bool reduceShaderLoad) {
 
     ShaderTranslationResult res;
-    if (reduceShaderLoad && (isHeavyBlurShader(shaderTag) || isHeavyBlurShader(metalSourceHint))) {
+    if (isHeavyBlurShader(shaderTag) || isHeavyBlurShader(metalSourceHint)) {
         res.ok = true;
-        res.blurStubbed = true;
-        res.glslEs310 = kBlurStubFragEs310;
-        res.diagnostic = "SpringBoard Gaussian Blur stubbed -> 1-tap Adreno pass (" + shaderTag + ")";
+        res.blurStubbed = false;
+        res.dualKawaseBlur = true;
+        res.glslEs310 = kKawaseUpsampleFragEs310;
+        res.diagnostic = std::string("Dual Kawase 2-pass blur enabled (") +
+                         (reduceShaderLoad ? "Adreno540 1/4-res" : "HQ 1/4-res") + "): " + shaderTag;
         DualLogger::instance().log(LogStream::Metal2Gles, res.diagnostic);
         return res;
     }
@@ -385,97 +427,70 @@ bool Metal2GlesPresenter::initialize(ANativeWindow* window,
 
     const std::string cachePath = sandboxRoot_ + "/shader_cache.bin";
     shaderCache_.loadFromFile(cachePath);
-    if (!buildOrLoadBlitProgram(cachePath, reduceShaderLoad_)) {
+    if (!buildOrLoadPrograms(cachePath)) {
         shutdown();
         return false;
     }
+    if (!createQuarterResBlurTarget()) {
+        DualLogger::instance().log(LogStream::Metal2Gles,
+            "Warning: quarter-res Dual Kawase FBO setup failed; continuing with direct blit");
+    }
 
-    // Exercise SpringBoard Gaussian Blur stub verification once on initialization
+    // Exercise Dual Kawase Blur translation + warm-up check once on initialization
     Metal2GlesTranslator::translateMetalHintToGlslEs310(
-        "CABackdropLayer gaussianBlur filter", "SpringBoard_DockBlur", reduceShaderLoad_);
+        "CABackdropLayer gaussianBlur filter", "SpringBoard_DualKawaseBlur", reduceShaderLoad_);
 
     initialized_ = true;
     DualLogger::instance().log(
         LogStream::Metal2Gles,
         "Metal2GLES ready | " + rendererInfo_ +
         " | Stride=" + std::to_string(ahbStridePixels_) +
+        " | DualKawase=" + std::to_string(blurFboWidth_) + "x" + std::to_string(blurFboHeight_) +
         " | VSync=" + (vsyncEnabled_ ? "ON" : "OFF") +
         " | CacheHit=" + (lastShaderCacheHit_ ? "YES" : "MISS"));
     return true;
 }
 
-bool Metal2GlesPresenter::buildOrLoadBlitProgram(const std::string& cacheFilePath, bool reduceShaderLoad) {
-    const auto translated = Metal2GlesTranslator::translateSpirvToGlslEs310(
-        {}, "IOMobileFramebuffer_Blit", false);
-    const std::string& fragSrc = translated.glslEs310;
-    const uint64_t keyHash = ShaderBinaryCache::hashKey(kBlitVertEs310, fragSrc);
-
-    // Pre-compile & cache the 1-tap Gaussian blur stub shader into shader_cache.bin when enabled
-    if (reduceShaderLoad) {
-        const uint64_t blurHash = ShaderBinaryCache::hashKey(kBlitVertEs310, kBlurStubFragEs310);
-        uint32_t tmpFmt = 0;
-        std::vector<uint8_t> tmpBin;
-        if (!shaderCache_.lookup(blurHash, tmpFmt, tmpBin)) {
-            std::string vLog, fLog;
-            GLuint vsB = compileGlShader(GL_VERTEX_SHADER, kBlitVertEs310, vLog);
-            GLuint fsB = compileGlShader(GL_FRAGMENT_SHADER, kBlurStubFragEs310, fLog);
-            GLuint pB = glCreateProgram();
-            if (vsB && fsB && pB) {
-                glAttachShader(pB, vsB);
-                glAttachShader(pB, fsB);
-                glProgramParameteri(pB, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
-                glLinkProgram(pB);
-                GLint linkedB = 0;
-                glGetProgramiv(pB, GL_LINK_STATUS, &linkedB);
-                GLint lenB = 0;
-                if (linkedB == GL_TRUE) {
-                    glGetProgramiv(pB, GL_PROGRAM_BINARY_LENGTH, &lenB);
-                }
-                if (lenB > 0) {
-                    std::vector<uint8_t> binB(static_cast<size_t>(lenB));
-                    GLenum fmtB = 0;
-                    GLsizei writtenB = 0;
-                    glGetProgramBinary(pB, lenB, &writtenB, &fmtB, binB.data());
-                    if (writtenB > 0) {
-                        binB.resize(static_cast<size_t>(writtenB));
-                        shaderCache_.store(blurHash, static_cast<uint32_t>(fmtB), std::move(binB));
-                    }
-                }
-            }
-            if (vsB) glDeleteShader(vsB);
-            if (fsB) glDeleteShader(fsB);
-            if (pB) glDeleteProgram(pB);
-        }
-    }
-
+bool Metal2GlesPresenter::compileOrLoadCachedProgram(const char* tag,
+                                                      const char* vsSrc,
+                                                      const char* fsSrc,
+                                                      const std::string& /*cacheFilePath*/,
+                                                      uint32_t& outProg,
+                                                      bool& outCacheHit,
+                                                      bool& outAnyStore) {
+    outProg = 0;
+    outCacheHit = false;
+    const uint64_t keyHash = ShaderBinaryCache::hashKey(vsSrc, fsSrc);
     GLuint prog = glCreateProgram();
     if (!prog) return false;
 
     uint32_t cachedFormat = 0;
     std::vector<uint8_t> cachedBin;
-    lastShaderCacheHit_ = false;
     if (shaderCache_.lookup(keyHash, cachedFormat, cachedBin) && !cachedBin.empty()) {
         glProgramBinary(prog, static_cast<GLenum>(cachedFormat),
                         cachedBin.data(), static_cast<GLsizei>(cachedBin.size()));
         GLint linked = 0;
         glGetProgramiv(prog, GL_LINK_STATUS, &linked);
         if (linked == GL_TRUE) {
-            programId_ = prog;
-            lastShaderCacheHit_ = true;
-            DualLogger::instance().log(LogStream::Metal2Gles,
-                "Loaded GLSL ES 3.10 binary from shader_cache.bin (instant hit)");
+            outProg = prog;
+            outCacheHit = true;
+            DualLogger::instance().log(
+                LogStream::Metal2Gles,
+                std::string("Loaded GLSL ES 3.10 binary from shader_cache.bin: ") + tag);
             return true;
         }
         glDeleteProgram(prog);
         prog = glCreateProgram();
+        if (!prog) return false;
     }
 
     std::string vsLog, fsLog;
-    GLuint vs = compileGlShader(GL_VERTEX_SHADER, kBlitVertEs310, vsLog);
-    GLuint fs = compileGlShader(GL_FRAGMENT_SHADER, fragSrc.c_str(), fsLog);
+    GLuint vs = compileGlShader(GL_VERTEX_SHADER, vsSrc, vsLog);
+    GLuint fs = compileGlShader(GL_FRAGMENT_SHADER, fsSrc, fsLog);
     if (!vs || !fs) {
-        DualLogger::instance().log(LogStream::Metal2Gles,
-            "Shader compile error: VS=" + vsLog + " FS=" + fsLog);
+        DualLogger::instance().log(
+            LogStream::Metal2Gles,
+            std::string("Shader compile error (") + tag + "): VS=" + vsLog + " FS=" + fsLog);
         if (vs) glDeleteShader(vs);
         if (fs) glDeleteShader(fs);
         glDeleteProgram(prog);
@@ -493,7 +508,7 @@ bool Metal2GlesPresenter::buildOrLoadBlitProgram(const std::string& cacheFilePat
     glGetProgramiv(prog, GL_LINK_STATUS, &linked);
     if (linked != GL_TRUE) {
         glDeleteProgram(prog);
-        DualLogger::instance().log(LogStream::Metal2Gles, "Shader link error");
+        DualLogger::instance().log(LogStream::Metal2Gles, std::string("Shader link error: ") + tag);
         return false;
     }
 
@@ -507,13 +522,139 @@ bool Metal2GlesPresenter::buildOrLoadBlitProgram(const std::string& cacheFilePat
         if (written > 0) {
             bin.resize(static_cast<size_t>(written));
             shaderCache_.store(keyHash, static_cast<uint32_t>(binFmt), std::move(bin));
-            shaderCache_.saveToFile(cacheFilePath);
-            DualLogger::instance().log(LogStream::Metal2Gles,
-                "Saved compiled shader binary to shader_cache.bin (" + std::to_string(written) + " bytes)");
+            outAnyStore = true;
+            DualLogger::instance().log(
+                LogStream::Metal2Gles,
+                std::string("Cached GLSL ES 3.10 binary (") + tag + ", " + std::to_string(written) + " bytes)");
         }
     }
 
-    programId_ = prog;
+    outProg = prog;
+    return true;
+}
+
+bool Metal2GlesPresenter::buildOrLoadPrograms(const std::string& cacheFilePath) {
+    const auto translated = Metal2GlesTranslator::translateSpirvToGlslEs310(
+        {}, "IOMobileFramebuffer_Blit", false);
+    const std::string& fragSrc = translated.glslEs310;
+
+    bool anyStore = false;
+    bool blitCacheHit = false;
+    bool downCacheHit = false;
+    bool upCacheHit = false;
+
+    if (!compileOrLoadCachedProgram("IOMobileFramebuffer_Blit", kBlitVertEs310, fragSrc.c_str(),
+                                    cacheFilePath, programId_, blitCacheHit, anyStore)) {
+        return false;
+    }
+
+    // Build & cache 2-pass Dual Kawase Blur programs (GLSL ES 3.10 + glGetProgramBinary)
+    if (compileOrLoadCachedProgram("DualKawase_Downsample", kBlitVertEs310, kKawaseDownsampleFragEs310,
+                                   cacheFilePath, kawaseDownProgram_, downCacheHit, anyStore)) {
+        downSourceLoc_ = glGetUniformLocation(kawaseDownProgram_, "uSourceTex");
+        downHalfPixelLoc_ = glGetUniformLocation(kawaseDownProgram_, "uHalfPixel");
+        downOffsetLoc_ = glGetUniformLocation(kawaseDownProgram_, "uOffset");
+    }
+    if (compileOrLoadCachedProgram("DualKawase_Upsample", kBlitVertEs310, kKawaseUpsampleFragEs310,
+                                   cacheFilePath, kawaseUpProgram_, upCacheHit, anyStore)) {
+        upSourceLoc_ = glGetUniformLocation(kawaseUpProgram_, "uSourceTex");
+        upHalfPixelLoc_ = glGetUniformLocation(kawaseUpProgram_, "uHalfPixel");
+        upOffsetLoc_ = glGetUniformLocation(kawaseUpProgram_, "uOffset");
+    }
+
+    if (anyStore) {
+        shaderCache_.saveToFile(cacheFilePath);
+    }
+    lastShaderCacheHit_ = blitCacheHit && downCacheHit && upCacheHit;
+    return true;
+}
+
+bool Metal2GlesPresenter::createQuarterResBlurTarget() {
+    const int32_t qW = std::max<int32_t>(1, static_cast<int32_t>((kGuestFbWidth + 3U) / 4U));
+    const int32_t qH = std::max<int32_t>(1, static_cast<int32_t>((kGuestFbHeight + 3U) / 4U));
+
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, qW, qH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+    GLuint fbo = 0;
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &tex);
+        return false;
+    }
+
+    blurTex_ = tex;
+    blurFbo_ = fbo;
+    blurFboWidth_ = qW;
+    blurFboHeight_ = qH;
+    return true;
+}
+
+bool Metal2GlesPresenter::applyDualKawaseBlurToTexture(uint32_t srcTextureId,
+                                                       int32_t srcWidth,
+                                                       int32_t srcHeight,
+                                                       uint32_t dstFbo,
+                                                       int32_t dstViewportX,
+                                                       int32_t dstViewportY,
+                                                       int32_t dstViewportW,
+                                                       int32_t dstViewportH,
+                                                       float blurOffset) {
+    if (!initialized_ || !srcTextureId || !blurFbo_ || !blurTex_ ||
+        !kawaseDownProgram_ || !kawaseUpProgram_ ||
+        srcWidth <= 0 || srcHeight <= 0 || dstViewportW <= 0 || dstViewportH <= 0) {
+        return false;
+    }
+
+    static constexpr float kQuadFbo[16] = {
+        -1.0f, -1.0f, 0.0f, 0.0f,
+         1.0f, -1.0f, 1.0f, 0.0f,
+        -1.0f,  1.0f, 0.0f, 1.0f,
+         1.0f,  1.0f, 1.0f, 1.0f
+    };
+
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), kQuadFbo);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), kQuadFbo + 2);
+
+    // Pass 1: Quarter-resolution Dual Kawase Downsample -> blurFbo_ (188x334)
+    glBindFramebuffer(GL_FRAMEBUFFER, blurFbo_);
+    glViewport(0, 0, blurFboWidth_, blurFboHeight_);
+    glUseProgram(kawaseDownProgram_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, srcTextureId);
+    if (downSourceLoc_ >= 0) glUniform1i(downSourceLoc_, 0);
+    if (downHalfPixelLoc_ >= 0) {
+        glUniform2f(downHalfPixelLoc_, 0.5f / static_cast<float>(srcWidth), 0.5f / static_cast<float>(srcHeight));
+    }
+    if (downOffsetLoc_ >= 0) glUniform1f(downOffsetLoc_, blurOffset);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    // Pass 2: Smooth 8-tap Tent Upscale from quarter-res blurTex_ -> dstFbo
+    glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
+    glViewport(dstViewportX, dstViewportY, dstViewportW, dstViewportH);
+    glUseProgram(kawaseUpProgram_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, blurTex_);
+    if (upSourceLoc_ >= 0) glUniform1i(upSourceLoc_, 0);
+    if (upHalfPixelLoc_ >= 0) {
+        glUniform2f(upHalfPixelLoc_, 0.5f / static_cast<float>(blurFboWidth_), 0.5f / static_cast<float>(blurFboHeight_));
+    }
+    if (upOffsetLoc_ >= 0) glUniform1f(upOffsetLoc_, blurOffset);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
     return true;
 }
 
@@ -555,8 +696,9 @@ bool Metal2GlesPresenter::presentLinearFramebuffer(const uint8_t* guestFbRgba,
     AHardwareBuffer_unlock(hwBuffer_, nullptr);
 
     // 2. Render centered 750x1334 (16:9) inside 18:9 SurfaceView using GL_LINEAR
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, surfaceWidth, surfaceHeight);
-    glClearColor(0.035f, 0.047f, 0.07f, 1.0f);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
     const ViewportRect vp = computeCenteredGuestViewport(surfaceWidth, surfaceHeight, bottomReservedPx);
@@ -597,6 +739,30 @@ void Metal2GlesPresenter::shutdown() {
             glDeleteProgram(programId_);
             programId_ = 0;
         }
+        if (kawaseDownProgram_) {
+            glDeleteProgram(kawaseDownProgram_);
+            kawaseDownProgram_ = 0;
+        }
+        if (kawaseUpProgram_) {
+            glDeleteProgram(kawaseUpProgram_);
+            kawaseUpProgram_ = 0;
+        }
+        if (blurFbo_) {
+            glDeleteFramebuffers(1, &blurFbo_);
+            blurFbo_ = 0;
+        }
+        if (blurTex_) {
+            glDeleteTextures(1, &blurTex_);
+            blurTex_ = 0;
+        }
+        blurFboWidth_ = 0;
+        blurFboHeight_ = 0;
+        downSourceLoc_ = -1;
+        downHalfPixelLoc_ = -1;
+        downOffsetLoc_ = -1;
+        upSourceLoc_ = -1;
+        upHalfPixelLoc_ = -1;
+        upOffsetLoc_ = -1;
         if (textureId_) {
             glDeleteTextures(1, &textureId_);
             textureId_ = 0;

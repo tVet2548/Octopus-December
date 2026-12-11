@@ -4,6 +4,7 @@
 #include "vm_config.h"
 #include "xnu_loader.h"
 
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -992,7 +993,373 @@ int main() {
                   << " insns) completed in " << elapsedMs << " ms (" << mips << " MIPS) | TLBI + CNTP FIQ OK\n";
     }
 
+    // Part F: ARMv8.0-A Cryptographic Extensions KAT (AES-128 FIPS-197 Enc/Dec, SHA-1, Multi-Block SHA-256, LD4R, ID_AA64ISAR0_EL1)
+    {
+        // Standard FIPS-197 AES-128 key schedule for key 2b7e1516 28aed2a6 abf71588 09cf4f3c
+        static const uint32_t kAes128RkWords[11][4] = {
+            {0x16157e2bU, 0xa6d2ae28U, 0x8815f7abU, 0x3c4fcf09U},
+            {0x17fefaa0U, 0xb12c5488U, 0x3939a323U, 0x05766c2aU},
+            {0xf295c2f2U, 0x43b9967aU, 0x7a803559U, 0x7ff65973U},
+            {0x7d47803dU, 0x3efe1647U, 0x447e231eU, 0x3b887a6dU},
+            {0x41a544efU, 0x7f5b52a8U, 0x3b2571b6U, 0x00ad0bdbU},
+            {0xf8c6d1d4U, 0x879d837cU, 0xbcb8f2caU, 0xbc15f911U},
+            {0x7aa3886dU, 0xfd3e0b11U, 0x4186f9dbU, 0xfd9300caU},
+            {0x0ef7544eU, 0xf3c95f5fU, 0xb24fa684U, 0x4fdca64eU},
+            {0x2173d2eaU, 0xd2ba8db5U, 0x60f52b31U, 0x2f298d7fU},
+            {0xf36677acU, 0x21dcfa19U, 0x4129d128U, 0x6e005c57U},
+            {0xa8f914d0U, 0x8925eec9U, 0xc80c3fe1U, 0xa60c63b6U},
+        };
+        static const uint32_t kAesPtWords[4] = {0xa8f64332U, 0x8d305a88U, 0xa2983131U, 0x340737e0U};
+        static const uint32_t kAesCtWords[4] = {0x1d842539U, 0xfb09dc02U, 0x978511dcU, 0x320b6a19U};
+        static const uint32_t kSha256K[64] = {
+            0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+            0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+            0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+            0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+            0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+            0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+            0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+            0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+        };
+        static const uint32_t kSha256Init[8] = {
+            0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+            0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
+        };
+        static const uint32_t kSha256Exp2Blk[8] = {
+            0x248d6a61U, 0xd20638b8U, 0xe5c02693U, 0x0c3e6039U,
+            0xa33ce459U, 0x64ff2167U, 0xf6ecedd4U, 0x19db06c1U
+        };
+        static const uint32_t kSha1Init[5] = {
+            0x67452301U, 0xefcdab89U, 0x98badcfeU, 0x10325476U, 0xc3d2e1f0U
+        };
+        static const uint32_t kSha1K[4] = {
+            0x5a827999U, 0x6ed9eba1U, 0x8f1bbcdcU, 0xca62c1d6U
+        };
+        static const uint32_t kSha1ExpAbc[5] = {
+            0xa9993e36U, 0x4706816aU, 0xba3e2571U, 0x7850c26cU, 0x9cd0d89dU
+        };
+
+        auto emitMov64 = [](std::vector<uint32_t>& out, uint32_t rd, uint64_t val) {
+            out.push_back(0xD2800000U | ((val & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2A00000U | (((val >> 16) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2C00000U | (((val >> 32) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2E00000U | (((val >> 48) & 0xFFFFU) << 5) | rd);
+        };
+        auto emitLdrQ = [](uint32_t rt, uint32_t rn, uint32_t qIdx) {
+            return 0x3DC00000U | ((qIdx & 0xFFFU) << 10) | (rn << 5) | rt;
+        };
+        auto emitLdrS = [](uint32_t rt, uint32_t rn, uint32_t sIdx) {
+            return 0xBD400000U | ((sIdx & 0xFFFU) << 10) | (rn << 5) | rt;
+        };
+        auto emitAese = [](uint32_t rd, uint32_t rn) { return 0x4E284800U | (rn << 5) | rd; };
+        auto emitAesd = [](uint32_t rd, uint32_t rn) { return 0x4E285800U | (rn << 5) | rd; };
+        auto emitAesmc = [](uint32_t rd, uint32_t rn) { return 0x4E286800U | (rn << 5) | rd; };
+        auto emitAesimc = [](uint32_t rd, uint32_t rn) { return 0x4E287800U | (rn << 5) | rd; };
+        auto emitEor16b = [](uint32_t rd, uint32_t rn, uint32_t rm) { return 0x6E201C00U | (rm << 16) | (rn << 5) | rd; };
+        auto emitMov16b = [](uint32_t rd, uint32_t rn) { return 0x4EA01C00U | (rn << 16) | (rn << 5) | rd; };
+        auto emitAdd4s = [](uint32_t rd, uint32_t rn, uint32_t rm) { return 0x4EA08400U | (rm << 16) | (rn << 5) | rd; };
+        auto emitRev32_16b = [](uint32_t rd, uint32_t rn) { return 0x6E200800U | (rn << 5) | rd; };
+        auto emitSha1C = [](uint32_t rd, uint32_t rn, uint32_t rm) { return 0x5E000000U | (rm << 16) | (rn << 5) | rd; };
+        auto emitSha1P = [](uint32_t rd, uint32_t rn, uint32_t rm) { return 0x5E001000U | (rm << 16) | (rn << 5) | rd; };
+        auto emitSha1M = [](uint32_t rd, uint32_t rn, uint32_t rm) { return 0x5E002000U | (rm << 16) | (rn << 5) | rd; };
+        auto emitSha1Su0 = [](uint32_t rd, uint32_t rn, uint32_t rm) { return 0x5E003000U | (rm << 16) | (rn << 5) | rd; };
+        auto emitSha1H = [](uint32_t rd, uint32_t rn) { return 0x5E280800U | (rn << 5) | rd; };
+        auto emitSha1Su1 = [](uint32_t rd, uint32_t rn) { return 0x5E281800U | (rn << 5) | rd; };
+        auto emitSha256H = [](uint32_t rd, uint32_t rn, uint32_t rm) { return 0x5E004000U | (rm << 16) | (rn << 5) | rd; };
+        auto emitSha256H2 = [](uint32_t rd, uint32_t rn, uint32_t rm) { return 0x5E005000U | (rm << 16) | (rn << 5) | rd; };
+        auto emitSha256Su1 = [](uint32_t rd, uint32_t rn, uint32_t rm) { return 0x5E006000U | (rm << 16) | (rn << 5) | rd; };
+        auto emitSha256Su0 = [](uint32_t rd, uint32_t rn) { return 0x5E282800U | (rn << 5) | rd; };
+        auto emitLd4r4s = [](uint32_t rt, uint32_t rn) { return 0x4D60E800U | (rn << 5) | rt; };
+        auto emitBne = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x54000001U | ((static_cast<uint32_t>(disp) & 0x7FFFFU) << 5);
+        };
+        auto emitB = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x14000000U | (static_cast<uint32_t>(disp) & 0x03FFFFFFU);
+        };
+
+        // Build code and record patch locations for data pointers + fail jumps
+        std::vector<uint32_t> code;
+        std::vector<size_t> failBranchSites;
+        size_t x20PatchIdx = 0, x21PatchIdx = 0, x22PatchIdx = 0, x23PatchIdx = 0;
+
+        // 1) Check ID_AA64ISAR0_EL1 == 0x0000000000011120 (AES=2, SHA1=1, SHA2=1, CRC32=1)
+        auto markStage = [&](uint32_t tag) {
+            code.push_back(0xD2800000U | ((static_cast<uint32_t>('0' + tag) & 0xFFFFU) << 5) | 28U);
+        };
+        markStage(1U);
+        code.push_back(0xD5380600U); // MRS X0, ID_AA64ISAR0_EL1
+        emitMov64(code, 1, 0x0000000000011120ULL);
+        code.push_back(0xEB01001FU); // CMP X0, X1
+        failBranchSites.push_back(code.size());
+        code.push_back(0); // patched B.NE fail
+
+        // Setup base pointers into data table appended after code:
+        x20PatchIdx = code.size();
+        emitMov64(code, 20, 0);
+        x21PatchIdx = code.size();
+        emitMov64(code, 21, 0);
+        x22PatchIdx = code.size();
+        emitMov64(code, 22, 0);
+        x23PatchIdx = code.size();
+        emitMov64(code, 23, 0);
+
+        auto emitCmpV0WithMemQ = [&](uint32_t baseReg, uint32_t qOff) {
+            code.push_back(emitLdrQ(14U, baseReg, qOff));
+            code.push_back(0x9E660000U); // FMOV X0, D0
+            code.push_back(0x9EAE0001U); // FMOV X1, V0.D[1]
+            code.push_back(0x9E6601C2U); // FMOV X2, D14
+            code.push_back(0x9EAE01C3U); // FMOV X3, V14.D[1]
+            code.push_back(0xEB02001FU); // CMP X0, X2
+            failBranchSites.push_back(code.size());
+            code.push_back(0);
+            code.push_back(0xEB03003FU); // CMP X1, X3
+            failBranchSites.push_back(code.size());
+            code.push_back(0);
+        };
+
+        // 2) AES-128 Encrypt (FIPS-197 Appendix B): V7 = pt (matches exact AESE V7, V4 opcode 0x4e284887 on round 0!)
+        markStage(2U);
+        code.push_back(emitLdrQ(7U, 20U, 11U)); // V7 = PT
+        for (uint32_t r = 0; r < 9U; ++r) {
+            code.push_back(emitLdrQ(4U, 20U, r));
+            code.push_back(emitAese(7U, 4U)); // round 0 emits 0x4e284887!
+            code.push_back(emitAesmc(7U, 7U));
+        }
+        code.push_back(emitLdrQ(4U, 20U, 9U));
+        code.push_back(emitAese(7U, 4U));
+        code.push_back(emitLdrQ(4U, 20U, 10U));
+        code.push_back(emitEor16b(0U, 7U, 4U)); // V0 = CT
+        emitCmpV0WithMemQ(20U, 12U);            // Compare against expected CT!
+
+        // 3) AES-128 Decrypt (Equivalent Inverse Cipher on V0 -> recover PT)
+        markStage(3U);
+        code.push_back(emitLdrQ(4U, 20U, 10U));
+        code.push_back(emitAesd(0U, 4U));
+        code.push_back(emitAesimc(0U, 0U));
+        for (uint32_t r = 9U; r >= 2U; --r) {
+            code.push_back(emitLdrQ(4U, 20U, r));
+            code.push_back(emitAesimc(4U, 4U));
+            code.push_back(emitAesd(0U, 4U));
+            code.push_back(emitAesimc(0U, 0U));
+        }
+        code.push_back(emitLdrQ(4U, 20U, 1U));
+        code.push_back(emitAesimc(4U, 4U));
+        code.push_back(emitAesd(0U, 4U));
+        code.push_back(emitLdrQ(4U, 20U, 0U));
+        code.push_back(emitEor16b(0U, 0U, 4U));
+        emitCmpV0WithMemQ(20U, 11U);            // Compare against original PT!
+
+        // 4) SHA-256 Multi-Block (2 blocks @ X21 + 288B, K @ X21 + 32B, Init @ X21 + 0, Exp @ X21 + 416B)
+        markStage(4U);
+        code.push_back(emitLdrQ(0U, 21U, 0U));  // Init H0..H3
+        code.push_back(emitLdrQ(1U, 21U, 1U));  // Init H4..H7
+        for (uint32_t blk = 0; blk < 2U; ++blk) {
+            code.push_back(emitMov16b(2U, 0U));
+            code.push_back(emitMov16b(3U, 1U));
+            for (uint32_t w = 0; w < 4U; ++w) {
+                code.push_back(emitLdrQ(16U + w, 21U, 18U + blk * 4U + w));
+                code.push_back(emitRev32_16b(16U + w, 16U + w));
+            }
+            for (uint32_t j = 0; j < 16U; ++j) {
+                const uint32_t w0 = 16U + ((j + 0U) & 3U);
+                const uint32_t w1 = 16U + ((j + 1U) & 3U);
+                const uint32_t w2 = 16U + ((j + 2U) & 3U);
+                const uint32_t w3 = 16U + ((j + 3U) & 3U);
+                code.push_back(emitLdrQ(4U, 21U, 2U + j)); // K[j*4..j*4+3]
+                code.push_back(emitAdd4s(5U, w0, 4U));
+                code.push_back(emitMov16b(6U, 0U));
+                code.push_back(emitSha256H(0U, 1U, 5U));
+                code.push_back(emitSha256H2(1U, 6U, 5U));
+                if (j + 4U < 16U) {
+                    code.push_back(emitSha256Su0(w0, w1));
+                    code.push_back(emitSha256Su1(w0, w2, w3));
+                }
+            }
+            code.push_back(emitAdd4s(0U, 0U, 2U));
+            code.push_back(emitAdd4s(1U, 1U, 3U));
+        }
+        emitCmpV0WithMemQ(21U, 26U);            // H0..H3 == kSha256Exp2Blk[0..3]
+        code.push_back(emitMov16b(0U, 1U));
+        emitCmpV0WithMemQ(21U, 27U);            // H4..H7 == kSha256Exp2Blk[4..7]
+
+        // 5) SHA-1 Single Block ("abc") + LD4R replicate check on K constants
+        markStage(5U);
+        code.push_back(emitLdrQ(0U, 22U, 0U));  // Init H0..H3
+        code.push_back(emitLdrS(1U, 22U, 4U));  // Init H4 (S1)
+        code.push_back(0x910082C4U);            // ADD X4, X22, #32 -> K table for LD4R
+        code.push_back(emitLd4r4s(8U, 4U));     // LD4R {V8.4S-V11.4S}, [X4]
+        code.push_back(emitMov16b(2U, 0U));
+        code.push_back(emitMov16b(3U, 1U));
+        for (uint32_t w = 0; w < 4U; ++w) {
+            code.push_back(emitLdrQ(16U + w, 22U, 3U + w));
+            code.push_back(emitRev32_16b(16U + w, 16U + w));
+        }
+        for (uint32_t j = 0; j < 20U; ++j) {
+            const uint32_t w0 = 16U + ((j + 0U) & 3U);
+            const uint32_t w1 = 16U + ((j + 1U) & 3U);
+            const uint32_t w2 = 16U + ((j + 2U) & 3U);
+            const uint32_t w3 = 16U + ((j + 3U) & 3U);
+            const uint32_t kReg = 8U + (j / 5U);
+            code.push_back(emitAdd4s(5U, w0, kReg));
+            code.push_back(emitMov16b(6U, 0U));
+            if (j < 5U) code.push_back(emitSha1C(0U, 1U, 5U));
+            else if (j < 10U || j >= 15U) code.push_back(emitSha1P(0U, 1U, 5U));
+            else code.push_back(emitSha1M(0U, 1U, 5U));
+            code.push_back(emitSha1H(1U, 6U));
+            if (j + 4U < 20U) {
+                code.push_back(emitSha1Su0(w0, w1, w2));
+                code.push_back(emitSha1Su1(w0, w3));
+            }
+        }
+        code.push_back(emitAdd4s(0U, 0U, 2U));
+        code.push_back(emitAdd4s(1U, 1U, 3U));
+        emitCmpV0WithMemQ(22U, 7U);             // Check H0..H3
+        code.push_back(0x1E260020U);            // FMOV W0, S1
+        code.push_back(0xB94082C1U);            // LDR W1, [X22, #128]
+        code.push_back(0x6B01001FU);            // CMP W0, W1
+        failBranchSites.push_back(code.size());
+        code.push_back(0);
+
+        // 6) Verify LD3R {V0.4S-V2.4S}, [X23] replicates all 3 distinct elements cleanly
+        markStage(6U);
+        code.push_back(0x4D40EAE0U);            // LD3R {V0.4S-V2.4S}, [X23]
+        code.push_back(0x9E660000U);            // FMOV X0, D0 (elem0 | (elem0 << 32))
+        code.push_back(0x9E660042U);            // FMOV X2, D2 (elem2 | (elem2 << 32))
+        code.push_back(0xB94002E1U);            // LDR W1, [X23, #0]
+        code.push_back(0xAA018021U);            // ORR X1, X1, X1, LSL #32
+        code.push_back(0xEB01001FU);            // CMP X0, X1
+        failBranchSites.push_back(code.size());
+        code.push_back(0);
+        code.push_back(0xB9400AE3U);            // LDR W3, [X23, #8]
+        code.push_back(0xAA038063U);            // ORR X3, X3, X3, LSL #32
+        code.push_back(0xEB03005FU);            // CMP X2, X3
+        failBranchSites.push_back(code.size());
+        code.push_back(0);
+
+        // Print "CR\n" to UART0 MMIO (0x20A0C0020) and halt cleanly
+        emitMov64(code, 9, 0x20A0C0020ULL);
+        code.push_back(0xD280086AU); // MOV X10, #'C'
+        code.push_back(0xB900012AU); // STR W10, [X9]
+        code.push_back(0xD2800A4AU); // MOV X10, #'R'
+        code.push_back(0xB900012AU); // STR W10, [X9]
+        code.push_back(0xD280014AU); // MOV X10, #'\n'
+        code.push_back(0xB900012AU); // STR W10, [X9]
+        const size_t okWaitIdx = code.size();
+        code.push_back(0xD503207FU); // WFI
+        code.push_back(emitB(code.size(), okWaitIdx));
+
+        const size_t failIdx = code.size();
+        for (size_t site : failBranchSites) {
+            code[site] = emitBne(site, failIdx);
+        }
+        emitMov64(code, 9, 0x20A0C0020ULL);
+        code.push_back(0xB900013CU); // STR W28, [X9]
+        code.push_back(0xD28008CAU); // MOV X10, #'F'
+        code.push_back(0xB900012AU); // STR W10, [X9]
+        code.push_back(0xD280014AU); // MOV X10, #'\n'
+        code.push_back(0xB900012AU); // STR W10, [X9]
+        const size_t failWaitIdx = code.size();
+        code.push_back(0xD503207FU); // WFI
+        code.push_back(emitB(code.size(), failWaitIdx));
+
+        // Align data section to 16-byte boundary (multiple of 4 uint32 words)
+        while ((code.size() & 3U) != 0U) code.push_back(0xD503201FU); // NOP
+
+        constexpr uint64_t kCodePa = 0x805008000ULL;
+        auto patchMov64 = [&](size_t idx, uint32_t rd, uint64_t val) {
+            code[idx + 0] = 0xD2800000U | ((val & 0xFFFFU) << 5) | rd;
+            code[idx + 1] = 0xF2A00000U | (((val >> 16) & 0xFFFFU) << 5) | rd;
+            code[idx + 2] = 0xF2C00000U | (((val >> 32) & 0xFFFFU) << 5) | rd;
+            code[idx + 3] = 0xF2E00000U | (((val >> 48) & 0xFFFFU) << 5) | rd;
+        };
+
+        // Append AES data
+        patchMov64(x20PatchIdx, 20U, kCodePa + code.size() * 4ULL);
+        for (int r = 0; r < 11; ++r) {
+            for (int w = 0; w < 4; ++w) code.push_back(kAes128RkWords[r][w]);
+        }
+        for (int w = 0; w < 4; ++w) code.push_back(kAesPtWords[w]);
+        for (int w = 0; w < 4; ++w) code.push_back(kAesCtWords[w]);
+
+        // Append SHA-256 data ("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq" -> 2 blocks)
+        patchMov64(x21PatchIdx, 21U, kCodePa + code.size() * 4ULL);
+        for (int w = 0; w < 8; ++w) code.push_back(kSha256Init[w]);
+        for (int w = 0; w < 64; ++w) code.push_back(kSha256K[w]);
+        {
+            static const char kMsg2[] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+            std::array<uint8_t, 128> blks{};
+            std::memcpy(blks.data(), kMsg2, 56U);
+            blks[56] = 0x80U;
+            // bit length = 56 * 8 = 448 = 0x1C0 big-endian at [120..127]
+            blks[126] = 0x01U;
+            blks[127] = 0xC0U;
+            for (size_t off = 0; off < 128U; off += 4U) {
+                code.push_back(readLe32(blks.data() + off));
+            }
+        }
+        for (int w = 0; w < 8; ++w) code.push_back(kSha256Exp2Blk[w]);
+
+        // Append SHA-1 data ("abc")
+        patchMov64(x22PatchIdx, 22U, kCodePa + code.size() * 4ULL);
+        for (int w = 0; w < 4; ++w) code.push_back(kSha1Init[w]); // q0 (+0)
+        code.push_back(kSha1Init[4]);                              // s4 (+16)
+        code.push_back(0U); code.push_back(0U); code.push_back(0U);
+        for (int w = 0; w < 4; ++w) code.push_back(kSha1K[w]);    // q2 (+32)
+        {
+            std::array<uint8_t, 64> blk{};
+            blk[0] = 'a'; blk[1] = 'b'; blk[2] = 'c'; blk[3] = 0x80U;
+            blk[63] = 24U;
+            for (size_t off = 0; off < 64U; off += 4U) {
+                code.push_back(readLe32(blk.data() + off));       // q3..q6 (+48..+96)
+            }
+        }
+        for (int w = 0; w < 4; ++w) code.push_back(kSha1ExpAbc[w]); // q7 (+112)
+        code.push_back(kSha1ExpAbc[4]);                              // s32 (+128)
+        code.push_back(0U); code.push_back(0U); code.push_back(0U);
+
+        // Append LD3R test vector
+        patchMov64(x23PatchIdx, 23U, kCodePa + code.size() * 4ULL);
+        code.push_back(0x11223344U);
+        code.push_back(0x55667788U);
+        code.push_back(0x99AABBCCU);
+
+        const auto cryptoMachO = buildMiniArm64MachO(code);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(cryptoMachO.data()), static_cast<std::streamsize>(cryptoMachO.size()));
+        }
+        assert(vm.start(cfg));
+        bool sawCr = false;
+        for (int i = 0; i < 40; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] CR")) {
+                    sawCr = true;
+                    break;
+                }
+                if (endsWith(l, "F")) {
+                    std::cerr << "ARM64 Part F Crypto KAT hit FAIL branch: " << l << "\n";
+                    return 1;
+                }
+            }
+            if (sawCr) break;
+        }
+        if (!sawCr) {
+            const auto stErr = vm.status();
+            std::cerr << "Part F sawCr=false insns=" << stErr.instructionsExecuted
+                      << " pc=0x" << std::hex << stErr.guestPc << std::dec
+                      << " halt=" << stErr.haltReason << "\n";
+        }
+        assert(sawCr);
+        vm.stop();
+        std::cout << "Part F ARMv8 Crypto KAT (AES-128 FIPS-197 Enc/Dec, SHA-1, Multi-Block SHA-256, LD3R/LD4R, ID_AA64ISAR0_EL1) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK\n";
     return 0;
 }

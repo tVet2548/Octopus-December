@@ -289,6 +289,76 @@ uint32_t crc32UpdateWord(uint32_t crc, uint64_t data, uint8_t bytes, bool castag
     return crc;
 }
 
+inline uint32_t rotl32(uint32_t v, uint32_t n) {
+    n &= 31U;
+    return (n == 0U) ? v : ((v << n) | (v >> (32U - n)));
+}
+
+inline uint32_t rotr32(uint32_t v, uint32_t n) {
+    n &= 31U;
+    return (n == 0U) ? v : ((v >> n) | (v << (32U - n)));
+}
+
+inline uint8_t aesXtime(uint8_t x) {
+    return static_cast<uint8_t>((x << 1) ^ ((x & 0x80U) ? 0x1BU : 0U));
+}
+
+inline uint8_t aesGfMul(uint8_t a, uint8_t b) {
+    uint8_t p = 0U;
+    for (int i = 0; i < 8; ++i) {
+        if ((b & 1U) != 0U) p ^= a;
+        a = aesXtime(a);
+        b >>= 1U;
+    }
+    return p;
+}
+
+constexpr uint8_t kAesSbox[256] = {
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16
+};
+
+constexpr uint8_t kAesInvSbox[256] = {
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d
+};
+
+constexpr uint8_t kAesShiftRows[16] = {
+    0, 5, 10, 15,  4, 9, 14, 3,  8, 13, 2, 7,  12, 1, 6, 11
+};
+
+constexpr uint8_t kAesInvShiftRows[16] = {
+    0, 13, 10, 7,  4, 1, 14, 11,  8, 5, 2, 15,  12, 9, 6, 3
+};
+
 } // namespace
 
 D10ApMachine::~D10ApMachine() {
@@ -2324,7 +2394,7 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
             case encodeSysReg(3, 0, 0, 4, 0): val = 0x0000000000000011ULL; break;  // ID_AA64PFR0_EL1 (EL0=A64, EL1=A64)
             case encodeSysReg(3, 0, 0, 4, 1): val = 0ULL; break;                   // ID_AA64PFR1_EL1
             case encodeSysReg(3, 0, 0, 5, 0): val = 0x0000000010305406ULL; break;  // ID_AA64DFR0_EL1
-            case encodeSysReg(3, 0, 0, 6, 0): val = 0x0000000000010000ULL; break;  // ID_AA64ISAR0_EL1 (CRC32=1; AES/SHA disabled)
+            case encodeSysReg(3, 0, 0, 6, 0): val = 0x0000000000011120ULL; break;  // ID_AA64ISAR0_EL1 (AES=2/PMULL, SHA1=1, SHA2=1/SHA256, CRC32=1)
             case encodeSysReg(3, 0, 0, 6, 1): val = 0ULL; break;                   // ID_AA64ISAR1_EL1
             case encodeSysReg(3, 0, 0, 7, 0): val = 0x0000000000101122ULL; break;  // ID_AA64MMFR0_EL1 (TGran16=1!)
             case encodeSysReg(3, 0, 0, 7, 1): val = 0ULL; break;                   // ID_AA64MMFR1_EL1
@@ -4910,11 +4980,11 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
             return true;
         }
     }
-    if ((insn & 0xBFC0E000U) == 0x0D40C000U || (insn & 0xBFC0E000U) == 0x0DC0C000U) { // LD1R..LD4R replicate
+    if ((insn & 0xBFDFD000U) == 0x0D40C000U || (insn & 0xBFC0D000U) == 0x0DC0C000U) { // LD1R..LD4R replicate
         const bool q = ((insn >> 30) & 1U) != 0U;
         const bool postIdx = ((insn >> 23) & 1U) != 0U;
         const uint32_t rm = (insn >> 16) & 0x1FU;
-        const uint32_t selem = ((((insn >> 12) & 1U) << 1) | ((insn >> 21) & 1U)) + 1U;
+        const uint32_t selem = ((((insn >> 13) & 1U) << 1) | ((insn >> 21) & 1U)) + 1U;
         const uint32_t size = (insn >> 10) & 0x3U;
         const uint32_t rn = (insn >> 5) & 0x1FU;
         const uint32_t rt = insn & 0x1FU;
@@ -5533,6 +5603,209 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
                 cpu.vLo[rd] = doubleToBits(res);
             }
             cpu.vHi[rd] = 0ULL;
+            cpu.pc = nextPc;
+            return true;
+        }
+    }
+
+    // 12f. ARMv8.0-A Cryptographic Extensions: AES (AESE/AESD/AESMC/AESIMC), SHA1 (SHA1C/P/M/H/SU0/SU1), SHA256 (SHA256H/H2/SU0/SU1)
+    if ((insn & 0xFFFE0C00U) == 0x4E280800U) { // Crypto AES 2-reg (size=00)
+        const uint32_t opcode = (insn >> 12) & 0x1FU;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+        if (opcode >= 0x04U && opcode <= 0x07U) {
+            auto loadBytes = [&](uint32_t vreg, uint8_t out[16]) {
+                const uint64_t lo = cpu.vLo[vreg];
+                const uint64_t hi = cpu.vHi[vreg];
+                for (int i = 0; i < 8; ++i) {
+                    out[i] = static_cast<uint8_t>((lo >> (i * 8)) & 0xFFULL);
+                    out[8 + i] = static_cast<uint8_t>((hi >> (i * 8)) & 0xFFULL);
+                }
+            };
+            auto storeBytes = [&](uint32_t vreg, const uint8_t in[16]) {
+                uint64_t lo = 0ULL;
+                uint64_t hi = 0ULL;
+                for (int i = 0; i < 8; ++i) {
+                    lo |= (static_cast<uint64_t>(in[i]) << (i * 8));
+                    hi |= (static_cast<uint64_t>(in[8 + i]) << (i * 8));
+                }
+                cpu.vLo[vreg] = lo;
+                cpu.vHi[vreg] = hi;
+            };
+            uint8_t nBytes[16]{};
+            uint8_t dBytes[16]{};
+            uint8_t out[16]{};
+            loadBytes(rn, nBytes);
+            if (opcode == 0x04U) { // AESE Vd.16B, Vn.16B
+                loadBytes(rd, dBytes);
+                uint8_t xored[16]{};
+                for (int i = 0; i < 16; ++i) xored[i] = dBytes[i] ^ nBytes[i];
+                for (int i = 0; i < 16; ++i) out[i] = kAesSbox[xored[kAesShiftRows[i]]];
+            } else if (opcode == 0x05U) { // AESD Vd.16B, Vn.16B
+                loadBytes(rd, dBytes);
+                uint8_t xored[16]{};
+                for (int i = 0; i < 16; ++i) xored[i] = dBytes[i] ^ nBytes[i];
+                for (int i = 0; i < 16; ++i) out[i] = kAesInvSbox[xored[kAesInvShiftRows[i]]];
+            } else if (opcode == 0x06U) { // AESMC Vd.16B, Vn.16B
+                for (int c = 0; c < 4; ++c) {
+                    const uint8_t s0 = nBytes[c * 4 + 0];
+                    const uint8_t s1 = nBytes[c * 4 + 1];
+                    const uint8_t s2 = nBytes[c * 4 + 2];
+                    const uint8_t s3 = nBytes[c * 4 + 3];
+                    out[c * 4 + 0] = aesXtime(s0) ^ aesXtime(s1) ^ s1 ^ s2 ^ s3;
+                    out[c * 4 + 1] = s0 ^ aesXtime(s1) ^ aesXtime(s2) ^ s2 ^ s3;
+                    out[c * 4 + 2] = s0 ^ s1 ^ aesXtime(s2) ^ aesXtime(s3) ^ s3;
+                    out[c * 4 + 3] = aesXtime(s0) ^ s0 ^ s1 ^ s2 ^ aesXtime(s3);
+                }
+            } else { // AESIMC Vd.16B, Vn.16B
+                for (int c = 0; c < 4; ++c) {
+                    const uint8_t s0 = nBytes[c * 4 + 0];
+                    const uint8_t s1 = nBytes[c * 4 + 1];
+                    const uint8_t s2 = nBytes[c * 4 + 2];
+                    const uint8_t s3 = nBytes[c * 4 + 3];
+                    out[c * 4 + 0] = aesGfMul(0x0EU, s0) ^ aesGfMul(0x0BU, s1) ^ aesGfMul(0x0DU, s2) ^ aesGfMul(0x09U, s3);
+                    out[c * 4 + 1] = aesGfMul(0x09U, s0) ^ aesGfMul(0x0EU, s1) ^ aesGfMul(0x0BU, s2) ^ aesGfMul(0x0DU, s3);
+                    out[c * 4 + 2] = aesGfMul(0x0DU, s0) ^ aesGfMul(0x09U, s1) ^ aesGfMul(0x0EU, s2) ^ aesGfMul(0x0BU, s3);
+                    out[c * 4 + 3] = aesGfMul(0x0BU, s0) ^ aesGfMul(0x0DU, s1) ^ aesGfMul(0x09U, s2) ^ aesGfMul(0x0EU, s3);
+                }
+            }
+            storeBytes(rd, out);
+            cpu.pc = nextPc;
+            return true;
+        }
+    }
+    if ((insn & 0xFFFE0C00U) == 0x5E280800U) { // Crypto SHA 2-reg: SHA1H(0), SHA1SU1(1), SHA256SU0(2)
+        const uint32_t opcode = (insn >> 12) & 0x1FU;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+        if (opcode == 0x00U) { // SHA1H Sd, Sn
+            const uint32_t s = static_cast<uint32_t>(cpu.vLo[rn] & 0xFFFFFFFFULL);
+            cpu.vLo[rd] = static_cast<uint64_t>(rotl32(s, 30U));
+            cpu.vHi[rd] = 0ULL;
+            cpu.pc = nextPc;
+            return true;
+        } else if (opcode == 0x01U) { // SHA1SU1 Vd.4S, Vn.4S
+            const uint32_t d[4] = {
+                static_cast<uint32_t>(cpu.vLo[rd]),
+                static_cast<uint32_t>(cpu.vLo[rd] >> 32),
+                static_cast<uint32_t>(cpu.vHi[rd]),
+                static_cast<uint32_t>(cpu.vHi[rd] >> 32)
+            };
+            const uint32_t n[4] = {
+                static_cast<uint32_t>(cpu.vLo[rn]),
+                static_cast<uint32_t>(cpu.vLo[rn] >> 32),
+                static_cast<uint32_t>(cpu.vHi[rn]),
+                static_cast<uint32_t>(cpu.vHi[rn] >> 32)
+            };
+            const uint32_t t0 = d[0] ^ n[1];
+            const uint32_t t1 = d[1] ^ n[2];
+            const uint32_t t2 = d[2] ^ n[3];
+            const uint32_t t3 = d[3];
+            const uint32_t r0 = rotl32(t0, 1U);
+            const uint32_t r1 = rotl32(t1, 1U);
+            const uint32_t r2 = rotl32(t2, 1U);
+            const uint32_t r3 = rotl32(t3 ^ r0, 1U);
+            cpu.vLo[rd] = static_cast<uint64_t>(r0) | (static_cast<uint64_t>(r1) << 32);
+            cpu.vHi[rd] = static_cast<uint64_t>(r2) | (static_cast<uint64_t>(r3) << 32);
+            cpu.pc = nextPc;
+            return true;
+        } else if (opcode == 0x02U) { // SHA256SU0 Vd.4S, Vn.4S
+            const uint32_t d[4] = {
+                static_cast<uint32_t>(cpu.vLo[rd]),
+                static_cast<uint32_t>(cpu.vLo[rd] >> 32),
+                static_cast<uint32_t>(cpu.vHi[rd]),
+                static_cast<uint32_t>(cpu.vHi[rd] >> 32)
+            };
+            const uint32_t n0 = static_cast<uint32_t>(cpu.vLo[rn]);
+            const uint32_t t[4] = { d[1], d[2], d[3], n0 };
+            uint32_t r[4]{};
+            for (int e = 0; e < 4; ++e) {
+                const uint32_t sigma0 = rotr32(t[e], 7U) ^ rotr32(t[e], 18U) ^ (t[e] >> 3U);
+                r[e] = d[e] + sigma0;
+            }
+            cpu.vLo[rd] = static_cast<uint64_t>(r[0]) | (static_cast<uint64_t>(r[1]) << 32);
+            cpu.vHi[rd] = static_cast<uint64_t>(r[2]) | (static_cast<uint64_t>(r[3]) << 32);
+            cpu.pc = nextPc;
+            return true;
+        }
+    }
+    if ((insn & 0xFFE08C00U) == 0x5E000000U) { // Crypto SHA 3-reg: SHA1C/P/M/SU0 (0..3), SHA256H/H2/SU1 (4..6)
+        const uint32_t opcode = (insn >> 12) & 0x7U;
+        const uint32_t rm = (insn >> 16) & 0x1FU;
+        const uint32_t rn = (insn >> 5) & 0x1FU;
+        const uint32_t rd = insn & 0x1FU;
+        if (opcode <= 6U) {
+            auto loadW4 = [&](uint32_t vreg, uint32_t out[4]) {
+                out[0] = static_cast<uint32_t>(cpu.vLo[vreg]);
+                out[1] = static_cast<uint32_t>(cpu.vLo[vreg] >> 32);
+                out[2] = static_cast<uint32_t>(cpu.vHi[vreg]);
+                out[3] = static_cast<uint32_t>(cpu.vHi[vreg] >> 32);
+            };
+            auto storeW4 = [&](uint32_t vreg, const uint32_t in[4]) {
+                cpu.vLo[vreg] = static_cast<uint64_t>(in[0]) | (static_cast<uint64_t>(in[1]) << 32);
+                cpu.vHi[vreg] = static_cast<uint64_t>(in[2]) | (static_cast<uint64_t>(in[3]) << 32);
+            };
+            uint32_t D[4]{}, N[4]{}, M[4]{};
+            loadW4(rd, D);
+            loadW4(rn, N);
+            loadW4(rm, M);
+            if (opcode <= 2U) { // SHA1C (0), SHA1P (1), SHA1M (2)
+                uint32_t X[4] = { D[0], D[1], D[2], D[3] };
+                uint32_t Y = N[0];
+                for (int e = 0; e < 4; ++e) {
+                    uint32_t f = 0U;
+                    if (opcode == 0U) {
+                        f = ((X[2] ^ X[3]) & X[1]) ^ X[3];             // SHAchoose(b, c, d)
+                    } else if (opcode == 1U) {
+                        f = X[1] ^ X[2] ^ X[3];                          // SHAparity(b, c, d)
+                    } else {
+                        f = (X[1] & X[2]) | ((X[1] | X[2]) & X[3]);      // SHAmajority(b, c, d)
+                    }
+                    const uint32_t tmp = Y + rotl32(X[0], 5U) + f + M[e];
+                    Y = X[3];
+                    X[3] = X[2];
+                    X[2] = rotl32(X[1], 30U);
+                    X[1] = X[0];
+                    X[0] = tmp;
+                }
+                storeW4(rd, X);
+            } else if (opcode == 3U) { // SHA1SU0 Vd.4S, Vn.4S, Vm.4S
+                const uint32_t op[4] = { D[2], D[3], N[0], N[1] };
+                uint32_t res[4]{};
+                for (int e = 0; e < 4; ++e) res[e] = D[e] ^ op[e] ^ M[e];
+                storeW4(rd, res);
+            } else if (opcode == 4U || opcode == 5U) { // SHA256H (4), SHA256H2 (5)
+                const bool isH2 = (opcode == 5U);
+                uint32_t X[4] = { isH2 ? N[0] : D[0], isH2 ? N[1] : D[1], isH2 ? N[2] : D[2], isH2 ? N[3] : D[3] };
+                uint32_t Y[4] = { isH2 ? D[0] : N[0], isH2 ? D[1] : N[1], isH2 ? D[2] : N[2], isH2 ? D[3] : N[3] };
+                for (int e = 0; e < 4; ++e) {
+                    const uint32_t ch = ((Y[1] ^ Y[2]) & Y[0]) ^ Y[2];
+                    const uint32_t maj = (X[0] & X[1]) | ((X[0] | X[1]) & X[2]);
+                    const uint32_t S1 = rotr32(Y[0], 6U) ^ rotr32(Y[0], 11U) ^ rotr32(Y[0], 25U);
+                    const uint32_t S0 = rotr32(X[0], 2U) ^ rotr32(X[0], 13U) ^ rotr32(X[0], 22U);
+                    const uint32_t t1 = Y[3] + S1 + ch + M[e];
+                    const uint32_t t2 = t1 + S0 + maj;
+                    Y[3] = Y[2];
+                    Y[2] = Y[1];
+                    Y[1] = Y[0];
+                    Y[0] = X[3] + t1;
+                    X[3] = X[2];
+                    X[2] = X[1];
+                    X[1] = X[0];
+                    X[0] = t2;
+                }
+                storeW4(rd, isH2 ? Y : X);
+            } else { // opcode == 6U: SHA256SU1 Vd.4S, Vn.4S, Vm.4S
+                auto sigma1 = [](uint32_t x) -> uint32_t {
+                    return rotr32(x, 17U) ^ rotr32(x, 19U) ^ (x >> 10U);
+                };
+                uint32_t res[4]{};
+                res[0] = D[0] + N[1] + sigma1(M[2]);
+                res[1] = D[1] + N[2] + sigma1(M[3]);
+                res[2] = D[2] + N[3] + sigma1(res[0]);
+                res[3] = D[3] + M[0] + sigma1(res[1]);
+                storeW4(rd, res);
+            }
             cpu.pc = nextPc;
             return true;
         }

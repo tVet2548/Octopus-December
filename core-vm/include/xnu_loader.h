@@ -61,6 +61,12 @@ struct LoadedXnuImage {
     uint32_t dtClearedExternalFlags = 0;
     uint64_t bootCpuTimebaseHz = 0;
     uint32_t dtPatchedClockProps = 0;
+    bool hasChosenNode = false;
+    uint32_t chosenRandomSeedLen = 0;
+    bool chosenRandomSeedNonZero = false;
+    uint32_t chosenPatchedProps = 0;
+    uint32_t chosenNvramLen = 0;
+    uint32_t chosenZeroLenProps = 0;
     std::string errorMessage;
 };
 

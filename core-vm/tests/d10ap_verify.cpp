@@ -268,7 +268,21 @@ int main() {
         {"clock-frequency", makeU64(0ULL)},
     };
     cpus.children = {cpu0, cpu1};
-    root.children = {cpus};
+
+    DtNode chosen;
+    chosen.props = {
+        {"name", makeBytes("chosen")},
+        {"random-seed", std::vector<uint8_t>{}},
+        {"nvram-proxy-data", std::vector<uint8_t>{}},
+        {"firmware-version", std::vector<uint8_t>{}},
+        {"boot-args", std::vector<uint8_t>{}},
+        {"debug-enabled", std::vector<uint8_t>{}},
+        {"secure-root-prefix", std::vector<uint8_t>{}},
+        {"dram-base", std::vector<uint8_t>{}},
+        {"unique-chip-id", std::vector<uint8_t>{}},
+        {"system-trusted", std::vector<uint8_t>{}},
+    };
+    root.children = {cpus, chosen};
 
     std::vector<uint8_t> dtBlob;
     serializeDt(root, dtBlob);
@@ -349,6 +363,12 @@ int main() {
     assert(img.dtPatchedClockProps >= 4U);
     assert(img.dtClearedExternalFlags >= 1U);
     assert(img.bootCpuState == "running");
+    assert(img.hasChosenNode);
+    assert(img.chosenRandomSeedLen == 64U);
+    assert(img.chosenRandomSeedNonZero);
+    assert(img.chosenNvramLen == 8192U);
+    assert(img.chosenPatchedProps >= 6U);
+    assert(img.chosenZeroLenProps == 0U);
 
     // Inspect materialized DeviceTree directly in Guest RAM
     const uint64_t dtOff = img.deviceTreePhys - kGuestDramBase;
@@ -358,11 +378,15 @@ int main() {
     assert(parsePos == img.deviceTreeBytes);
 
     const DtNode* ramCpus = nullptr;
+    const DtNode* ramChosen = nullptr;
     for (const auto& c : ramDt.children) {
         const auto* nm = findProp(c, "name");
-        if (nm && std::string(reinterpret_cast<const char*>(nm->val.data())) == "cpus") {
+        if (!nm) continue;
+        const std::string nameStr(reinterpret_cast<const char*>(nm->val.data()));
+        if (nameStr == "cpus") {
             ramCpus = &c;
-            break;
+        } else if (nameStr == "chosen") {
+            ramChosen = &c;
         }
     }
     assert(ramCpus != nullptr);
@@ -379,6 +403,35 @@ int main() {
     const auto* ramCpu1Clk = findProp(ramCpus->children[1], "clock-frequency");
     assert(ramCpu1Tb && ramCpu1Tb->val.size() == 8 && readLe64(ramCpu1Tb->val.data()) == 24000000ULL);
     assert(ramCpu1Clk && ramCpu1Clk->val.size() == 8 && readLe64(ramCpu1Clk->val.data()) == 2340000000ULL);
+
+    assert(ramChosen != nullptr);
+    const auto* ramSeed = findProp(*ramChosen, "random-seed");
+    assert(ramSeed && !ramSeed->externalFlag && ramSeed->val.size() == 64U);
+    bool seedNonZero = false;
+    for (uint8_t b : ramSeed->val) {
+        if (b != 0U) {
+            seedNonZero = true;
+            break;
+        }
+    }
+    assert(seedNonZero);
+    const auto* ramNvram = findProp(*ramChosen, "nvram-proxy-data");
+    assert(ramNvram && ramNvram->val.size() == 8192U && ramNvram->val[0] == 0x70U);
+    const auto* ramFwVer = findProp(*ramChosen, "firmware-version");
+    assert(ramFwVer && std::string(reinterpret_cast<const char*>(ramFwVer->val.data())) == "iBoot-4076.70.11");
+    const auto* ramBootArgs = findProp(*ramChosen, "boot-args");
+    assert(ramBootArgs && std::string(reinterpret_cast<const char*>(ramBootArgs->val.data())) == "-v serial=3 debug=0x14e");
+    const auto* ramDbgEn = findProp(*ramChosen, "debug-enabled");
+    assert(ramDbgEn && ramDbgEn->val.size() == 4U && readLe32(ramDbgEn->val.data()) == 1U);
+    const auto* ramSecRoot = findProp(*ramChosen, "secure-root-prefix");
+    assert(ramSecRoot && ramSecRoot->val.size() >= 1U && ramSecRoot->val[0] == 0U);
+    const auto* ramDramBase = findProp(*ramChosen, "dram-base");
+    assert(ramDramBase && ramDramBase->val.size() == 8U && readLe64(ramDramBase->val.data()) == kGuestDramBase);
+    const auto* ramSysTrusted = findProp(*ramChosen, "system-trusted");
+    assert(ramSysTrusted && ramSysTrusted->val.size() == 4U && readLe32(ramSysTrusted->val.data()) == 1U);
+    for (const auto& prop : ramChosen->props) {
+        assert(!prop.val.empty());
+    }
 
     // Part B: Live D10ApMachine boot + rtclock/timer register verification + UART + snapshot round-trip
     D10ApMachine vm;
@@ -445,6 +498,8 @@ int main() {
         std::string allLogs((std::istreambuf_iterator<char>(logIn)), std::istreambuf_iterator<char>());
         assert(allLogs.find("clockPropsPatched=") != std::string::npos);
         assert(allLogs.find("tb=24000000") != std::string::npos);
+        assert(allLogs.find("randomSeedLen=64") != std::string::npos);
+        assert(allLogs.find("nvramLen=8192") != std::string::npos);
         assert(allLogs.find("[CPU0_PERF]") != std::string::npos);
         assert(allLogs.find("] OK\n") != std::string::npos);
     }
@@ -569,6 +624,6 @@ int main() {
     }
 
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK\n";
     return 0;
 }

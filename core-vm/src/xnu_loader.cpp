@@ -13,10 +13,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -249,7 +251,94 @@ struct DeviceTreeSummary {
     uint64_t cpu0TimebaseHz = 0;
     uint32_t clearedExternalFlags = 0;
     uint32_t patchedClockProps = 0;
+    bool hasChosenNode = false;
+    uint32_t chosenRandomSeedLen = 0;
+    bool chosenRandomSeedNonZero = false;
+    uint32_t chosenPatchedProps = 0;
+    uint32_t chosenNvramLen = 0;
+    uint32_t chosenDebugEnabled = 0;
+    uint32_t chosenSecureRootLen = 0;
+    uint32_t chosenZeroLenProps = 0;
+    std::string chosenFirmwareVersion;
+    std::string chosenBootArgs;
 };
+
+constexpr size_t kChosenRandomSeedBytes = 64U;
+constexpr size_t kChosenNvramProxyBytes = 8192U;
+
+bool isAllZeroBytes(const std::vector<uint8_t>& buf) {
+    for (uint8_t b : buf) {
+        if (b != 0U) return false;
+    }
+    return true;
+}
+
+void fillSecureEntropy(std::vector<uint8_t>& out, size_t len) {
+    out.assign(len, 0U);
+    if (len == 0U) return;
+
+    size_t filled = 0U;
+    const int fd = ::open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        while (filled < len) {
+            const ssize_t rd = ::read(fd, out.data() + filled, len - filled);
+            if (rd <= 0) break;
+            filled += static_cast<size_t>(rd);
+        }
+        ::close(fd);
+    }
+
+    if (filled < len) {
+        std::random_device rd;
+        const uint64_t nowNs = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        std::seed_seq seq{
+            rd(),
+            rd(),
+            static_cast<uint32_t>(nowNs & 0xFFFFFFFFULL),
+            static_cast<uint32_t>((nowNs >> 32) & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(::getpid())
+        };
+        std::mt19937_64 rng(seq);
+        while (filled < len) {
+            const uint64_t w = rng();
+            for (int b = 0; b < 8 && filled < len; ++b) {
+                out[filled++] = static_cast<uint8_t>((w >> (b * 8)) & 0xFFU);
+            }
+        }
+    }
+
+    if (isAllZeroBytes(out)) {
+        out[0] = 0xA5U;
+        out[len - 1U] = 0x5AU;
+    }
+}
+
+std::vector<uint8_t> buildDefaultAppleNvramBuffer() {
+    // 8 KiB Apple/CHRP NVRAM buffer with valid "common" partition header (signature 0x70)
+    // and checksum so IONVRAM/AppleARMPE accepts `/chosen/nvram-proxy-data` cleanly.
+    std::vector<uint8_t> buf(kChosenNvramProxyBytes, 0U);
+    constexpr uint16_t kBlocks = static_cast<uint16_t>(kChosenNvramProxyBytes / 16U); // 0x200
+    buf[0] = 0x70U; // CHRP NVRAM common partition signature
+    buf[2] = static_cast<uint8_t>((kBlocks >> 8) & 0xFFU);
+    buf[3] = static_cast<uint8_t>(kBlocks & 0xFFU);
+    std::memcpy(buf.data() + 4, "common", 6U);
+    uint32_t sum = buf[0];
+    for (size_t i = 2U; i < 16U; ++i) {
+        sum += buf[i];
+    }
+    while (sum > 0xFFU) {
+        sum = (sum & 0xFFU) + (sum >> 8);
+    }
+    buf[1] = static_cast<uint8_t>(sum & 0xFFU);
+    return buf;
+}
+
+std::vector<uint8_t> makeDtCString(const std::string& s) {
+    std::vector<uint8_t> out(s.begin(), s.end());
+    out.push_back(0U);
+    return out;
+}
 
 bool looksLikeAsn1Container(const std::vector<uint8_t>& blob) {
     if (blob.size() < 8 || blob[0] != 0x30) return false;
@@ -427,7 +516,12 @@ void serializeAppleDtNodeRec(const DtNode& node, std::vector<uint8_t>& out, bool
     }
 }
 
-DeviceTreeSummary inspectAndPrepareAppleDeviceTree(std::vector<uint8_t>& blob, bool prepareForBoot) {
+DeviceTreeSummary inspectAndPrepareAppleDeviceTree(
+    std::vector<uint8_t>& blob,
+    bool prepareForBoot,
+    const std::string* bootCmdLine = nullptr,
+    bool verboseBoot = false) {
+
     DeviceTreeSummary out;
     if (blob.size() < 44U || looksLikeAsn1Container(blob)) {
         return out;
@@ -561,9 +655,140 @@ DeviceTreeSummary inspectAndPrepareAppleDeviceTree(std::vector<uint8_t>& blob, b
         break;
     }
 
+    // Locate or materialize `/chosen` node: seed 64-byte `random-seed` for XNU `early_random()`
+    // and guard adjacent iBoot runtime properties (`nvram-proxy-data`, `firmware-version`,
+    // `boot-args`, `debug-enabled`, `secure-root-prefix`, etc.) against 0-byte placeholders.
+    DtNode* chosenPtr = nullptr;
+    for (auto& child : root.children) {
+        const DtProperty* pName = findDtProp(child, "name");
+        if (pName && readDtCString(pName->value) == "chosen") {
+            chosenPtr = &child;
+            break;
+        }
+    }
+    if (chosenPtr == nullptr && prepareForBoot) {
+        DtNode chosenNode;
+        setDtPropValue(chosenNode, "name", makeDtCString("chosen"));
+        root.children.push_back(std::move(chosenNode));
+        chosenPtr = &root.children.back();
+        modified = true;
+    }
+
+    if (chosenPtr != nullptr) {
+        out.hasChosenNode = true;
+
+        if (prepareForBoot) {
+            // 1. `/chosen/random-seed`: mandatory 64 bytes of non-zero entropy for early_random()
+            const DtProperty* pSeed = findDtProp(*chosenPtr, "random-seed");
+            if (!pSeed || pSeed->value.size() != kChosenRandomSeedBytes || isAllZeroBytes(pSeed->value)) {
+                std::vector<uint8_t> seed;
+                fillSecureEntropy(seed, kChosenRandomSeedBytes);
+                setDtPropValue(*chosenPtr, "random-seed", seed);
+                out.chosenPatchedProps++;
+                modified = true;
+            }
+
+            // 2. `/chosen/nvram-proxy-data`: 8192-byte CHRP NVRAM buffer (avoid 0-len placeholder)
+            const DtProperty* pNvram = findDtProp(*chosenPtr, "nvram-proxy-data");
+            if (!pNvram || pNvram->value.size() < kChosenNvramProxyBytes) {
+                setDtPropValue(*chosenPtr, "nvram-proxy-data", buildDefaultAppleNvramBuffer());
+                out.chosenPatchedProps++;
+                modified = true;
+            }
+
+            // 3. `/chosen/firmware-version`: iOS 11.4.1 D10AP iBoot version C-string
+            const DtProperty* pFw = findDtProp(*chosenPtr, "firmware-version");
+            if (!pFw || pFw->value.empty() || readDtCString(pFw->value).empty()) {
+                setDtPropValue(*chosenPtr, "firmware-version", makeDtCString("iBoot-4076.70.11"));
+                out.chosenPatchedProps++;
+                modified = true;
+            }
+
+            // 4. `/chosen/boot-args`: synchronize active boot command line if missing or empty
+            const std::string targetArgs = (bootCmdLine && !bootCmdLine->empty()) ? *bootCmdLine : "serial=3";
+            const DtProperty* pArgs = findDtProp(*chosenPtr, "boot-args");
+            if (!pArgs || pArgs->value.empty() || readDtCString(pArgs->value).empty() ||
+                (bootCmdLine && readDtCString(pArgs->value) != targetArgs)) {
+                setDtPropValue(*chosenPtr, "boot-args", makeDtCString(targetArgs));
+                out.chosenPatchedProps++;
+                modified = true;
+            }
+
+            // 5. `/chosen/debug-enabled`: 4-byte LE uint32
+            const DtProperty* pDbg = findDtProp(*chosenPtr, "debug-enabled");
+            if (!pDbg || pDbg->value.size() < 4U) {
+                setDtPropValue(*chosenPtr, "debug-enabled", encodeDtUintSized(verboseBoot ? 1ULL : 0ULL, 4U));
+                out.chosenPatchedProps++;
+                modified = true;
+            }
+
+            // 6. `/chosen/secure-root-prefix`: valid NUL-terminated C-string (1 byte `""`, never 0 bytes)
+            const DtProperty* pSecRoot = findDtProp(*chosenPtr, "secure-root-prefix");
+            if (!pSecRoot || pSecRoot->value.empty()) {
+                setDtPropValue(*chosenPtr, "secure-root-prefix", std::vector<uint8_t>{0U});
+                out.chosenPatchedProps++;
+                modified = true;
+            }
+
+            // 7. Guard any other known iBoot `/chosen` placeholders that exist in DT with 0/undersized length
+            const struct {
+                const char* key;
+                size_t width;
+                uint64_t val;
+            } kChosenUintGuards[] = {
+                {"dram-base", 8U, kGuestDramBase},
+                {"dram-size", 8U, kVmMaxGuestRamBytes},
+                {"unique-chip-id", 8U, 0x0010D10A00015771ULL},
+                {"die-id", 8U, 0x0010D10A00015771ULL},
+                {"security-domain", 4U, 1ULL},
+                {"chip-epoch", 4U, 1ULL},
+                {"system-trusted", 4U, 1ULL},
+                {"production-cert", 4U, 1ULL},
+                {"effective-production-status-ap", 4U, 1ULL},
+                {"effective-security-mode-ap", 4U, 1ULL},
+                {"mix-n-match-prevention-status", 4U, 0ULL},
+                {"dram-vendor-id", 4U, 1ULL},
+            };
+            for (const auto& g : kChosenUintGuards) {
+                if (DtProperty* existing = findDtPropMut(*chosenPtr, g.key)) {
+                    if (existing->value.size() < g.width) {
+                        setDtPropValue(*chosenPtr, g.key, encodeDtUintSized(g.val, g.width));
+                        out.chosenPatchedProps++;
+                        modified = true;
+                    }
+                }
+            }
+        }
+
+        if (const DtProperty* pSeed = findDtProp(*chosenPtr, "random-seed")) {
+            out.chosenRandomSeedLen = static_cast<uint32_t>(pSeed->value.size());
+            out.chosenRandomSeedNonZero = !pSeed->value.empty() && !isAllZeroBytes(pSeed->value);
+        }
+        if (const DtProperty* pNvram = findDtProp(*chosenPtr, "nvram-proxy-data")) {
+            out.chosenNvramLen = static_cast<uint32_t>(pNvram->value.size());
+        }
+        if (const DtProperty* pFw = findDtProp(*chosenPtr, "firmware-version")) {
+            out.chosenFirmwareVersion = readDtCString(pFw->value);
+        }
+        if (const DtProperty* pArgs = findDtProp(*chosenPtr, "boot-args")) {
+            out.chosenBootArgs = readDtCString(pArgs->value);
+        }
+        if (const DtProperty* pDbg = findDtProp(*chosenPtr, "debug-enabled")) {
+            out.chosenDebugEnabled = static_cast<uint32_t>(readDtUint(*pDbg));
+        }
+        if (const DtProperty* pSecRoot = findDtProp(*chosenPtr, "secure-root-prefix")) {
+            out.chosenSecureRootLen = static_cast<uint32_t>(pSecRoot->value.size());
+        }
+        for (const auto& prop : chosenPtr->props) {
+            if (prop.value.empty()) {
+                out.chosenZeroLenProps++;
+            }
+        }
+    }
+
     if (prepareForBoot && modified) {
         std::vector<uint8_t> rebuilt;
-        rebuilt.reserve(blob.size() + 64U);
+        rebuilt.reserve(blob.size() + 8704U);
         serializeAppleDtNodeRec(root, rebuilt, true);
         blob = std::move(rebuilt);
     }
@@ -1454,6 +1679,10 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
         }
     }
 
+    const std::string bootCmdLine = verboseBoot
+        ? (safeMode ? "-v -x serial=3" : "-v serial=3 debug=0x14e")
+        : (safeMode ? "-x serial=3" : "serial=3");
+
     // Map real DeviceTree right after kernel image (inside [physBase .. topOfKernelData))
     uint64_t topOff = (kernelLoadOffset + totalKernelSpan + 0x3FFFULL) & ~0x3FFFULL;
     uint64_t dtPhys = 0;
@@ -1466,7 +1695,7 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
             std::string dtFmt, dtErr;
             bool dtEnc = false;
             if (decodeAnyPayloadBytes(dtRaw, dtDecoded, dtFmt, dtEnc, dtErr)) {
-                const auto dtSum = inspectAndPrepareAppleDeviceTree(dtDecoded, true);
+                const auto dtSum = inspectAndPrepareAppleDeviceTree(dtDecoded, true, &bootCmdLine, verboseBoot);
                 if (dtSum.valid && topOff + dtDecoded.size() + 0x20000ULL < guestRamSize) {
                     std::memcpy(guestRam + topOff, dtDecoded.data(), dtDecoded.size());
                     dtPhys = guestPhysBase + topOff;
@@ -1485,6 +1714,12 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     result.dtClearedExternalFlags = dtSum.clearedExternalFlags;
                     result.bootCpuTimebaseHz = dtSum.cpu0TimebaseHz;
                     result.dtPatchedClockProps = dtSum.patchedClockProps;
+                    result.hasChosenNode = dtSum.hasChosenNode;
+                    result.chosenRandomSeedLen = dtSum.chosenRandomSeedLen;
+                    result.chosenRandomSeedNonZero = dtSum.chosenRandomSeedNonZero;
+                    result.chosenPatchedProps = dtSum.chosenPatchedProps;
+                    result.chosenNvramLen = dtSum.chosenNvramLen;
+                    result.chosenZeroLenProps = dtSum.chosenZeroLenProps;
                 } else if (!dtSum.valid) {
                     DualLogger::instance().log(
                         LogStream::UartKernel,
@@ -1516,9 +1751,7 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
     args.machineType = kGuestChipId;
     args.deviceTreeP = dtVirt;
     args.deviceTreeLength = dtLen;
-    std::snprintf(args.commandLine, sizeof(args.commandLine), "%s",
-                  verboseBoot ? (safeMode ? "-v -x serial=3" : "-v serial=3 debug=0x14e")
-                              : (safeMode ? "-x serial=3" : "serial=3"));
+    std::snprintf(args.commandLine, sizeof(args.commandLine), "%s", bootCmdLine.c_str());
     args.memSizeActual = guestRamSize;
     std::memcpy(guestRam + topOff, &args, sizeof(args));
 
@@ -1635,6 +1868,56 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                 if (!foundCpus) {
                     oss << " /cpus=NOT_FOUND";
                 }
+
+                bool foundChosen = false;
+                for (const auto& child : ramRoot.children) {
+                    const DtProperty* pName = findDtProp(child, "name");
+                    if (!pName || readDtCString(pName->value) != "chosen") continue;
+                    foundChosen = true;
+                    const DtProperty* pSeed = findDtProp(child, "random-seed");
+                    const DtProperty* pNvram = findDtProp(child, "nvram-proxy-data");
+                    const DtProperty* pFw = findDtProp(child, "firmware-version");
+                    const DtProperty* pArgs = findDtProp(child, "boot-args");
+                    const DtProperty* pDbg = findDtProp(child, "debug-enabled");
+                    const DtProperty* pSec = findDtProp(child, "secure-root-prefix");
+
+                    const size_t seedLen = pSeed ? pSeed->value.size() : 0U;
+                    const bool seedNonZero = pSeed && !pSeed->value.empty() && !isAllZeroBytes(pSeed->value);
+                    const size_t nvramLen = pNvram ? pNvram->value.size() : 0U;
+                    const std::string fwStr = pFw ? readDtCString(pFw->value) : "-";
+                    const std::string argsStr = pArgs ? readDtCString(pArgs->value) : "-";
+                    const uint32_t dbgVal = (pDbg && pDbg->value.size() >= 4U)
+                        ? static_cast<uint32_t>(readDtUint(*pDbg)) : 0U;
+                    const size_t secLen = pSec ? pSec->value.size() : 0U;
+
+                    std::string zeroPropNames;
+                    uint32_t zeroPropCnt = 0U;
+                    for (const auto& prop : child.props) {
+                        if (prop.value.empty()) {
+                            zeroPropCnt++;
+                            if (!zeroPropNames.empty()) zeroPropNames += ",";
+                            zeroPropNames += prop.name;
+                        }
+                    }
+
+                    oss << " /chosen(props=" << child.props.size()
+                        << ",randomSeedLen=" << seedLen
+                        << ",nonZero=" << (seedNonZero ? "YES" : "NO")
+                        << ",nvramLen=" << nvramLen
+                        << ",fwVer=\"" << fwStr << "\""
+                        << ",bootArgs=\"" << argsStr << "\""
+                        << ",debugEnabled=" << dbgVal
+                        << ",secRootLen=" << secLen
+                        << ",zeroLenProps=" << zeroPropCnt;
+                    if (!zeroPropNames.empty()) {
+                        oss << "[" << zeroPropNames << "]";
+                    }
+                    oss << ")";
+                    break;
+                }
+                if (!foundChosen) {
+                    oss << " /chosen=NOT_FOUND";
+                }
                 dtReadbackDiag = oss.str();
             } else {
                 dtReadbackDiag = "ramParse=FAILED (header/node invalid at rbDtPhys)";
@@ -1642,10 +1925,12 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
         }
     }
 
-    char dtLogBuf[320];
+    char dtLogBuf[512];
     if (result.hasDeviceTree) {
         std::snprintf(dtLogBuf, sizeof(dtLogBuf),
-                      "DT=%s VA=0x%llx PA=0x%llx len=%u extFlagsCleared=%u clockPropsPatched=%u cpus=%u cpu0=%s reg=0x%llx id=%u tb=%llu state=\"%s\"%s",
+                      "DT=%s VA=0x%llx PA=0x%llx len=%u extFlagsCleared=%u clockPropsPatched=%u "
+                      "cpus=%u cpu0=%s reg=0x%llx id=%u tb=%llu state=\"%s\"%s "
+                      "chosenPatched=%u randomSeedLen=%u nvramLen=%u",
                       result.deviceTreeModel.c_str(),
                       static_cast<unsigned long long>(argsReadBack.deviceTreeP),
                       static_cast<unsigned long long>(dtPhys),
@@ -1658,7 +1943,10 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                       result.bootCpuId,
                       static_cast<unsigned long long>(result.bootCpuTimebaseHz),
                       result.bootCpuState.c_str(),
-                      result.cpu0StatePatched ? "(patched->running)" : "");
+                      result.cpu0StatePatched ? "(patched->running)" : "",
+                      result.chosenPatchedProps,
+                      result.chosenRandomSeedLen,
+                      result.chosenNvramLen);
     } else {
         std::snprintf(dtLogBuf, sizeof(dtLogBuf), "no DT");
     }
@@ -1668,10 +1956,11 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
         "[XNU_LOADER] Loaded real ARM64 Mach-O (" + result.sourceFormat +
         ", segs=" + std::to_string(mapped) + ", " + dtLogBuf + ")");
 
-    char bootDiagBuf[512];
-    std::snprintf(bootDiagBuf, sizeof(bootDiagBuf),
+    std::ostringstream bootDiag;
+    char hdrBuf[512];
+    std::snprintf(hdrBuf, sizeof(hdrBuf),
                   "[XNU_LOADER_DT_DIAG] bootArgsPA=0x%llx rev=%u ver=%u virtBase=0x%llx physBase=0x%llx "
-                  "topOfKernelData=0x%llx dtP=0x%llx dtLen=%u cmd=\"%s\" | %s",
+                  "topOfKernelData=0x%llx dtP=0x%llx dtLen=%u cmd=\"%s\" | ",
                   static_cast<unsigned long long>(result.bootArgsPhys),
                   argsReadBack.revision,
                   argsReadBack.version,
@@ -1680,9 +1969,9 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                   static_cast<unsigned long long>(argsReadBack.topOfKernelData),
                   static_cast<unsigned long long>(argsReadBack.deviceTreeP),
                   argsReadBack.deviceTreeLength,
-                  argsReadBack.commandLine,
-                  dtReadbackDiag.c_str());
-    DualLogger::instance().log(LogStream::UartKernel, bootDiagBuf);
+                  argsReadBack.commandLine);
+    bootDiag << hdrBuf << dtReadbackDiag;
+    DualLogger::instance().log(LogStream::UartKernel, bootDiag.str());
     return result;
 }
 

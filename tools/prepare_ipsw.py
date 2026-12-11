@@ -614,6 +614,133 @@ def patch_apple_devicetree_clocks(
     return _serialize_adt_tree_ordered(root), patched_count
 
 
+CHOSEN_RANDOM_SEED_BYTES = 64
+CHOSEN_NVRAM_PROXY_BYTES = 8192
+GUEST_DRAM_BASE = 0x800000000
+GUEST_DRAM_SIZE = 1536 * 1024 * 1024
+
+
+def _generate_random_seed(length: int = CHOSEN_RANDOM_SEED_BYTES) -> bytes:
+    seed = bytearray(os.urandom(length))
+    if not any(seed):
+        seed[0] = 0xA5
+        seed[-1] = 0x5A
+    return bytes(seed)
+
+
+def _build_default_apple_nvram_buffer() -> bytes:
+    buf = bytearray(CHOSEN_NVRAM_PROXY_BYTES)
+    blocks = CHOSEN_NVRAM_PROXY_BYTES // 16  # 0x200
+    buf[0] = 0x70  # CHRP NVRAM "common" partition signature
+    buf[2] = (blocks >> 8) & 0xFF
+    buf[3] = blocks & 0xFF
+    buf[4:10] = b"common"
+    cksum = buf[0] + sum(buf[2:16])
+    while cksum > 0xFF:
+        cksum = (cksum & 0xFF) + (cksum >> 8)
+    buf[1] = cksum & 0xFF
+    return bytes(buf)
+
+
+def _set_ordered_prop(props: List[Tuple[str, bytes]], key: str, value: bytes) -> None:
+    for idx, (k, _) in enumerate(props):
+        if k == key:
+            props[idx] = (key, value)
+            return
+    props.append((key, value))
+
+
+def _find_ordered_prop(props: List[Tuple[str, bytes]], key: str) -> Optional[bytes]:
+    for k, v in props:
+        if k == key:
+            return v
+    return None
+
+
+def patch_apple_devicetree_chosen(
+    blob: bytes,
+    boot_args: str = "serial=3",
+    debug_enabled: int = 0,
+) -> Tuple[bytes, int]:
+    """
+    Populates `/chosen/random-seed` with 64 bytes of OS entropy (`os.urandom(64)`)
+    so XNU `early_random()` succeeds, and guards adjacent `/chosen` properties
+    (`nvram-proxy-data`, `firmware-version`, `boot-args`, `debug-enabled`,
+    `secure-root-prefix`, etc.) against 0-byte placeholders.
+    """
+    root, _ = _parse_adt_node_ordered(blob, 0, 0)
+    patched_count = 0
+
+    chosen_node: Optional[Dict[str, Any]] = None
+    for child in root["children"]:
+        name_val = _find_ordered_prop(child["props"], "name")
+        if name_val is not None and name_val.split(b"\x00", 1)[0] == b"chosen":
+            chosen_node = child
+            break
+
+    if chosen_node is None:
+        chosen_node = {"props": [("name", b"chosen\x00")], "children": []}
+        root["children"].append(chosen_node)
+        patched_count += 1
+
+    cprops = chosen_node["props"]
+
+    seed_val = _find_ordered_prop(cprops, "random-seed")
+    if seed_val is None or len(seed_val) != CHOSEN_RANDOM_SEED_BYTES or not any(seed_val):
+        _set_ordered_prop(cprops, "random-seed", _generate_random_seed(CHOSEN_RANDOM_SEED_BYTES))
+        patched_count += 1
+
+    nvram_val = _find_ordered_prop(cprops, "nvram-proxy-data")
+    if nvram_val is None or len(nvram_val) < CHOSEN_NVRAM_PROXY_BYTES:
+        _set_ordered_prop(cprops, "nvram-proxy-data", _build_default_apple_nvram_buffer())
+        patched_count += 1
+
+    fw_val = _find_ordered_prop(cprops, "firmware-version")
+    if fw_val is None or len(fw_val.split(b"\x00", 1)[0]) == 0:
+        _set_ordered_prop(cprops, "firmware-version", b"iBoot-4076.70.11\x00")
+        patched_count += 1
+
+    args_val = _find_ordered_prop(cprops, "boot-args")
+    if args_val is None or len(args_val.split(b"\x00", 1)[0]) == 0:
+        _set_ordered_prop(cprops, "boot-args", boot_args.encode("ascii") + b"\x00")
+        patched_count += 1
+
+    dbg_val = _find_ordered_prop(cprops, "debug-enabled")
+    if dbg_val is None or len(dbg_val) < 4:
+        _set_ordered_prop(cprops, "debug-enabled", struct.pack("<I", debug_enabled & 0xFFFFFFFF))
+        patched_count += 1
+
+    sec_val = _find_ordered_prop(cprops, "secure-root-prefix")
+    if sec_val is None or len(sec_val) == 0:
+        _set_ordered_prop(cprops, "secure-root-prefix", b"\x00")
+        patched_count += 1
+
+    chosen_uint_guards = [
+        ("dram-base", 8, GUEST_DRAM_BASE),
+        ("dram-size", 8, GUEST_DRAM_SIZE),
+        ("unique-chip-id", 8, 0x0010D10A00015771),
+        ("die-id", 8, 0x0010D10A00015771),
+        ("security-domain", 4, 1),
+        ("chip-epoch", 4, 1),
+        ("system-trusted", 4, 1),
+        ("production-cert", 4, 1),
+        ("effective-production-status-ap", 4, 1),
+        ("effective-security-mode-ap", 4, 1),
+        ("mix-n-match-prevention-status", 4, 0),
+        ("dram-vendor-id", 4, 1),
+    ]
+    for key, width, val in chosen_uint_guards:
+        cur = _find_ordered_prop(cprops, key)
+        if cur is not None and len(cur) < width:
+            packed = struct.pack("<Q", val) if width == 8 else struct.pack("<I", val & 0xFFFFFFFF)
+            _set_ordered_prop(cprops, key, packed)
+            patched_count += 1
+
+    if patched_count == 0:
+        return blob, 0
+    return _serialize_adt_tree_ordered(root), patched_count
+
+
 def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
     """
     Recursively parses an Apple DeviceTree (`n_properties`, `n_children`, followed by
@@ -675,6 +802,35 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
                     cpu0_clock_hz = clk_val
         break
 
+    chosen_found = False
+    chosen_random_seed_len = 0
+    chosen_random_seed_nonzero = False
+    chosen_nvram_len = 0
+    chosen_firmware_version = ""
+    chosen_boot_args = ""
+    chosen_debug_enabled: Optional[int] = None
+    chosen_secure_root_len = 0
+    chosen_zero_len_props: List[str] = []
+
+    for child in root["children"]:
+        cname = child["props"].get("name", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        if cname != "chosen":
+            continue
+        chosen_found = True
+        ch_props = child["props"]
+        seed_b = ch_props.get("random-seed", b"")
+        chosen_random_seed_len = len(seed_b)
+        chosen_random_seed_nonzero = len(seed_b) > 0 and any(seed_b)
+        chosen_nvram_len = len(ch_props.get("nvram-proxy-data", b""))
+        chosen_firmware_version = ch_props.get("firmware-version", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        chosen_boot_args = ch_props.get("boot-args", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        dbg_b = ch_props.get("debug-enabled", b"")
+        if len(dbg_b) >= 4:
+            chosen_debug_enabled = struct.unpack_from("<I", dbg_b, 0)[0]
+        chosen_secure_root_len = len(ch_props.get("secure-root-prefix", b""))
+        chosen_zero_len_props = [k for k, v in ch_props.items() if len(v) == 0]
+        break
+
     return {
         "valid": True,
         "root_properties": len(raw_props),
@@ -688,11 +844,20 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
         "cpu0_timebase_hz": cpu0_timebase_hz,
         "cpu0_clock_hz": cpu0_clock_hz,
         "cpus_timebase_hz": cpus_timebase_hz,
+        "chosen_found": chosen_found,
+        "chosen_random_seed_len": chosen_random_seed_len,
+        "chosen_random_seed_nonzero": chosen_random_seed_nonzero,
+        "chosen_nvram_len": chosen_nvram_len,
+        "chosen_firmware_version": chosen_firmware_version,
+        "chosen_boot_args": chosen_boot_args,
+        "chosen_debug_enabled": chosen_debug_enabled,
+        "chosen_secure_root_len": chosen_secure_root_len,
+        "chosen_zero_len_props": chosen_zero_len_props,
     }
 
 
 def build_synthetic_devicetree(model: str = "iPhone9,1", compatible: str = "D10AP") -> bytes:
-    """Builds a real binary Apple DeviceTree with `/cpus/cpu0` topology (used by self-tests)."""
+    """Builds a real binary Apple DeviceTree with `/cpus/cpu0` + `/chosen` placeholders (used by self-tests)."""
     cpu0_blob = _serialize_adt_node(
         [
             ("name", b"cpu0\x00"),
@@ -705,6 +870,18 @@ def build_synthetic_devicetree(model: str = "iPhone9,1", compatible: str = "D10A
         [],
     )
     cpus_blob = _serialize_adt_node([("name", b"cpus\x00")], [cpu0_blob])
+    chosen_blob = _serialize_adt_node(
+        [
+            ("name", b"chosen\x00"),
+            ("random-seed", b""),
+            ("nvram-proxy-data", b""),
+            ("firmware-version", b""),
+            ("boot-args", b""),
+            ("debug-enabled", b""),
+            ("secure-root-prefix", b""),
+        ],
+        [],
+    )
     root_entries: List[Tuple[str, bytes]] = [
         ("name", b"device-tree\x00"),
         ("model", model.encode("ascii") + b"\x00"),
@@ -713,7 +890,7 @@ def build_synthetic_devicetree(model: str = "iPhone9,1", compatible: str = "D10A
         ("board-id", struct.pack("<I", 0x08)),
         ("chip-id", struct.pack("<I", 0x8010)),
     ]
-    return _serialize_adt_node(root_entries, [cpus_blob])
+    return _serialize_adt_node(root_entries, [cpus_blob, chosen_blob])
 
 
 def build_dummy_arm64_macho_stub(service_name: str) -> bytes:
@@ -1153,9 +1330,11 @@ def prepare_sandbox_from_ipsw(ipsw_path: Path, out_sandbox_dir: Path) -> Dict[st
         dt_payload, dt_format = decompress_im4p_payload(dt_im4p, require_decompression=True)
         dt_payload, dt_cleared_ext = normalize_apple_devicetree_flags(dt_payload)
         dt_payload, dt_patched_clocks = patch_apple_devicetree_clocks(dt_payload)
+        dt_payload, dt_patched_chosen = patch_apple_devicetree_chosen(dt_payload)
         dt_info = parse_apple_devicetree(dt_payload)
         dt_info["cleared_external_flags"] = dt_cleared_ext
         dt_info["patched_clock_props"] = dt_patched_clocks
+        dt_info["patched_chosen_props"] = dt_patched_chosen
         (firmware_dir / "devicetree.d10ap.raw").write_bytes(dt_payload)
         (firmware_dir / "devicetree.raw").write_bytes(dt_payload)
 
@@ -1355,6 +1534,16 @@ def run_self_test() -> None:
         assert result["devicetree_verification"]["cpu0_reg"] == 0
         assert result["devicetree_verification"]["cpu0_state"] == "running"
         assert result["devicetree_verification"]["cpu0_timebase_hz"] == APPLE_A10_TIMEBASE_HZ
+        assert result["devicetree_verification"]["chosen_found"] is True
+        assert result["devicetree_verification"]["chosen_random_seed_len"] == CHOSEN_RANDOM_SEED_BYTES
+        assert result["devicetree_verification"]["chosen_random_seed_nonzero"] is True
+        assert result["devicetree_verification"]["chosen_nvram_len"] == CHOSEN_NVRAM_PROXY_BYTES
+        assert result["devicetree_verification"]["chosen_firmware_version"].startswith("iBoot-")
+        assert result["devicetree_verification"]["chosen_boot_args"] == "serial=3"
+        assert result["devicetree_verification"]["chosen_debug_enabled"] == 0
+        assert result["devicetree_verification"]["chosen_secure_root_len"] >= 1
+        assert result["devicetree_verification"]["chosen_zero_len_props"] == []
+        assert result["devicetree_verification"]["patched_chosen_props"] >= 6
 
         # Verify patching on multi-CPU DT with zero timebase-frequency (32-bit & 64-bit) & zero clock-frequency
         cpu0_zero = _serialize_adt_node(
@@ -1385,10 +1574,15 @@ def run_self_test() -> None:
         )
         patched_zero_dt, patched_cnt = patch_apple_devicetree_clocks(zero_dt)
         assert patched_cnt == 4
+        patched_zero_dt, patched_chosen_cnt = patch_apple_devicetree_chosen(patched_zero_dt)
+        assert patched_chosen_cnt >= 7  # created /chosen + 6 core properties
         parsed_zero_dt = parse_apple_devicetree(patched_zero_dt)
         assert parsed_zero_dt["cpu0_timebase_hz"] == APPLE_A10_TIMEBASE_HZ
         assert parsed_zero_dt["cpu0_clock_hz"] == APPLE_A10_CLOCK_HZ
         assert parsed_zero_dt["cpus_timebase_hz"] == [APPLE_A10_TIMEBASE_HZ, APPLE_A10_TIMEBASE_HZ]
+        assert parsed_zero_dt["chosen_found"] is True
+        assert parsed_zero_dt["chosen_random_seed_len"] == CHOSEN_RANDOM_SEED_BYTES
+        assert parsed_zero_dt["chosen_random_seed_nonzero"] is True
         # Verify 64-bit property length preserved on cpu1
         ordered_root, _ = _parse_adt_node_ordered(patched_zero_dt, 0, 0)
         cpu1_props = dict(ordered_root["children"][0]["children"][1]["props"])
@@ -1405,6 +1599,8 @@ def run_self_test() -> None:
             "devicetree_model": result["devicetree_verification"]["metadata"]["model"],
             "cpu0_reg": result["devicetree_verification"]["cpu0_reg"],
             "cpu0_timebase_hz": result["devicetree_verification"]["cpu0_timebase_hz"],
+            "chosen_random_seed_len": result["devicetree_verification"]["chosen_random_seed_len"],
+            "chosen_nvram_len": result["devicetree_verification"]["chosen_nvram_len"],
             "rootfs_format": result["rootfs_image_format"],
         }))
 

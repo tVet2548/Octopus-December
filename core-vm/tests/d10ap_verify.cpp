@@ -466,6 +466,16 @@ int main() {
     const auto* ramCpu0Clk = findProp(ramCpus->children[0], "clock-frequency");
     assert(ramCpu0Tb && ramCpu0Tb->val.size() == 4 && readLe32(ramCpu0Tb->val.data()) == 24000000U);
     assert(ramCpu0Clk && ramCpu0Clk->val.size() == 4 && readLe32(ramCpu0Clk->val.data()) == 2340000000U);
+    const auto* ramCpu0Fixed = findProp(ramCpus->children[0], "fixed-frequency");
+    const auto* ramCpu0Periph = findProp(ramCpus->children[0], "peripheral-frequency");
+    const auto* ramCpu0Bus = findProp(ramCpus->children[0], "bus-frequency");
+    const auto* ramCpu0Mem = findProp(ramCpus->children[0], "memory-frequency");
+    assert(ramCpu0Fixed && ramCpu0Fixed->val.size() == 8 && readLe64(ramCpu0Fixed->val.data()) == 24000000ULL);
+    assert(ramCpu0Periph && ramCpu0Periph->val.size() == 8 && readLe64(ramCpu0Periph->val.data()) == 24000000ULL);
+    assert(ramCpu0Bus && ramCpu0Bus->val.size() == 8 && readLe64(ramCpu0Bus->val.data()) == 100000000ULL);
+    assert(ramCpu0Mem && ramCpu0Mem->val.size() == 8 && readLe64(ramCpu0Mem->val.data()) == 1600000000ULL);
+    const auto* ramWdtIds = findProp(ramArmIo->children[0], "clock-ids");
+    assert(ramWdtIds && ramWdtIds->val.size() == 4 && readLe32(ramWdtIds->val.data()) == 4U);
 
     const auto* ramCpu1Tb = findProp(ramCpus->children[1], "timebase-frequency");
     const auto* ramCpu1Clk = findProp(ramCpus->children[1], "clock-frequency");
@@ -2189,7 +2199,149 @@ int main() {
         std::cout << "Part J WDT (/arm-io/wdt 24MHz DT patch + 0x2102B0000 MMIO + SafeMode Reset) OK\n";
     }
 
+    // Part K: AppleT801xIO / AppleT8010IO clock table (`clock-frequencies` array + `/cpus/cpu0` 64-bit clocks + missing WDT props)
+    {
+        auto makeU64PairK = [](uint64_t a, uint64_t b) {
+            std::vector<uint8_t> out = makeU64(a);
+            const auto tail = makeU64(b);
+            out.insert(out.end(), tail.begin(), tail.end());
+            return out;
+        };
+        auto makeRangesK = [](uint64_t child, uint64_t parent, uint64_t len) {
+            std::vector<uint8_t> out = makeU64(child);
+            const auto p = makeU64(parent);
+            const auto l = makeU64(len);
+            out.insert(out.end(), p.begin(), p.end());
+            out.insert(out.end(), l.begin(), l.end());
+            return out;
+        };
+
+        // Scenario K1: real D10AP-like DT where `/cpus/cpu0` already has `tb=24M` + `clk=2.34G`,
+        // lacks `fixed-frequency`/`peripheral-frequency`/`bus-frequency`/`memory-frequency`,
+        // `/arm-io` has a 66-entry zero-filled `clock-frequencies` array + `usbphy-frequency=0`,
+        // and `/arm-io/wdt` has `clock-ids=[260]` (`>=256`) and NO `clock-frequency`.
+        DtNode rootK1;
+        rootK1.props = {
+            {"name", makeBytes("device-tree")},
+            {"model", makeBytes("iPhone9,1")},
+            {"compatible", makeBytes("iPhone9,1\0D10AP\0AppleARM")},
+        };
+        DtNode cpu0K1;
+        cpu0K1.props = {
+            {"name", makeBytes("cpu0")},
+            {"device_type", makeBytes("cpu")},
+            {"reg", makeU32(0)},
+            {"cpu-id", makeU32(0)},
+            {"state", makeBytes("running")},
+            {"timebase-frequency", makeU32(24000000U)},
+            {"clock-frequency", makeU32(2340000000U)},
+        };
+        DtNode cpusK1;
+        cpusK1.props = {{"name", makeBytes("cpus")}};
+        cpusK1.children = {cpu0K1};
+
+        std::vector<uint8_t> zeroFreqArr(66U * 4U, 0U);
+        // Put one custom non-zero clock in slot 10 (100 MHz) to ensure non-zero slots are preserved
+        zeroFreqArr[10U * 4U + 0] = 0x00U;
+        zeroFreqArr[10U * 4U + 1] = 0xE1U;
+        zeroFreqArr[10U * 4U + 2] = 0xF5U;
+        zeroFreqArr[10U * 4U + 3] = 0x05U; // 100,000,000 LE
+
+        DtNode wdtK1;
+        wdtK1.props = {
+            {"name", makeBytes("wdt")},
+            {"compatible", makeBytes("wdt,t8010\0wdt,s5l8960x")},
+            {"reg", makeU64PairK(0x102B0000ULL, 0x4000ULL)},
+            {"clock-ids", makeU32(260U)},
+        };
+        DtNode armIoK1;
+        armIoK1.props = {
+            {"name", makeBytes("arm-io")},
+            {"ranges", makeRangesK(0ULL, 0x200000000ULL, 0x20000000ULL)},
+            {"clock-frequencies", zeroFreqArr},
+            {"usbphy-frequency", makeU32(0U)},
+        };
+        armIoK1.children = {wdtK1};
+        rootK1.children = {cpusK1, armIoK1};
+
+        std::vector<uint8_t> dtBlobK1;
+        serializeDt(rootK1, dtBlobK1);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobK1.data()), static_cast<std::streamsize>(dtBlobK1.size()));
+        }
+
+        const LoadedXnuImage imgK1 = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgK1.ok);
+        assert(imgK1.bootCpuFixedHz == 24000000ULL);
+        assert(imgK1.bootCpuPeripheralHz == 24000000ULL);
+        assert(imgK1.bootCpuBusHz == 100000000ULL);
+        assert(imgK1.bootCpuMemoryHz == 1600000000ULL);
+        assert(imgK1.hasWdtNode);
+        assert(imgK1.wdtHasClockIds);
+        assert(imgK1.wdtClockId0 == 260U);
+        assert(imgK1.wdtClockAfterHz == 24000000ULL);
+        assert(imgK1.armIoClkFreqArrayCount == 66U);
+        assert(imgK1.armIoClkFreqArrayPatched == 65U); // 65 zeros patched, slot 10 preserved!
+        assert(imgK1.armIoClkFreqArrayZeroLeft == 0U);
+
+        // Read back directly from Guest RAM
+        DtNode ramDtK1;
+        size_t posK1 = 0U;
+        assert(parseDt(ram.data() + (imgK1.deviceTreePhys - kGuestDramBase), imgK1.deviceTreeBytes, posK1, ramDtK1));
+        assert(posK1 == imgK1.deviceTreeBytes);
+
+        const DtNode* ramArmIoK1 = nullptr;
+        const DtNode* ramCpusK1 = nullptr;
+        for (const auto& c : ramDtK1.children) {
+            const auto* nm = findProp(c, "name");
+            if (!nm) continue;
+            const std::string s(reinterpret_cast<const char*>(nm->val.data()));
+            if (s == "arm-io") ramArmIoK1 = &c;
+            else if (s == "cpus") ramCpusK1 = &c;
+        }
+        assert(ramArmIoK1 && ramCpusK1);
+        const auto* rbFixed = findProp(ramCpusK1->children[0], "fixed-frequency");
+        assert(rbFixed && rbFixed->val.size() == 8U && readLe64(rbFixed->val.data()) == 24000000ULL);
+        const auto* rbFreqs = findProp(*ramArmIoK1, "clock-frequencies");
+        assert(rbFreqs && rbFreqs->val.size() == 66U * 4U);
+        assert(readLe32(rbFreqs->val.data() + 4U * 4U) == 24000000U);   // slot (260 - 256) == 24MHz
+        assert(readLe32(rbFreqs->val.data() + 10U * 4U) == 100000000U); // preserved non-zero slot 10
+        const auto* rbUsbPhy = findProp(*ramArmIoK1, "usbphy-frequency");
+        assert(rbUsbPhy && rbUsbPhy->val.size() == 4U && readLe32(rbUsbPhy->val.data()) == 24000000U);
+        const auto* rbWdtClk = findProp(ramArmIoK1->children[0], "clock-frequency");
+        assert(rbWdtClk && rbWdtClk->val.size() == 4U && readLe32(rbWdtClk->val.data()) == 24000000U);
+
+        // Verify [XNU_LOADER_DT_DIAG] logged exact RAM values
+        {
+            std::ifstream logIn(tempRoot / "logs" / "uart_kernel.log");
+            std::string allLogs((std::istreambuf_iterator<char>(logIn)), std::istreambuf_iterator<char>());
+            assert(allLogs.find("fixed=24000000,periph=24000000,bus=100000000,mem=1600000000") != std::string::npos);
+            assert(allLogs.find("clkFreqs=66(patched=65,zeroLeft=0)") != std::string::npos);
+            assert(allLogs.find("clkIds=[260],clkFreqSlot=24000000") != std::string::npos);
+        }
+
+        // Scenario K2: `/arm-io/wdt` missing both `clock-ids` and `clock-frequency` -> inserts `clock-ids=[4]` + `clock-frequency=24MHz`
+        DtNode rootK2 = rootK1;
+        rootK2.children[1].props.erase(rootK2.children[1].props.begin() + 2); // remove clock-frequencies
+        rootK2.children[1].children[0].props.pop_back(); // remove clock-ids
+        std::vector<uint8_t> dtBlobK2;
+        serializeDt(rootK2, dtBlobK2);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobK2.data()), static_cast<std::streamsize>(dtBlobK2.size()));
+        }
+        const LoadedXnuImage imgK2 = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgK2.ok);
+        assert(imgK2.hasWdtNode);
+        assert(imgK2.wdtHasClockIds && imgK2.wdtClockId0 == 4U);
+        assert(imgK2.wdtClockAfterHz == 24000000ULL);
+        std::cout << "Part K AppleT8010IO Clock Table (cpu0 64-bit clocks, arm-io clock-frequencies[66], wdt clock-ids=[260]/[4]) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK\n";
     return 0;
 }

@@ -48,6 +48,8 @@ TARGET_BUILD_VERSION = "15G77"
 TARGET_IOS_VERSION = "11.4.1"
 APPLE_A10_TIMEBASE_HZ = 24_000_000
 APPLE_A10_CLOCK_HZ = 2_340_000_000
+APPLE_A10_BUS_CLOCK_HZ = 100_000_000
+APPLE_A10_MEM_CLOCK_HZ = 1_600_000_000
 
 PARAVIRT_OVERRIDE_TARGETS = [
     "/usr/libexec/awdd",
@@ -549,21 +551,26 @@ def _patch_dt_uint_prop(
     target_val: int,
     only_if_zero: bool,
     create_if_missing: bool,
+    create_width: int = 4,
+    widen_to_create_width: bool = False,
 ) -> bool:
     for idx, (k, v) in enumerate(props):
         if k == key:
             if len(v) > 8:
                 return False  # Preserve vector/array clock properties
             cur_val = _decode_dt_uint(v)
-            needs_width_fix = len(v) < 4
-            should_update = (cur_val == 0) if only_if_zero else (cur_val != target_val or needs_width_fix)
+            width = 8 if len(v) >= 8 else 4
+            if widen_to_create_width and create_width >= 8 and width < 8:
+                width = 8
+            needs_width_fix = len(v) < width
+            should_update = ((cur_val == 0) if only_if_zero else (cur_val != target_val)) or needs_width_fix
             if should_update:
-                width = 8 if len(v) >= 8 else 4
-                props[idx] = (k, _encode_dt_uint_matching_len(target_val, width))
+                val_to_write = cur_val if (only_if_zero and cur_val != 0) else target_val
+                props[idx] = (k, _encode_dt_uint_matching_len(val_to_write, width))
                 return True
             return False
     if create_if_missing:
-        props.append((key, struct.pack("<I", target_val & 0xFFFFFFFF)))
+        props.append((key, _encode_dt_uint_matching_len(target_val, create_width)))
         return True
     return False
 
@@ -586,11 +593,14 @@ def patch_apple_devicetree_clocks(
     blob: bytes,
     timebase_hz: int = APPLE_A10_TIMEBASE_HZ,
     fallback_clock_hz: int = APPLE_A10_CLOCK_HZ,
+    bus_clock_hz: int = APPLE_A10_BUS_CLOCK_HZ,
+    mem_clock_hz: int = APPLE_A10_MEM_CLOCK_HZ,
 ) -> Tuple[bytes, int]:
     """
-    Patches `/cpus` and `/cpus/cpu*` DeviceTree `timebase-frequency` to 24,000,000 Hz
-    (preserving 32-bit/64-bit property length), non-zero `/cpus` `clock-frequency` if zero,
-    and `/arm-io/wdt` + any zero scalar `clock-frequency` under `/arm-io` to 24,000,000 Hz.
+    Patches `/cpus` and `/cpus/cpu*` DeviceTree 64-bit clocks (`timebase-frequency`,
+    `clock-frequency`, `fixed-frequency`, `peripheral-frequency`, `bus-frequency`,
+    `memory-frequency`), `/arm-io/wdt` (`clock-frequency` + `clock-ids`),
+    `/arm-io` `"clock-frequencies"` uint32 array zeros, and zero scalar `/arm-io` clocks.
     """
     root, _ = _parse_adt_node_ordered(blob, 0, 0)
     patched_count = 0
@@ -602,10 +612,20 @@ def patch_apple_devicetree_clocks(
                 c_name = v.split(b"\x00", 1)[0].decode("ascii", errors="replace")
                 break
         if c_name == "cpus":
-            if _patch_dt_uint_prop(child["props"], "timebase-frequency", timebase_hz, only_if_zero=True, create_if_missing=False):
-                patched_count += 1
-            if _patch_dt_uint_prop(child["props"], "clock-frequency", fallback_clock_hz, only_if_zero=True, create_if_missing=False):
-                patched_count += 1
+            for key, target, widen in (
+                ("timebase-frequency", timebase_hz, False),
+                ("clock-frequency", fallback_clock_hz, False),
+                ("fixed-frequency", timebase_hz, True),
+                ("peripheral-frequency", timebase_hz, True),
+                ("bus-frequency", bus_clock_hz, True),
+                ("memory-frequency", mem_clock_hz, True),
+            ):
+                if _patch_dt_uint_prop(
+                    child["props"], key, target,
+                    only_if_zero=True, create_if_missing=False,
+                    create_width=8, widen_to_create_width=widen,
+                ):
+                    patched_count += 1
 
             for cpu_node in child["children"]:
                 n_str = ""
@@ -618,13 +638,29 @@ def patch_apple_devicetree_clocks(
                 if not (t_str == "cpu" or n_str.startswith("cpu")):
                     continue
 
-                if _patch_dt_uint_prop(cpu_node["props"], "timebase-frequency", timebase_hz, only_if_zero=False, create_if_missing=True):
+                if _patch_dt_uint_prop(
+                    cpu_node["props"], "timebase-frequency", timebase_hz,
+                    only_if_zero=False, create_if_missing=True, create_width=8,
+                ):
                     patched_count += 1
-                if _patch_dt_uint_prop(cpu_node["props"], "clock-frequency", fallback_clock_hz, only_if_zero=True, create_if_missing=False):
-                    patched_count += 1
+                for key, target, widen in (
+                    ("clock-frequency", fallback_clock_hz, False),
+                    ("fixed-frequency", timebase_hz, True),
+                    ("peripheral-frequency", timebase_hz, True),
+                    ("bus-frequency", bus_clock_hz, True),
+                    ("memory-frequency", mem_clock_hz, True),
+                ):
+                    if _patch_dt_uint_prop(
+                        cpu_node["props"], key, target,
+                        only_if_zero=True, create_if_missing=True,
+                        create_width=8, widen_to_create_width=widen,
+                    ):
+                        patched_count += 1
         elif c_name == "arm-io":
+            wdt_clock_id0: Optional[int] = None
+
             def _walk_arm_io(node: Dict[str, Any]) -> None:
-                nonlocal patched_count
+                nonlocal patched_count, wdt_clock_id0
                 props = node["props"]
                 n_val = _find_ordered_prop(props, "name")
                 c_val = _find_ordered_prop(props, "compatible")
@@ -635,6 +671,13 @@ def patch_apple_devicetree_clocks(
                         patched_count += 1
                     if _patch_dt_uint_prop(props, "timebase-frequency", timebase_hz, only_if_zero=True, create_if_missing=False):
                         patched_count += 1
+                    clk_ids_b = _find_ordered_prop(props, "clock-ids")
+                    if clk_ids_b is None or len(clk_ids_b) < 4:
+                        _set_ordered_prop(props, "clock-ids", struct.pack("<I", 4))
+                        patched_count += 1
+                        wdt_clock_id0 = 4
+                    else:
+                        wdt_clock_id0 = struct.unpack_from("<I", clk_ids_b, 0)[0]
                 else:
                     if _patch_dt_uint_prop(props, "clock-frequency", timebase_hz, only_if_zero=True, create_if_missing=False):
                         patched_count += 1
@@ -644,6 +687,29 @@ def patch_apple_devicetree_clocks(
                     _walk_arm_io(ch)
 
             _walk_arm_io(child)
+
+            if _patch_dt_uint_prop(child["props"], "usbphy-frequency", timebase_hz, only_if_zero=True, create_if_missing=False):
+                patched_count += 1
+
+            min_wdt_need = max(66, (wdt_clock_id0 - 256) + 1) if (wdt_clock_id0 is not None and wdt_clock_id0 >= 256) else 0
+            clk_freqs_b = _find_ordered_prop(child["props"], "clock-frequencies")
+            if clk_freqs_b is None and min_wdt_need > 0:
+                _set_ordered_prop(child["props"], "clock-frequencies", struct.pack(f"<{min_wdt_need}I", *([timebase_hz] * min_wdt_need)))
+                patched_count += min_wdt_need
+            elif clk_freqs_b is not None and (len(clk_freqs_b) >= 4 or min_wdt_need > 0):
+                count = max(len(clk_freqs_b) // 4, min_wdt_need)
+                arr = bytearray(clk_freqs_b[: count * 4])
+                if len(arr) < count * 4:
+                    arr.extend(b"\x00" * (count * 4 - len(arr)))
+                slots_patched = 0
+                for idx in range(count):
+                    cur_v = struct.unpack_from("<I", arr, idx * 4)[0]
+                    if cur_v == 0:
+                        struct.pack_into("<I", arr, idx * 4, timebase_hz)
+                        slots_patched += 1
+                if slots_patched > 0 or len(arr) != len(clk_freqs_b):
+                    _set_ordered_prop(child["props"], "clock-frequencies", bytes(arr))
+                    patched_count += max(slots_patched, 1)
 
     if patched_count == 0:
         return blob, 0
@@ -869,8 +935,11 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
 
     arm_io_found = False
     arm_io_nodes_count = 0
+    arm_io_clk_freqs_count = 0
+    arm_io_clk_freqs_zero_count = 0
     wdt_found = False
     wdt_clock_hz = 0
+    wdt_clock_ids: List[int] = []
     arm_io_zero_clock_nodes: List[str] = []
 
     for child in root["children"]:
@@ -878,9 +947,14 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
         if cname != "arm-io":
             continue
         arm_io_found = True
+        clk_freqs_b = child["props"].get("clock-frequencies", b"")
+        arm_io_clk_freqs_count = len(clk_freqs_b) // 4
+        if arm_io_clk_freqs_count > 0:
+            vals = struct.unpack_from(f"<{arm_io_clk_freqs_count}I", clk_freqs_b, 0)
+            arm_io_clk_freqs_zero_count = sum(1 for v in vals if v == 0)
 
         def _inspect_arm_io(n: Dict[str, Any]) -> None:
-            nonlocal arm_io_nodes_count, wdt_found, wdt_clock_hz
+            nonlocal arm_io_nodes_count, wdt_found, wdt_clock_hz, wdt_clock_ids
             arm_io_nodes_count += 1
             nprops = n["props"]
             n_str = nprops.get("name", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
@@ -892,11 +966,27 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
             if _is_wdt_device_node(n_str, comp_str):
                 wdt_found = True
                 wdt_clock_hz = _decode_dt_uint(nprops.get("clock-frequency", b""))
+                ids_b = nprops.get("clock-ids", b"")
+                if len(ids_b) >= 4:
+                    cnt = len(ids_b) // 4
+                    wdt_clock_ids = list(struct.unpack_from(f"<{cnt}I", ids_b, 0))
             for ch in n["children"]:
                 _inspect_arm_io(ch)
 
         _inspect_arm_io(child)
         break
+
+    cpu0_fixed_hz = 0
+    for child in root["children"]:
+        cname = child["props"].get("name", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        if cname == "cpus":
+            for cpu in child["children"]:
+                cprops = cpu["props"]
+                n_str = cprops.get("name", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                if n_str == "cpu0":
+                    cpu0_fixed_hz = _decode_dt_uint(cprops.get("fixed-frequency", b""))
+                    break
+            break
 
     return {
         "valid": True,
@@ -910,6 +1000,7 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
         "cpu0_state": cpu0_state,
         "cpu0_timebase_hz": cpu0_timebase_hz,
         "cpu0_clock_hz": cpu0_clock_hz,
+        "cpu0_fixed_hz": cpu0_fixed_hz,
         "cpus_timebase_hz": cpus_timebase_hz,
         "chosen_found": chosen_found,
         "chosen_random_seed_len": chosen_random_seed_len,
@@ -922,8 +1013,11 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
         "chosen_zero_len_props": chosen_zero_len_props,
         "arm_io_found": arm_io_found,
         "arm_io_nodes_count": arm_io_nodes_count,
+        "arm_io_clk_freqs_count": arm_io_clk_freqs_count,
+        "arm_io_clk_freqs_zero_count": arm_io_clk_freqs_zero_count,
         "wdt_found": wdt_found,
         "wdt_clock_hz": wdt_clock_hz,
+        "wdt_clock_ids": wdt_clock_ids,
         "arm_io_zero_clock_nodes": arm_io_zero_clock_nodes,
     }
 
@@ -1670,10 +1764,18 @@ def run_self_test() -> None:
             [],
         )
         arm_io_zero = _serialize_adt_node(
-            [("name", b"arm-io\x00"), ("ranges", struct.pack("<QQQ", 0, 0x200000000, 0x20000000))],
+            [
+                ("name", b"arm-io\x00"),
+                ("ranges", struct.pack("<QQQ", 0, 0x200000000, 0x20000000)),
+                ("clock-frequencies", struct.pack("<66I", *([0] * 66))),
+            ],
             [
                 _serialize_adt_node(
-                    [("name", b"wdt\x00"), ("compatible", b"wdt,s5l8960x\x00"), ("clock-frequency", struct.pack("<I", 0))],
+                    [
+                        ("name", b"wdt\x00"),
+                        ("compatible", b"wdt,s5l8960x\x00"),
+                        ("clock-ids", struct.pack("<I", 260)),
+                    ],
                     [],
                 ),
                 _serialize_adt_node(
@@ -1691,23 +1793,30 @@ def run_self_test() -> None:
             [_serialize_adt_node([("name", b"cpus\x00")], [cpu0_zero, cpu1_zero64]), arm_io_zero],
         )
         patched_zero_dt, patched_cnt = patch_apple_devicetree_clocks(zero_dt)
-        assert patched_cnt == 6  # cpu0(2) + cpu1(2) + wdt(1) + spi0(1), i2c0 untouched
+        # cpu0(2 updated + 4 created=6) + cpu1(2 updated + 4 created=6) + wdt(clock-frequency created=1) + spi0(1) + clock-frequencies(66) = 80
+        assert patched_cnt == 80
         patched_zero_dt, patched_chosen_cnt = patch_apple_devicetree_chosen(patched_zero_dt)
         assert patched_chosen_cnt >= 7  # created /chosen + 6 core properties
         parsed_zero_dt = parse_apple_devicetree(patched_zero_dt)
         assert parsed_zero_dt["cpu0_timebase_hz"] == APPLE_A10_TIMEBASE_HZ
         assert parsed_zero_dt["cpu0_clock_hz"] == APPLE_A10_CLOCK_HZ
+        assert parsed_zero_dt["cpu0_fixed_hz"] == APPLE_A10_TIMEBASE_HZ
         assert parsed_zero_dt["cpus_timebase_hz"] == [APPLE_A10_TIMEBASE_HZ, APPLE_A10_TIMEBASE_HZ]
         assert parsed_zero_dt["arm_io_found"] is True
+        assert parsed_zero_dt["arm_io_clk_freqs_count"] == 66
+        assert parsed_zero_dt["arm_io_clk_freqs_zero_count"] == 0
         assert parsed_zero_dt["wdt_found"] is True
         assert parsed_zero_dt["wdt_clock_hz"] == APPLE_A10_TIMEBASE_HZ
+        assert parsed_zero_dt["wdt_clock_ids"] == [260]
         assert parsed_zero_dt["arm_io_zero_clock_nodes"] == []
         assert parsed_zero_dt["chosen_found"] is True
         assert parsed_zero_dt["chosen_random_seed_len"] == CHOSEN_RANDOM_SEED_BYTES
         assert parsed_zero_dt["chosen_random_seed_nonzero"] is True
-        # Verify 64-bit property length preserved on cpu1 & spi0, and non-zero i2c0 preserved
+        # Verify 64-bit property length preserved on cpu1 & created 8B on cpu0 fixed-frequency, 64-bit on spi0, and i2c0 preserved
         ordered_root, _ = _parse_adt_node_ordered(patched_zero_dt, 0, 0)
+        cpu0_props = dict(ordered_root["children"][0]["children"][0]["props"])
         cpu1_props = dict(ordered_root["children"][0]["children"][1]["props"])
+        assert len(cpu0_props["fixed-frequency"]) == 8
         assert len(cpu1_props["timebase-frequency"]) == 8
         assert len(cpu1_props["clock-frequency"]) == 8
         spi0_props = dict(ordered_root["children"][1]["children"][1]["props"])

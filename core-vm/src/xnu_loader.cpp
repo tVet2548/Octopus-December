@@ -249,6 +249,10 @@ struct DeviceTreeSummary {
     std::string cpu0State;
     bool cpu0StatePatched = false;
     uint64_t cpu0TimebaseHz = 0;
+    uint64_t cpu0FixedHz = 0;
+    uint64_t cpu0PeripheralHz = 0;
+    uint64_t cpu0BusHz = 0;
+    uint64_t cpu0MemoryHz = 0;
     uint32_t clearedExternalFlags = 0;
     uint32_t patchedClockProps = 0;
     bool hasChosenNode = false;
@@ -264,7 +268,13 @@ struct DeviceTreeSummary {
     bool hasArmIoNode = false;
     uint32_t armIoNodesScanned = 0;
     uint32_t armIoClockPropsPatched = 0;
+    uint32_t armIoClkFreqArrayCount = 0;
+    uint32_t armIoClkFreqArrayPatched = 0;
+    uint32_t armIoClkFreqArrayZeroLeft = 0;
     bool hasWdtNode = false;
+    bool wdtHasClockIds = false;
+    uint32_t wdtClockId0 = 0;
+    std::string wdtClockIdsStr;
     std::string wdtCompatible;
     uint64_t wdtClockBeforeHz = 0;
     uint64_t wdtClockAfterHz = 0;
@@ -424,27 +434,53 @@ std::vector<uint8_t> encodeDtUintSized(uint64_t v, size_t widthBytes) {
     return out;
 }
 
-bool patchDtUintProp(DtNode& node, const char* key, uint64_t targetVal, bool onlyIfZero, bool createIfMissing) {
+bool patchDtUintProp(DtNode& node,
+                     const char* key,
+                     uint64_t targetVal,
+                     bool onlyIfZero,
+                     bool createIfMissing,
+                     size_t createWidthBytes = 4U,
+                     bool widenToCreateWidth = false) {
     if (DtProperty* existing = findDtPropMut(node, key)) {
         if (existing->value.size() > 8U) {
             return false; // Preserve array/vector clock properties (only patch scalar <= 8-byte props)
         }
         const uint64_t curVal = readDtUint(*existing);
-        const size_t width = (existing->value.size() >= 8U) ? 8U : 4U;
-        const bool needsWidthFix = (existing->value.size() < 4U);
-        const bool shouldUpdate = onlyIfZero ? (curVal == 0ULL) : (curVal != targetVal || needsWidthFix);
+        size_t width = (existing->value.size() >= 8U) ? 8U : 4U;
+        if (widenToCreateWidth && createWidthBytes >= 8U && width < 8U) {
+            width = 8U;
+        }
+        const bool needsWidthFix = (existing->value.size() < width);
+        const bool shouldUpdate = (onlyIfZero ? (curVal == 0ULL) : (curVal != targetVal)) || needsWidthFix;
         if (shouldUpdate) {
-            existing->value = encodeDtUintSized(targetVal, width);
+            const uint64_t valToWrite = (onlyIfZero && curVal != 0ULL) ? curVal : targetVal;
+            existing->value = encodeDtUintSized(valToWrite, width);
             existing->rawLengthFlags = static_cast<uint32_t>(existing->value.size() & 0x7FFFFFFFU);
             return true;
         }
         return false;
     }
     if (createIfMissing) {
-        setDtPropValue(node, key, encodeDtUintSized(targetVal, 4U));
+        setDtPropValue(node, key, encodeDtUintSized(targetVal, createWidthBytes));
         return true;
     }
     return false;
+}
+
+std::string formatDtUint32Array(const DtProperty* prop, size_t maxEntries = 8U) {
+    if (!prop || prop->value.size() < 4U) return "MISSING";
+    const size_t n = prop->value.size() / 4U;
+    std::string out = "[";
+    const size_t limit = std::min(n, maxEntries);
+    for (size_t i = 0; i < limit; ++i) {
+        if (i > 0U) out += ",";
+        out += std::to_string(readLe32(prop->value.data() + i * 4U));
+    }
+    if (n > limit) {
+        out += ",+" + std::to_string(n - limit) + "more";
+    }
+    out += "]";
+    return out;
 }
 
 std::string readDtCompatList(const DtProperty* prop) {
@@ -556,16 +592,25 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
             out.wdtClockBeforeHz = readDtUint(*pClkBefore);
         }
         if (prepareForBoot) {
-            // AppleS5L8960XWatchDogTimer compares `clock-frequency` against `timebase_frequency_hz` (24 MHz).
+            // AppleS5L8960XWatchDogTimer::start() queries AppleARMIODevice::getClockFrequency(0),
+            // which indexes WDT's `clock-ids[0]` inside AppleT8010IO / AppleT801xIO.
             bool nodePatched = false;
-            if (patchDtUintProp(node, "clock-frequency", kGuestCntFrqHz, false, true)) {
+            if (patchDtUintProp(node, "clock-frequency", kGuestCntFrqHz, false, true, 4U)) {
                 out.armIoClockPropsPatched++;
                 out.patchedClockProps++;
                 modified = true;
                 nodePatched = true;
             }
-            if (patchDtUintProp(node, "timebase-frequency", kGuestCntFrqHz, true, false)) {
+            if (patchDtUintProp(node, "timebase-frequency", kGuestCntFrqHz, true, false, 4U)) {
                 out.armIoClockPropsPatched++;
+                out.patchedClockProps++;
+                modified = true;
+                nodePatched = true;
+            }
+            const DtProperty* pClockIds = findDtProp(node, "clock-ids");
+            if (!pClockIds || pClockIds->value.size() < 4U) {
+                // Default to clock ID 4 ("nclk" -> gPEClockFrequencyInfo.fixed_frequency = 24 MHz)
+                setDtPropValue(node, "clock-ids", encodeDtUintSized(4ULL, 4U));
                 out.patchedClockProps++;
                 modified = true;
                 nodePatched = true;
@@ -577,15 +622,22 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
         if (const DtProperty* pClkAfter = findDtProp(node, "clock-frequency")) {
             out.wdtClockAfterHz = readDtUint(*pClkAfter);
         }
+        if (const DtProperty* pClockIdsAfter = findDtProp(node, "clock-ids")) {
+            if (pClockIdsAfter->value.size() >= 4U) {
+                out.wdtHasClockIds = true;
+                out.wdtClockId0 = readLe32(pClockIdsAfter->value.data());
+                out.wdtClockIdsStr = formatDtUint32Array(pClockIdsAfter);
+            }
+        }
     } else if (prepareForBoot) {
         bool nodePatched = false;
-        if (patchDtUintProp(node, "clock-frequency", kGuestCntFrqHz, true, false)) {
+        if (patchDtUintProp(node, "clock-frequency", kGuestCntFrqHz, true, false, 4U)) {
             out.armIoClockPropsPatched++;
             out.patchedClockProps++;
             modified = true;
             nodePatched = true;
         }
-        if (patchDtUintProp(node, "timebase-frequency", kGuestCntFrqHz, true, false)) {
+        if (patchDtUintProp(node, "timebase-frequency", kGuestCntFrqHz, true, false, 4U)) {
             out.armIoClockPropsPatched++;
             out.patchedClockProps++;
             modified = true;
@@ -598,6 +650,75 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
 
     for (auto& ch : node.children) {
         patchArmIoClocksRec(armIoRoot, ch, prepareForBoot, out, patchedNames, modified);
+    }
+}
+
+void normalizeArmIoClockTable(DtNode& armIoRoot,
+                              bool prepareForBoot,
+                              DeviceTreeSummary& out,
+                              std::vector<std::string>& patchedNames,
+                              bool& modified) {
+    if (prepareForBoot) {
+        if (patchDtUintProp(armIoRoot, "usbphy-frequency", kGuestCntFrqHz, true, false, 4U)) {
+            out.patchedClockProps++;
+            modified = true;
+            patchedNames.push_back("arm-io:usbphy");
+        }
+    }
+
+    DtProperty* pFreqs = findDtPropMut(armIoRoot, "clock-frequencies");
+    if (prepareForBoot) {
+        const size_t minWdtNeed = (out.wdtHasClockIds && out.wdtClockId0 >= 256U)
+            ? std::max<size_t>(66U, static_cast<size_t>(out.wdtClockId0 - 256U) + 1U)
+            : 0U;
+
+        if (!pFreqs && minWdtNeed > 0U) {
+            std::vector<uint8_t> arr(minWdtNeed * 4U, 0U);
+            for (size_t i = 0; i < minWdtNeed; ++i) {
+                const auto enc = encodeDtUintSized(kGuestCntFrqHz, 4U);
+                std::memcpy(arr.data() + i * 4U, enc.data(), 4U);
+            }
+            setDtPropValue(armIoRoot, "clock-frequencies", arr);
+            out.armIoClkFreqArrayPatched += static_cast<uint32_t>(minWdtNeed);
+            out.patchedClockProps++;
+            modified = true;
+            patchedNames.push_back("arm-io:clock-frequencies");
+            pFreqs = findDtPropMut(armIoRoot, "clock-frequencies");
+        } else if (pFreqs && (pFreqs->value.size() >= 4U || minWdtNeed > 0U)) {
+            if (minWdtNeed > 0U && pFreqs->value.size() < minWdtNeed * 4U) {
+                pFreqs->value.resize(minWdtNeed * 4U, 0U);
+                pFreqs->rawLengthFlags = static_cast<uint32_t>(pFreqs->value.size() & 0x7FFFFFFFU);
+                modified = true;
+            }
+            const size_t count = pFreqs->value.size() / 4U;
+            const auto enc24M = encodeDtUintSized(kGuestCntFrqHz, 4U);
+            uint32_t slotsPatched = 0U;
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t cur = readLe32(pFreqs->value.data() + i * 4U);
+                if (cur == 0U) {
+                    std::memcpy(pFreqs->value.data() + i * 4U, enc24M.data(), 4U);
+                    slotsPatched++;
+                }
+            }
+            if (slotsPatched > 0U) {
+                out.armIoClkFreqArrayPatched += slotsPatched;
+                out.patchedClockProps += slotsPatched;
+                modified = true;
+                patchedNames.push_back("arm-io:clock-frequencies[" + std::to_string(slotsPatched) + "]");
+            }
+        }
+    }
+
+    if (const DtProperty* pFreqsAfter = findDtProp(armIoRoot, "clock-frequencies")) {
+        const size_t count = pFreqsAfter->value.size() / 4U;
+        out.armIoClkFreqArrayCount = static_cast<uint32_t>(count);
+        uint32_t zeroLeft = 0U;
+        for (size_t i = 0; i < count; ++i) {
+            if (readLe32(pFreqsAfter->value.data() + i * 4U) == 0U) {
+                zeroLeft++;
+            }
+        }
+        out.armIoClkFreqArrayZeroLeft = zeroLeft;
     }
 }
 
@@ -732,8 +853,11 @@ DeviceTreeSummary inspectAndPrepareAppleDeviceTree(
         }
     }
 
-    // Locate `/cpus` node and inspect / normalize `cpu0`..`cpuN` for XNU ml_parse_cpu_topology() + rtclock_init()
-    constexpr uint64_t kAppleA10ClockHz = 2340000000ULL; // 2.34 GHz Hurricane nominal
+    // Locate `/cpus` node and inspect / normalize `cpu0`..`cpuN` for XNU `pe_arm_init_clocks()`,
+    // `ml_parse_cpu_topology()`, and `AppleT801xIO::start()` (`gPEClockFrequencyInfo` 64-bit clocks).
+    constexpr uint64_t kAppleA10ClockHz = 2340000000ULL;    // 2.34 GHz Hurricane nominal (`fclk`)
+    constexpr uint64_t kAppleA10BusClockHz = 100000000ULL;  // 100 MHz system bus (`hclk`)
+    constexpr uint64_t kAppleA10MemClockHz = 1600000000ULL; // 1.60 GHz memory (`aclk`)
     for (auto& child : root.children) {
         const DtProperty* pName = findDtProp(child, "name");
         if (!pName || readDtCString(pName->value) != "cpus") {
@@ -742,11 +866,27 @@ DeviceTreeSummary inspectAndPrepareAppleDeviceTree(
         out.hasCpusNode = true;
 
         if (prepareForBoot) {
-            if (patchDtUintProp(child, "timebase-frequency", kGuestCntFrqHz, true, false)) {
+            if (patchDtUintProp(child, "timebase-frequency", kGuestCntFrqHz, true, false, 8U)) {
                 out.patchedClockProps++;
                 modified = true;
             }
-            if (patchDtUintProp(child, "clock-frequency", kAppleA10ClockHz, true, false)) {
+            if (patchDtUintProp(child, "clock-frequency", kAppleA10ClockHz, true, false, 8U)) {
+                out.patchedClockProps++;
+                modified = true;
+            }
+            if (patchDtUintProp(child, "fixed-frequency", kGuestCntFrqHz, true, false, 8U, true)) {
+                out.patchedClockProps++;
+                modified = true;
+            }
+            if (patchDtUintProp(child, "peripheral-frequency", kGuestCntFrqHz, true, false, 8U, true)) {
+                out.patchedClockProps++;
+                modified = true;
+            }
+            if (patchDtUintProp(child, "bus-frequency", kAppleA10BusClockHz, true, false, 8U, true)) {
+                out.patchedClockProps++;
+                modified = true;
+            }
+            if (patchDtUintProp(child, "memory-frequency", kAppleA10MemClockHz, true, false, 8U, true)) {
                 out.patchedClockProps++;
                 modified = true;
             }
@@ -762,11 +902,27 @@ DeviceTreeSummary inspectAndPrepareAppleDeviceTree(
             if (!isCpu) continue;
 
             if (prepareForBoot) {
-                if (patchDtUintProp(cpuNode, "timebase-frequency", kGuestCntFrqHz, false, true)) {
+                if (patchDtUintProp(cpuNode, "timebase-frequency", kGuestCntFrqHz, false, true, 8U)) {
                     out.patchedClockProps++;
                     modified = true;
                 }
-                if (patchDtUintProp(cpuNode, "clock-frequency", kAppleA10ClockHz, true, false)) {
+                if (patchDtUintProp(cpuNode, "clock-frequency", kAppleA10ClockHz, true, true, 8U)) {
+                    out.patchedClockProps++;
+                    modified = true;
+                }
+                if (patchDtUintProp(cpuNode, "fixed-frequency", kGuestCntFrqHz, true, true, 8U, true)) {
+                    out.patchedClockProps++;
+                    modified = true;
+                }
+                if (patchDtUintProp(cpuNode, "peripheral-frequency", kGuestCntFrqHz, true, true, 8U, true)) {
+                    out.patchedClockProps++;
+                    modified = true;
+                }
+                if (patchDtUintProp(cpuNode, "bus-frequency", kAppleA10BusClockHz, true, true, 8U, true)) {
+                    out.patchedClockProps++;
+                    modified = true;
+                }
+                if (patchDtUintProp(cpuNode, "memory-frequency", kAppleA10MemClockHz, true, true, 8U, true)) {
                     out.patchedClockProps++;
                     modified = true;
                 }
@@ -797,6 +953,18 @@ DeviceTreeSummary inspectAndPrepareAppleDeviceTree(
             }
             if (const DtProperty* pTb = findDtProp(*cpu0Ptr, "timebase-frequency")) {
                 out.cpu0TimebaseHz = readDtUint(*pTb);
+            }
+            if (const DtProperty* pFixed = findDtProp(*cpu0Ptr, "fixed-frequency")) {
+                out.cpu0FixedHz = readDtUint(*pFixed);
+            }
+            if (const DtProperty* pPeriph = findDtProp(*cpu0Ptr, "peripheral-frequency")) {
+                out.cpu0PeripheralHz = readDtUint(*pPeriph);
+            }
+            if (const DtProperty* pBus = findDtProp(*cpu0Ptr, "bus-frequency")) {
+                out.cpu0BusHz = readDtUint(*pBus);
+            }
+            if (const DtProperty* pMem = findDtProp(*cpu0Ptr, "memory-frequency")) {
+                out.cpu0MemoryHz = readDtUint(*pMem);
             }
 
             if (prepareForBoot) {
@@ -964,6 +1132,7 @@ DeviceTreeSummary inspectAndPrepareAppleDeviceTree(
         out.hasArmIoNode = true;
         std::vector<std::string> patchedNames;
         patchArmIoClocksRec(child, child, prepareForBoot, out, patchedNames, modified);
+        normalizeArmIoClockTable(child, prepareForBoot, out, patchedNames, modified);
         for (size_t i = 0; i < patchedNames.size(); ++i) {
             if (i > 0U) out.armIoPatchedNodesList += ",";
             out.armIoPatchedNodesList += patchedNames[i];
@@ -1898,6 +2067,10 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     result.cpu0StatePatched = dtSum.cpu0StatePatched;
                     result.dtClearedExternalFlags = dtSum.clearedExternalFlags;
                     result.bootCpuTimebaseHz = dtSum.cpu0TimebaseHz;
+                    result.bootCpuFixedHz = dtSum.cpu0FixedHz;
+                    result.bootCpuPeripheralHz = dtSum.cpu0PeripheralHz;
+                    result.bootCpuBusHz = dtSum.cpu0BusHz;
+                    result.bootCpuMemoryHz = dtSum.cpu0MemoryHz;
                     result.dtPatchedClockProps = dtSum.patchedClockProps;
                     result.hasChosenNode = dtSum.hasChosenNode;
                     result.chosenRandomSeedLen = dtSum.chosenRandomSeedLen;
@@ -1908,7 +2081,13 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     result.hasArmIoNode = dtSum.hasArmIoNode;
                     result.armIoNodesScanned = dtSum.armIoNodesScanned;
                     result.armIoClockPropsPatched = dtSum.armIoClockPropsPatched;
+                    result.armIoClkFreqArrayCount = dtSum.armIoClkFreqArrayCount;
+                    result.armIoClkFreqArrayPatched = dtSum.armIoClkFreqArrayPatched;
+                    result.armIoClkFreqArrayZeroLeft = dtSum.armIoClkFreqArrayZeroLeft;
                     result.hasWdtNode = dtSum.hasWdtNode;
+                    result.wdtHasClockIds = dtSum.wdtHasClockIds;
+                    result.wdtClockId0 = dtSum.wdtClockId0;
+                    result.wdtClockIdsStr = dtSum.wdtClockIdsStr;
                     result.wdtClockBeforeHz = dtSum.wdtClockBeforeHz;
                     result.wdtClockAfterHz = dtSum.wdtClockAfterHz;
                     result.wdtRegPhys = dtSum.wdtRegPhys;
@@ -2039,6 +2218,10 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                         const auto* cState = findDtProp(cn, "state");
                         const auto* cTb = findDtProp(cn, "timebase-frequency");
                         const auto* cClk = findDtProp(cn, "clock-frequency");
+                        const auto* cFixed = findDtProp(cn, "fixed-frequency");
+                        const auto* cPeriph = findDtProp(cn, "peripheral-frequency");
+                        const auto* cBus = findDtProp(cn, "bus-frequency");
+                        const auto* cMem = findDtProp(cn, "memory-frequency");
                         const auto* cClus = findDtProp(cn, "cluster-id");
 
                         const uint64_t regVal = cReg ? (cReg->value.size() >= 8 ? readLe64(cReg->value.data())
@@ -2046,6 +2229,10 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                         const uint32_t idVal = (cId && cId->value.size() >= 4) ? readLe32(cId->value.data()) : 0U;
                         const uint64_t tbVal = cTb ? readDtUint(*cTb) : 0ULL;
                         const uint64_t clkVal = cClk ? readDtUint(*cClk) : 0ULL;
+                        const uint64_t fixedVal = cFixed ? readDtUint(*cFixed) : 0ULL;
+                        const uint64_t periphVal = cPeriph ? readDtUint(*cPeriph) : 0ULL;
+                        const uint64_t busVal = cBus ? readDtUint(*cBus) : 0ULL;
+                        const uint64_t memVal = cMem ? readDtUint(*cMem) : 0ULL;
                         const uint32_t clVal = (cClus && cClus->value.size() >= 4) ? readLe32(cClus->value.data()) : 0U;
 
                         oss << " [" << (cName ? readDtCString(cName->value) : ("child" + std::to_string(ci)))
@@ -2055,6 +2242,10 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                             << ",state=" << (cState ? readDtCString(cState->value) : "-")
                             << ",tb=" << tbVal
                             << ",clk=" << clkVal
+                            << ",fixed=" << fixedVal
+                            << ",periph=" << periphVal
+                            << ",bus=" << busVal
+                            << ",mem=" << memVal
                             << ",cluster=" << clVal << "]";
                     }
                     break;
@@ -2139,21 +2330,50 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                         }
                     };
                     scanArmIoRam(scanArmIoRam, child);
+                    const DtProperty* rbClkFreqs = findDtProp(child, "clock-frequencies");
+                    const uint32_t rbClkFreqCount = rbClkFreqs ? static_cast<uint32_t>(rbClkFreqs->value.size() / 4U) : 0U;
+                    uint32_t rbClkFreqZeroLeft = 0U;
+                    if (rbClkFreqs) {
+                        for (uint32_t fi = 0U; fi < rbClkFreqCount; ++fi) {
+                            if (readLe32(rbClkFreqs->value.data() + fi * 4U) == 0U) {
+                                rbClkFreqZeroLeft++;
+                            }
+                        }
+                    }
+                    const DtProperty* rbUsbPhy = findDtProp(child, "usbphy-frequency");
                     oss << " /arm-io(nodes=" << armIoTotal
                         << ",patchedClocks=" << result.armIoClockPropsPatched;
                     if (!result.armIoPatchedNodesList.empty()) {
                         oss << "[" << result.armIoPatchedNodesList << "]";
                     }
-                    oss << ",zeroClocksLeft=" << armIoStillZero;
+                    oss << ",zeroClocksLeft=" << armIoStillZero
+                        << ",clkFreqs=" << rbClkFreqCount
+                        << "(patched=" << result.armIoClkFreqArrayPatched
+                        << ",zeroLeft=" << rbClkFreqZeroLeft << ")"
+                        << ",usbphy=" << (rbUsbPhy ? readDtUint(*rbUsbPhy) : 0ULL);
                     if (wdtPtr != nullptr) {
                         uint64_t rbWdtPhys = 0ULL, rbWdtSize = 0ULL;
                         resolveArmIoRegRegion(child, *wdtPtr, rbWdtPhys, rbWdtSize);
                         const DtProperty* rbClk = findDtProp(*wdtPtr, "clock-frequency");
                         const uint64_t rbClkHz = rbClk ? readDtUint(*rbClk) : 0ULL;
+                        const DtProperty* rbIds = findDtProp(*wdtPtr, "clock-ids");
+                        const DtProperty* rbPanicBit = findDtProp(*wdtPtr, "panic-save-flag-bit");
                         oss << ",wdt=OK(reg=0x" << std::hex << rbWdtPhys
                             << "+0x" << rbWdtSize << std::dec
                             << ",clk=" << rbClkHz
-                            << ",comp=\"" << readDtCompatList(findDtProp(*wdtPtr, "compatible")) << "\")";
+                            << ",clkIds=" << formatDtUint32Array(rbIds);
+                        if (rbIds && rbIds->value.size() >= 4U) {
+                            const uint32_t id0 = readLe32(rbIds->value.data());
+                            if (id0 >= 256U && rbClkFreqs && (id0 - 256U) < rbClkFreqCount) {
+                                oss << ",clkFreqSlot=" << readLe32(rbClkFreqs->value.data() + (id0 - 256U) * 4U);
+                            }
+                        }
+                        if (rbPanicBit) {
+                            oss << ",panicSaveBit=" << readDtUint(*rbPanicBit);
+                        } else {
+                            oss << ",panicSaveBit=MISSING";
+                        }
+                        oss << ",comp=\"" << readDtCompatList(findDtProp(*wdtPtr, "compatible")) << "\")";
                     } else {
                         oss << ",wdt=MISSING";
                     }

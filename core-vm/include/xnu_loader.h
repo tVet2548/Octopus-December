@@ -60,6 +60,10 @@ struct LoadedXnuImage {
     bool cpu0StatePatched = false;
     uint32_t dtClearedExternalFlags = 0;
     uint64_t bootCpuTimebaseHz = 0;
+    uint64_t bootCpuFixedHz = 0;
+    uint64_t bootCpuPeripheralHz = 0;
+    uint64_t bootCpuBusHz = 0;
+    uint64_t bootCpuMemoryHz = 0;
     uint32_t dtPatchedClockProps = 0;
     bool hasChosenNode = false;
     uint32_t chosenRandomSeedLen = 0;
@@ -70,7 +74,13 @@ struct LoadedXnuImage {
     bool hasArmIoNode = false;
     uint32_t armIoNodesScanned = 0;
     uint32_t armIoClockPropsPatched = 0;
+    uint32_t armIoClkFreqArrayCount = 0;
+    uint32_t armIoClkFreqArrayPatched = 0;
+    uint32_t armIoClkFreqArrayZeroLeft = 0;
     bool hasWdtNode = false;
+    bool wdtHasClockIds = false;
+    uint32_t wdtClockId0 = 0;
+    std::string wdtClockIdsStr;
     uint64_t wdtClockBeforeHz = 0;
     uint64_t wdtClockAfterHz = 0;
     uint64_t wdtRegPhys = 0;

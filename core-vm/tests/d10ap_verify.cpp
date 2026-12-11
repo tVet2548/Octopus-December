@@ -1822,7 +1822,202 @@ int main() {
         std::cout << "Part H AdvSIMD Scalar (0x7e61d800 UCVTF D0,D0 / SCVTF / FCVT*S/U / SQABS / SQNEG / FRECPE / FRSQRTE / FRECPX / FRECPS / FMULX / FADDP / Indexed FMLA / FP16 FCVT) OK\n";
     }
 
+    // Part I: Progress-aware Watchdog (30s dead-loop abort vs 120s valid-progress extend) &
+    //         FastDecodeCache + Inline SW-TLB OSOrderedSet/OSDictionary throughput & correctness
+    {
+        // 1) Progress-aware VmWatchdog verification
+        {
+            VmWatchdog wdDead;
+            std::atomic<bool> deadAborted{false};
+            std::atomic<int> deadState{0};
+            wdDead.start(
+                [&](WatchdogState st, const std::string&) {
+                    deadState.store(static_cast<int>(st));
+                    deadAborted.store(true);
+                },
+                40ULL, 100ULL, 200ULL, 400ULL,
+                [](std::string& note) {
+                    note = "0.0 MIPS, 2 unique PCs";
+                    return false; // Dead polling loop -> must NOT extend past 100ms
+                });
+            std::this_thread::sleep_for(std::chrono::milliseconds(180));
+            assert(deadAborted.load());
+            assert(deadState.load() == static_cast<int>(WatchdogState::KernelHangDetected));
+            wdDead.stop();
+        }
+        {
+            VmWatchdog wdProg;
+            std::atomic<bool> progAborted{false};
+            std::atomic<bool> allowExtend{true};
+            wdProg.start(
+                [&](WatchdogState, const std::string&) { progAborted.store(true); },
+                40ULL, 100ULL, 200ULL, 450ULL,
+                [&](std::string& note) {
+                    note = "42.0 MIPS, 70 unique PCs";
+                    return allowExtend.load();
+                });
+            std::this_thread::sleep_for(std::chrono::milliseconds(190));
+            assert(!progAborted.load()); // Extended safely past 100ms because CPU is progressing!
+            const auto midSnap = wdProg.snapshot();
+            assert(midSnap.state == WatchdogState::UartIoWarning);
+            wdProg.onUartLine("IOKit catalogue ready");
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            assert(!progAborted.load());
+            assert(wdProg.snapshot().state == WatchdogState::BootMonitoring);
+            wdProg.stop();
+        }
+
+        // 2) FastDecodeCache + Inline SW-TLB benchmark modeling OSOrderedSet / OSDictionary::getObject loop
+        auto emitMov64 = [](std::vector<uint32_t>& out, uint32_t rd, uint64_t val) {
+            out.push_back(0xD2800000U | ((val & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2A00000U | (((val >> 16) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2C00000U | (((val >> 32) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2E00000U | (((val >> 48) & 0xFFFFU) << 5) | rd);
+        };
+        auto emitB = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x14000000U | (static_cast<uint32_t>(disp) & 0x03FFFFFFU);
+        };
+        auto emitBl = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x94000000U | (static_cast<uint32_t>(disp) & 0x03FFFFFFU);
+        };
+        auto emitBcc = [](size_t fromIdx, size_t toIdx, uint32_t cond) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x54000000U | ((static_cast<uint32_t>(disp) & 0x7FFFFU) << 5) | (cond & 0xFU);
+        };
+
+        std::vector<uint32_t> code;
+        code.push_back(0xD10403FFU); // SUB SP, SP, #0x100
+        // Seed 8 entries of 16 bytes at SP+0x20: key = i+1, val = (i+1)*10
+        for (uint32_t i = 0; i < 8U; ++i) {
+            code.push_back(0xD2800000U | ((i + 1U) << 5) | 0U); // MOV X0, #(i+1)
+            code.push_back(0xF9000000U | (((0x20U + i * 16U) / 8U) << 10) | (31U << 5) | 0U); // STR X0, [SP, #...]
+        }
+        // Build pointer array at SP+0xA0 (2 slots pointing to SP+0x20)
+        code.push_back(0x910083E0U); // ADD X0, SP, #0x20
+        code.push_back(0xF90053E0U); // STR X0, [SP, #0xA0]
+        code.push_back(0xF90057E0U); // STR X0, [SP, #0xA8]
+
+        // Forward-patch BL to helper subroutine after main loop
+        emitMov64(code, 22U, 50000ULL); // X22 = outer iterations (~4M insns)
+        code.push_back(0xD2800017U);    // MOV X23, #0 (checksum)
+        code.push_back(0x910283F3U);    // ADD X19, SP, #0xA0 (callee-saved array ptr)
+        code.push_back(0x9000000DU);    // ADRP X13, #0 (tests cached ADRP)
+
+        const size_t outerLoopIdx = code.size();
+        code.push_back(0x52800015U);    // MOV W21, #0 (inner idx)
+        code.push_back(0x5280004EU);    // MOV W14, #2 (array count)
+        const size_t setLoopIdx = code.size();
+        code.push_back(0xF8755A60U);    // LDR X0, [X19, X21, UXTW #3]
+        code.push_back(0xD28000C1U);    // MOV X1, #6 (search target)
+        const size_t blSite = code.size();
+        code.push_back(0U);             // BL dictLookup
+        code.push_back(0x8B0002F7U);    // ADD X23, X23, X0
+        code.push_back(0x110006B5U);    // ADD W21, W21, #1
+        code.push_back(0x6B0E02BFU);    // CMP W21, W14
+        code.push_back(emitBcc(code.size(), setLoopIdx, 3U)); // B.CC setLoopIdx
+        code.push_back(0xF10006D6U);    // SUBS X22, X22, #1
+        code.push_back(emitBcc(code.size(), outerLoopIdx, 1U)); // B.NE outerLoopIdx
+
+        // Expected checksum: 50000 * 2 * 6 = 600000
+        emitMov64(code, 1U, 600000ULL);
+        code.push_back(0xEB0102FFU);    // CMP X23, X1
+        const size_t failBranchSite = code.size();
+        code.push_back(0U);             // B.NE fail
+        code.push_back(0x924015ACU);    // AND X12, X13, #0x3F (LogicImm bitmask check, expected 0)
+        const size_t failZeroSite = code.size();
+        code.push_back(0U);             // CBNZ X12, fail
+
+        emitMov64(code, 9U, 0x20A0C0020ULL);
+        code.push_back(0xD28008AAU);    // MOV X10, #'E'
+        code.push_back(0xB900012AU);
+        code.push_back(0xD280086AU);    // MOV X10, #'C'
+        code.push_back(0xB900012AU);
+        code.push_back(0xD280014AU);    // MOV X10, #'\n'
+        code.push_back(0xB900012AU);
+        const size_t okWaitIdx = code.size();
+        code.push_back(0xD503207FU);    // WFI
+        code.push_back(emitB(code.size(), okWaitIdx));
+
+        const size_t failIdx = code.size();
+        code[failBranchSite] = emitBcc(failBranchSite, failIdx, 1U);
+        code[failZeroSite] = 0xB500000CU | ((static_cast<uint32_t>(failIdx - failZeroSite) & 0x7FFFFU) << 5); // CBNZ X12
+        emitMov64(code, 9U, 0x20A0C0020ULL);
+        code.push_back(0xD28008CAU);    // MOV X10, #'F'
+        code.push_back(0xB900012AU);
+        code.push_back(0xD280014AU);    // MOV X10, #'\n'
+        code.push_back(0xB900012AU);
+        const size_t failWaitIdx = code.size();
+        code.push_back(0xD503207FU);
+        code.push_back(emitB(code.size(), failWaitIdx));
+
+        // Subroutine dictLookup(X0 = dictPtr, X1 = key): models OSDictionary::getObject
+        const size_t lookupIdx = code.size();
+        code[blSite] = emitBl(blSite, lookupIdx);
+        code.push_back(0xA9BE4FF4U);    // STP X20, X19, [SP, #-0x20]!
+        code.push_back(0xA9017BFDU);    // STP X29, X30, [SP, #0x10]
+        code.push_back(0x910043FDU);    // ADD X29, SP, #0x10
+        code.push_back(0xAA0003E9U);    // MOV X9, X0
+        code.push_back(0x5280010AU);    // MOV W10, #8
+        code.push_back(0x52800008U);    // MOV W8, #0
+        const size_t dictLoopIdx = code.size();
+        code.push_back(0x2A0803EBU);    // MOV W11, W8
+        code.push_back(0xD37CED6BU);    // LSL X11, X11, #4
+        code.push_back(0xF86B692BU);    // LDR X11, [X9, X11]
+        code.push_back(0xEB01017FU);    // CMP X11, X1
+        const size_t foundBranchIdx = code.size();
+        code.push_back(0U);             // B.EQ found
+        code.push_back(0x11000508U);    // ADD W8, W8, #1
+        code.push_back(0x6B0A011FU);    // CMP W8, W10
+        code.push_back(emitBcc(code.size(), dictLoopIdx, 3U)); // B.CC dictLoopIdx
+        code.push_back(0xD2800000U);    // MOV X0, #0
+        const size_t retIdx = code.size();
+        code.push_back(0xA9417BFDU);    // LDP X29, X30, [SP, #0x10]
+        code.push_back(0xA8C24FF4U);    // LDP X20, X19, [SP], #0x20
+        code.push_back(0xD65F03C0U);    // RET
+        const size_t foundIdx = code.size();
+        code[foundBranchIdx] = emitBcc(foundBranchIdx, foundIdx, 0U);
+        code.push_back(0xAA0B03E0U);    // MOV X0, X11
+        code.push_back(emitB(code.size(), retIdx));
+
+        const auto cacheMachO = buildMiniArm64MachO(code);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(cacheMachO.data()), static_cast<std::streamsize>(cacheMachO.size()));
+        }
+        const auto benchStart = std::chrono::steady_clock::now();
+        assert(vm.start(cfg));
+        bool sawEc = false;
+        for (int i = 0; i < 200; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] EC")) {
+                    sawEc = true;
+                    break;
+                }
+                if (endsWith(l, "F")) {
+                    std::cerr << "ARM64 Part I DecodeCache regression hit FAIL branch: " << l << "\n";
+                    return 1;
+                }
+            }
+            if (sawEc) break;
+        }
+        const auto benchEnd = std::chrono::steady_clock::now();
+        const double benchMs = std::chrono::duration<double, std::milli>(benchEnd - benchStart).count();
+        const auto stCache = vm.status();
+        assert(sawEc);
+        assert(stCache.instructionsExecuted >= 5000000ULL);
+        vm.stop();
+        const double cacheMips = static_cast<double>(stCache.instructionsExecuted) / (std::max(1.0, benchMs) * 1000.0);
+        std::cout << "Part I Watchdog (100ms dead-abort / 450ms progress-extend) + DecodeCache ("
+                  << stCache.instructionsExecuted << " insns in " << benchMs << " ms, ~"
+                  << cacheMips << " MIPS) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK\n";
     return 0;
 }

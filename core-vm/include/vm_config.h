@@ -60,6 +60,7 @@ inline constexpr const char* kSlirpDnsIp = "10.0.2.3";
 // Watchdog thresholds (milliseconds)
 inline constexpr uint64_t kWatchdogUartWarnMs = 15000ULL;
 inline constexpr uint64_t kWatchdogUartHangMs = 30000ULL;
+inline constexpr uint64_t kWatchdogUartProgressHangMs = 120000ULL;
 inline constexpr uint64_t kWatchdogGpuHangMs = 20000ULL;
 inline constexpr uint64_t kWatchdogBootWindowMs = 45000ULL;
 

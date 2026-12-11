@@ -598,33 +598,7 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
     slirp_.reset();
     slirp_.setEnabled(cfg.hostWifiSlirp);
 
-    if (cfg.watchdogAutoAbort30s) {
-        watchdog_.start(
-            [this](WatchdogState /*st*/, const std::string& reason) {
-                if (fatalHaltTriggered_.load()) {
-                    return;
-                }
-                traceDumpRequested_.store(true);
-                {
-                    std::lock_guard<std::mutex> lock(stateMutex_);
-                    lastError_ = reason;
-                    haltReason_ = reason;
-                }
-                running_.store(false);
-                std::this_thread::sleep_for(std::chrono::milliseconds(30));
-                if (!traceDumped_.exchange(true)) {
-                    Arm64VcpuState snap;
-                    {
-                        std::lock_guard<std::mutex> lock(stateMutex_);
-                        snap = vcpu0Snapshot_;
-                    }
-                    dumpLastTraceToLogger("WATCHDOG_KERNEL_HANG", snap);
-                }
-            },
-            kWatchdogUartWarnMs,
-            kWatchdogUartHangMs,
-            kWatchdogGpuHangMs);
-    }
+    startWatchdogMonitor(false);
 
     const auto stubSummary = paravirtStubs_.summary();
     const uint64_t cpu0Mpidr = 0x80000000ULL | (loadedKernel_.bootCpuReg & 0x00FFFFFFULL);
@@ -1063,36 +1037,7 @@ SnapshotResult D10ApMachine::loadSnapshot(const std::string& snapshotPath, const
     slirp_.reset();
     slirp_.setEnabled(cfg.hostWifiSlirp);
 
-    if (cfg.watchdogAutoAbort30s) {
-        watchdog_.start(
-            [this](WatchdogState /*st*/, const std::string& reason) {
-                if (fatalHaltTriggered_.load()) {
-                    return;
-                }
-                traceDumpRequested_.store(true);
-                {
-                    std::lock_guard<std::mutex> lock(stateMutex_);
-                    lastError_ = reason;
-                    haltReason_ = reason;
-                }
-                running_.store(false);
-                std::this_thread::sleep_for(std::chrono::milliseconds(30));
-                if (!traceDumped_.exchange(true)) {
-                    Arm64VcpuState snap;
-                    {
-                        std::lock_guard<std::mutex> lock(stateMutex_);
-                        snap = vcpu0Snapshot_;
-                    }
-                    dumpLastTraceToLogger("WATCHDOG_KERNEL_HANG", snap);
-                }
-            },
-            kWatchdogUartWarnMs,
-            kWatchdogUartHangMs,
-            kWatchdogGpuHangMs);
-        if (springBoardReady_.load()) {
-            watchdog_.setSpringBoardPhase(true);
-        }
-    }
+    startWatchdogMonitor(springBoardReady_.load());
 
     const uint32_t threads = std::clamp(cfg.vcpuCount, 1U, 4U);
     activeVcpuCount_.store(threads);
@@ -2021,8 +1966,71 @@ bool D10ApMachine::writePhysical128Checked(uint64_t addr, uint64_t lo, uint64_t 
     return true;
 }
 
+void D10ApMachine::startWatchdogMonitor(bool springBoardActive) {
+    watchdogLastInsns_.store(insnCount_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    watchdogLastSampleMs_.store(steadyNowMs(), std::memory_order_relaxed);
+    recentUniquePcCount_.store(0U, std::memory_order_relaxed);
+    cpu0WfiSleeping_.store(false, std::memory_order_relaxed);
+
+    if (!config_.watchdogAutoAbort30s) {
+        return;
+    }
+
+    watchdog_.start(
+        [this](WatchdogState /*st*/, const std::string& reason) {
+            if (fatalHaltTriggered_.load()) {
+                return;
+            }
+            traceDumpRequested_.store(true);
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                lastError_ = reason;
+                haltReason_ = reason;
+            }
+            running_.store(false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            if (!traceDumped_.exchange(true)) {
+                Arm64VcpuState snap;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    snap = vcpu0Snapshot_;
+                }
+                dumpLastTraceToLogger("WATCHDOG_KERNEL_HANG", snap);
+            }
+        },
+        kWatchdogUartWarnMs,
+        kWatchdogUartHangMs,
+        kWatchdogGpuHangMs,
+        kWatchdogUartProgressHangMs,
+        [this](std::string& outProgressNote) -> bool {
+            if (!running_.load(std::memory_order_relaxed) ||
+                fatalHaltTriggered_.load(std::memory_order_relaxed)) {
+                return false;
+            }
+            const uint64_t nowMs = steadyNowMs();
+            const uint64_t curInsns = insnCount_.load(std::memory_order_relaxed);
+            const uint64_t prevInsns = watchdogLastInsns_.exchange(curInsns, std::memory_order_relaxed);
+            const uint64_t prevMs = watchdogLastSampleMs_.exchange(nowMs, std::memory_order_relaxed);
+            const uint64_t deltaInsns = (curInsns >= prevInsns) ? (curInsns - prevInsns) : 0ULL;
+            const uint64_t deltaMs = (nowMs > prevMs) ? (nowMs - prevMs) : 1ULL;
+            const double mips = static_cast<double>(deltaInsns) / (static_cast<double>(deltaMs) * 1000.0);
+            const uint32_t uniqPcs = recentUniquePcCount_.load(std::memory_order_relaxed);
+            const bool wfi = cpu0WfiSleeping_.load(std::memory_order_relaxed);
+            char noteBuf[128];
+            std::snprintf(noteBuf, sizeof(noteBuf),
+                          "%.1f MIPS, %u unique PCs%s",
+                          mips, uniqPcs, wfi ? ", WFI" : "");
+            outProgressNote = noteBuf;
+            return !wfi && deltaInsns >= 4096ULL && uniqPcs > 8U;
+        });
+
+    if (springBoardActive) {
+        watchdog_.setSpringBoardPhase(true);
+    }
+}
+
 void D10ApMachine::recordTraceEntry(Arm64VcpuState& cpu, uint64_t pc, uint32_t insn) {
-    const size_t slot = static_cast<size_t>(cpu.traceWriteSeq % kTraceRingCapacity);
+    const size_t slot = static_cast<size_t>(cpu.traceWriteSeq & (kTraceRingCapacity - 1U));
     cpu.traceRing[slot] = InsnTraceEntry{pc, insn, cpu.esrEl1, cpu.farEl1};
     cpu.traceWriteSeq++;
 }
@@ -2030,7 +2038,7 @@ void D10ApMachine::recordTraceEntry(Arm64VcpuState& cpu, uint64_t pc, uint32_t i
 void D10ApMachine::dumpLastTraceToLogger(const char* reasonTag, const Arm64VcpuState& cpu) {
     const uint64_t total = cpu.traceWriteSeq;
     const size_t count = static_cast<size_t>(std::min<uint64_t>(total, kTraceRingCapacity));
-    char hdr[192];
+    char hdr[256];
     std::snprintf(hdr, sizeof(hdr),
                   "[TRACE_DUMP:%s] CPU%u last %zu insns (total_seq=%llu PC=0x%016llx SP=0x%016llx SCTLR=0x%llx TCR=0x%llx TTBR1=0x%llx VBAR=0x%llx)",
                   reasonTag, cpu.cpuId, count,
@@ -2045,7 +2053,7 @@ void D10ApMachine::dumpLastTraceToLogger(const char* reasonTag, const Arm64VcpuS
 
     const uint64_t startSeq = (total > count) ? (total - count) : 0ULL;
     for (size_t i = 0; i < count; ++i) {
-        const auto& e = cpu.traceRing[static_cast<size_t>((startSeq + i) % kTraceRingCapacity)];
+        const auto& e = cpu.traceRing[static_cast<size_t>((startSeq + i) & (kTraceRingCapacity - 1U))];
         char line[160];
         std::snprintf(line, sizeof(line),
                       "  [-%03zu] PC=0x%016llx OPC=0x%08x ESR=0x%016llx FAR=0x%016llx",
@@ -2110,6 +2118,7 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
 
     Arm64VcpuState cpu{};
     SwTlbCache localTlb{};
+    auto decodeCache = std::make_unique<FastDecodeCache>();
     cpu.cpuId = cpuIdx;
     cpu.mpidrEl1 = 0x80000000ULL | static_cast<uint64_t>(cpuIdx);
 
@@ -2130,6 +2139,25 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
     cpu.tlb = &localTlb;
     invalidateTlb(cpu);
 
+    auto computeUniqueTracePcs = [](const Arm64VcpuState& st) -> uint32_t {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(st.traceWriteSeq, kTraceRingCapacity));
+        uint64_t table[512]{};
+        uint32_t uniq = 0U;
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t pc = st.traceRing[i].pc;
+            if (pc == 0ULL) continue;
+            size_t idx = static_cast<size_t>((pc >> 2) & 511U);
+            while (table[idx] != 0ULL && table[idx] != pc) {
+                idx = (idx + 1U) & 511U;
+            }
+            if (table[idx] == 0ULL) {
+                table[idx] = pc;
+                uniq++;
+            }
+        }
+        return uniq;
+    };
+
     uint64_t localExecuted = 0;
     while (running_.load(std::memory_order_relaxed)) {
         if (__builtin_expect(cpu.halted, 0)) {
@@ -2137,6 +2165,7 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
             continue;
         }
         if (__builtin_expect(cpu.wfiWaiting, 0)) {
+            if (cpuIdx == 0) cpu0WfiSleeping_.store(true, std::memory_order_relaxed);
             const bool physArmed = (cpu.cntpCtlEl0 & 3ULL) == 1ULL;
             const bool virtArmed = (cpu.cntvCtlEl0 & 3ULL) == 1ULL;
             bool physTimerReady = false;
@@ -2149,6 +2178,7 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
             const bool aicReady = hasPendingAicIrq();
             if (physTimerReady || virtTimerReady || aicReady) {
                 cpu.wfiWaiting = false;
+                if (cpuIdx == 0) cpu0WfiSleeping_.store(false, std::memory_order_relaxed);
                 if (cpu.vbarEl1 != 0ULL) {
                     if ((physTimerReady || virtTimerReady) && (cpu.daif & 0x40U) == 0U) {
                         raiseAsynchronousException(cpu, true);
@@ -2161,7 +2191,7 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
                 continue;
             }
         }
-        if (__builtin_expect((localExecuted & 0x3FU) == 0U && cpu.vbarEl1 != 0ULL && (cpu.daif & 0xC0U) != 0xC0U, 0)) {
+        if (__builtin_expect((localExecuted & 0xFFU) == 0U && cpu.vbarEl1 != 0ULL && (cpu.daif & 0xC0U) != 0xC0U, 0)) {
             bool delivered = false;
             if ((cpu.daif & 0x40U) == 0U) {
                 const bool physArmed = (cpu.cntpCtlEl0 & 3ULL) == 1ULL;
@@ -2179,8 +2209,78 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
                 raiseAsynchronousException(cpu, false);
             }
         }
+
+        // Fast ifetch via SW-TLB page pointer
         bool fatalStop = false;
-        if (__builtin_expect(!stepInstruction(cpu, fatalStop), 0)) {
+        uint32_t insn = 0U;
+        if (__builtin_expect((cpu.pc & 3ULL) == 0ULL &&
+                             localTlb.ifetchEpoch == cpu.tlbEpoch &&
+                             localTlb.ifetchVaPage == (cpu.pc >> 12) &&
+                             localTlb.ifetchHostPage != nullptr, 1)) {
+            std::memcpy(&insn, localTlb.ifetchHostPage + (cpu.pc & 0xFFFULL), 4U);
+        } else {
+            bool faultRaised = false;
+            uint64_t insnWord = 0ULL;
+            if (!readPhysicalChecked(cpu.pc, 4, cpu, insnWord, true, faultRaised, fatalStop)) {
+                if (faultRaised) {
+                    localExecuted++;
+                    continue;
+                }
+                cpu.halted = true;
+                insnCount_.fetch_add(localExecuted & 0xFFFU, std::memory_order_relaxed);
+                localExecuted = 0;
+                if (cpuIdx == 0) {
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex_);
+                        vcpu0Snapshot_ = cpu;
+                        vcpu0Snapshot_.tlb = nullptr;
+                    }
+                    if (fatalStop && !traceDumped_.exchange(true)) {
+                        fatalHaltTriggered_.store(true);
+                        dumpLastTraceToLogger("FATAL_HALT", cpu);
+                        running_.store(false);
+                        watchdog_.stop();
+                        break;
+                    }
+                }
+                continue;
+            }
+            insn = static_cast<uint32_t>(insnWord);
+            if ((cpu.pc & 3ULL) == 0ULL) {
+                uint64_t pa = 0ULL;
+                uint8_t* hostPtr = nullptr;
+                uint32_t fsc = 0U;
+                if (translateWithTlb(cpu.pc, cpu, pa, hostPtr, fsc) && hostPtr != nullptr) {
+                    const uint64_t pageOff = cpu.pc & 0xFFFULL;
+                    const uint8_t* pageBase = hostPtr - pageOff;
+                    const uint64_t paPage = pa & ~0xFFFULL;
+                    if (paPage >= kGuestDramBase) {
+                        localTlb.ifetchVaPage = cpu.pc >> 12;
+                        localTlb.ifetchEpoch = cpu.tlbEpoch;
+                        localTlb.ifetchDramOffPage = paPage - kGuestDramBase;
+                        localTlb.ifetchHostPage = pageBase;
+                    }
+                }
+            }
+        }
+        recordTraceEntry(cpu, cpu.pc, insn);
+
+        bool stepOk = false;
+        FastDecodeEntry& fde = decodeCache->entries[static_cast<size_t>((cpu.pc >> 2) & (FastDecodeCache::kEntries - 1U))];
+        if (__builtin_expect(fde.pc == cpu.pc && fde.insn == insn && fde.kind != FastOpKind::None, 1)) {
+            bool handledFast = false;
+            stepOk = executeFastEntry(cpu, fde, handledFast, fatalStop);
+            if (__builtin_expect(!handledFast, 0)) {
+                stepOk = stepInstructionSlow(cpu, insn, fatalStop, nullptr);
+            }
+        } else {
+            fde.pc = cpu.pc;
+            fde.insn = insn;
+            fde.kind = FastOpKind::None;
+            stepOk = stepInstructionSlow(cpu, insn, fatalStop, &fde);
+        }
+
+        if (__builtin_expect(!stepOk, 0)) {
             cpu.halted = true;
             insnCount_.fetch_add(localExecuted & 0xFFFU, std::memory_order_relaxed);
             localExecuted = 0;
@@ -2204,6 +2304,8 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
         if (__builtin_expect((localExecuted & 0xFFFU) == 0U, 0)) {
             insnCount_.fetch_add(4096U, std::memory_order_relaxed);
             if (cpuIdx == 0 && (localExecuted & 0xFFFFU) == 0U) {
+                recentUniquePcCount_.store(computeUniqueTracePcs(cpu), std::memory_order_relaxed);
+                cpu0WfiSleeping_.store(cpu.wfiWaiting, std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 vcpu0Snapshot_ = cpu;
                 vcpu0Snapshot_.tlb = nullptr;
@@ -2211,6 +2313,7 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
         }
     }
     if (cpuIdx == 0) {
+        recentUniquePcCount_.store(computeUniqueTracePcs(cpu), std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             vcpu0Snapshot_ = cpu;
@@ -2273,6 +2376,358 @@ void D10ApMachine::raiseAsynchronousException(Arm64VcpuState& cpu, bool isFiq) {
     cpu.pc = cpu.vbarEl1 + vecOff;
 }
 
+__attribute__((always_inline)) inline bool D10ApMachine::fastReadRamChecked(
+    uint64_t addr, uint8_t sizeBytes, Arm64VcpuState& cpu,
+    uint64_t& outVal, bool& outFaultRaised, bool& outFatalStop) {
+    if (__builtin_expect((cpu.sctlrEl1 & 1ULL) != 0ULL &&
+                         ((addr & 0xFFFULL) + sizeBytes <= 0x1000ULL) &&
+                         cpu.tlb != nullptr, 1)) {
+        const uint64_t vaPage = addr >> 12;
+        const SwTlbEntry& te = cpu.tlb->entries[vaPage & (SwTlbCache::kEntries - 1U)];
+        if (__builtin_expect(te.epoch == cpu.tlbEpoch && te.vaPage == vaPage && te.hostPtr != nullptr, 1)) {
+            uint64_t val = 0ULL;
+            std::memcpy(&val, te.hostPtr + (addr & 0xFFFULL), sizeBytes);
+            outVal = val;
+            return true;
+        }
+    }
+    return readPhysicalChecked(addr, sizeBytes, cpu, outVal, false, outFaultRaised, outFatalStop);
+}
+
+__attribute__((always_inline)) inline bool D10ApMachine::fastWriteRamChecked(
+    uint64_t addr, uint64_t value, uint8_t sizeBytes, Arm64VcpuState& cpu,
+    bool& outFaultRaised, bool& outFatalStop) {
+    if (__builtin_expect((cpu.sctlrEl1 & 1ULL) != 0ULL &&
+                         ((addr & 0xFFFULL) + sizeBytes <= 0x1000ULL) &&
+                         cpu.tlb != nullptr, 1)) {
+        const uint64_t vaPage = addr >> 12;
+        const SwTlbEntry& te = cpu.tlb->entries[vaPage & (SwTlbCache::kEntries - 1U)];
+        if (__builtin_expect(te.epoch == cpu.tlbEpoch && te.vaPage == vaPage && te.hostPtr != nullptr, 1)) {
+            uint8_t* dst = te.hostPtr + (addr & 0xFFFULL);
+            std::memcpy(dst, &value, sizeBytes);
+            const uint64_t off = static_cast<uint64_t>(dst - guestRam_);
+            if (__builtin_expect(!dirtyBlocks_.empty(), 1)) {
+                const size_t blk = static_cast<size_t>(off >> 16);
+                if (blk < dirtyBlocks_.size() && dirtyBlocks_[blk] == 0U) {
+                    dirtyBlocks_[blk] = 1U;
+                }
+            }
+            if (__builtin_expect((off & ~0xFFFULL) == cpu.tlb->ifetchDramOffPage, 0)) {
+                cpu.tlb->ifetchVaPage = ~0ULL;
+                cpu.tlb->ifetchHostPage = nullptr;
+            }
+            static constexpr size_t fbBytes =
+                static_cast<size_t>(kGuestFbWidth) * static_cast<size_t>(kGuestFbHeight) * 4U;
+            if (__builtin_expect(off >= fbOffset_ && off < fbOffset_ + fbBytes, 0)) {
+                guestFbWrites_.fetch_add(1);
+                if (!guestOwnsFramebuffer_.exchange(true)) {
+                    springBoardReady_.store(true);
+                    watchdog_.setSpringBoardPhase(true);
+                    DualLogger::instance().log(
+                        LogStream::Metal2Gles,
+                        "[Metal2GLES] Guest iOS wrote first pixel to Linear FB (0x850000000)");
+                }
+            }
+            return true;
+        }
+    }
+    return writePhysicalChecked(addr, value, sizeBytes, cpu, outFaultRaised, outFatalStop);
+}
+
+bool D10ApMachine::executeFastEntry(Arm64VcpuState& cpu, const FastDecodeEntry& e,
+                                    bool& outHandledFast, bool& outFatalStop) {
+    outHandledFast = true;
+    outFatalStop = false;
+    bool faultRaised = false;
+    const uint64_t nextPc = cpu.pc + 4ULL;
+
+    auto readRegFast = [&](uint32_t r, bool spAlias = false) -> uint64_t {
+        if (r == 31U) return spAlias ? (cpu.spSel ? cpu.sp : cpu.spEl0) : 0ULL;
+        return cpu.x[r];
+    };
+    auto writeRegFast = [&](uint32_t r, uint64_t v, bool spAlias = false) {
+        if (r == 31U) {
+            if (spAlias) {
+                if (cpu.spSel) cpu.sp = v;
+                else cpu.spEl0 = v;
+            }
+        } else {
+            cpu.x[r] = v;
+        }
+    };
+
+    switch (e.kind) {
+        case FastOpKind::Nop:
+            cpu.pc = nextPc;
+            return true;
+
+        case FastOpKind::B:
+            if (e.flags != 0U) cpu.x[30] = nextPc;
+            cpu.pc = static_cast<uint64_t>(static_cast<int64_t>(cpu.pc) + e.imm);
+            return true;
+
+        case FastOpKind::BCond:
+            cpu.pc = checkCondition(e.flags, cpu.nzcv)
+                ? static_cast<uint64_t>(static_cast<int64_t>(cpu.pc) + e.imm)
+                : nextPc;
+            return true;
+
+        case FastOpKind::Cbz: {
+            uint64_t v = readRegFast(e.rd);
+            if ((e.flags & 1U) == 0U) v &= 0xFFFFFFFFULL;
+            const bool isNz = (e.flags & 2U) != 0U;
+            cpu.pc = ((v != 0ULL) == isNz)
+                ? static_cast<uint64_t>(static_cast<int64_t>(cpu.pc) + e.imm)
+                : nextPc;
+            return true;
+        }
+
+        case FastOpKind::Tbz: {
+            const bool bitSet = ((readRegFast(e.rd) >> e.aux) & 1ULL) != 0ULL;
+            cpu.pc = (bitSet == (e.flags != 0U))
+                ? static_cast<uint64_t>(static_cast<int64_t>(cpu.pc) + e.imm)
+                : nextPc;
+            return true;
+        }
+
+        case FastOpKind::BrReg: {
+            const uint64_t target = readRegFast(e.rn);
+            if (__builtin_expect(target == 0ULL, 0)) {
+                outHandledFast = false;
+                return true;
+            }
+            if (e.flags == 1U) cpu.x[30] = nextPc;
+            cpu.pc = target;
+            return true;
+        }
+
+        case FastOpKind::Adr:
+            writeRegFast(e.rd, static_cast<uint64_t>(e.imm));
+            cpu.pc = nextPc;
+            return true;
+
+        case FastOpKind::MovImm: {
+            const bool is64 = (e.flags & 1U) != 0U;
+            const uint32_t opc = (e.flags >> 1) & 0x3U;
+            uint64_t res = 0ULL;
+            if (opc == 2U) {
+                res = static_cast<uint64_t>(e.imm);
+            } else if (opc == 3U) {
+                res = (readRegFast(e.rd) & ~(0xFFFFULL << e.aux)) | static_cast<uint64_t>(e.imm);
+            } else {
+                res = ~static_cast<uint64_t>(e.imm);
+            }
+            if (!is64) res &= 0xFFFFFFFFULL;
+            writeRegFast(e.rd, res);
+            cpu.pc = nextPc;
+            return true;
+        }
+
+        case FastOpKind::AddSubImm: {
+            const bool is64 = (e.flags & 1U) != 0U;
+            const bool isSub = (e.flags & 2U) != 0U;
+            const bool setFlags = (e.flags & 4U) != 0U;
+            uint64_t a = readRegFast(e.rn, true);
+            if (!is64) a &= 0xFFFFFFFFULL;
+            const uint64_t imm = static_cast<uint64_t>(e.imm);
+            uint64_t res = isSub ? (a - imm) : (a + imm);
+            if (!is64) res &= 0xFFFFFFFFULL;
+            if (setFlags) {
+                cpu.nzcv = isSub ? computeNzcvSub(a, imm, res, is64)
+                                 : computeNzcvAdd(a, imm, res, is64);
+            }
+            writeRegFast(e.rd, res, !setFlags);
+            cpu.pc = nextPc;
+            return true;
+        }
+
+        case FastOpKind::AddSubReg: {
+            const bool is64 = (e.flags & 1U) != 0U;
+            const bool isSub = (e.flags & 2U) != 0U;
+            const bool setFlags = (e.flags & 4U) != 0U;
+            const uint32_t shiftType = (e.flags >> 3) & 0x3U;
+            uint64_t a = readRegFast(e.rn);
+            if (!is64) a &= 0xFFFFFFFFULL;
+            const uint64_t b = applyShift64(readRegFast(e.rm), shiftType, e.aux, is64);
+            uint64_t res = isSub ? (a - b) : (a + b);
+            if (!is64) res &= 0xFFFFFFFFULL;
+            if (setFlags) {
+                cpu.nzcv = isSub ? computeNzcvSub(a, b, res, is64)
+                                 : computeNzcvAdd(a, b, res, is64);
+            }
+            writeRegFast(e.rd, res);
+            cpu.pc = nextPc;
+            return true;
+        }
+
+        case FastOpKind::LogicReg: {
+            const bool is64 = (e.flags & 1U) != 0U;
+            const uint32_t opc = (e.flags >> 1) & 0x3U;
+            const bool invert = ((e.flags >> 3) & 1U) != 0U;
+            const uint32_t shiftType = (e.flags >> 4) & 0x3U;
+            uint64_t a = readRegFast(e.rn);
+            if (!is64) a &= 0xFFFFFFFFULL;
+            uint64_t b = applyShift64(readRegFast(e.rm), shiftType, e.aux, is64);
+            if (invert) b = is64 ? ~b : (~b & 0xFFFFFFFFULL);
+            uint64_t res = 0ULL;
+            if (opc == 0U || opc == 3U) res = a & b;
+            else if (opc == 1U) res = a | b;
+            else res = a ^ b;
+            if (!is64) res &= 0xFFFFFFFFULL;
+            if (opc == 3U) cpu.nzcv = computeNzcvLogic(res, is64);
+            writeRegFast(e.rd, res);
+            cpu.pc = nextPc;
+            return true;
+        }
+
+        case FastOpKind::LogicImm: {
+            const bool is64 = (e.flags & 1U) != 0U;
+            const uint32_t opc = (e.flags >> 1) & 0x3U;
+            uint64_t a = readRegFast(e.rn);
+            if (!is64) a &= 0xFFFFFFFFULL;
+            const uint64_t imm = static_cast<uint64_t>(e.imm);
+            uint64_t res = 0ULL;
+            if (opc == 0U || opc == 3U) res = a & imm;
+            else if (opc == 1U) res = a | imm;
+            else res = a ^ imm;
+            if (!is64) res &= 0xFFFFFFFFULL;
+            if (opc == 3U) {
+                cpu.nzcv = computeNzcvLogic(res, is64);
+                writeRegFast(e.rd, res, false);
+            } else {
+                writeRegFast(e.rd, res, true);
+            }
+            cpu.pc = nextPc;
+            return true;
+        }
+
+        case FastOpKind::Bitfield: {
+            const bool is64 = (e.flags & 1U) != 0U;
+            const uint32_t opc = (e.flags >> 1) & 0x3U;
+            const uint32_t immr = e.aux;
+            const uint32_t imms = e.rm;
+            const uint32_t width = is64 ? 64U : 32U;
+            uint64_t src = readRegFast(e.rn);
+            if (!is64) src &= 0xFFFFFFFFULL;
+            uint64_t res = 0ULL;
+            if (imms >= immr) {
+                const uint32_t len = imms - immr + 1U;
+                const uint64_t fieldMask = (len >= 64U) ? ~0ULL : ((1ULL << len) - 1ULL);
+                const uint64_t extracted = (src >> immr) & fieldMask;
+                if (opc == 0U) {
+                    res = static_cast<uint64_t>(signExtend(extracted, static_cast<int>(len)));
+                } else if (opc == 1U) {
+                    res = (readRegFast(e.rd) & ~fieldMask) | extracted;
+                } else {
+                    res = extracted;
+                }
+            } else {
+                const uint32_t lsb = width - immr;
+                const uint32_t len = imms + 1U;
+                const uint64_t fieldMask = (len >= 64U) ? ~0ULL : ((1ULL << len) - 1ULL);
+                const uint64_t shifted = (src & fieldMask) << lsb;
+                if (opc == 0U) {
+                    const uint64_t topBit = (((src >> imms) & 1ULL) != 0ULL && (lsb + len < 64U))
+                        ? (~0ULL << (lsb + len)) : 0ULL;
+                    res = shifted | topBit;
+                } else if (opc == 1U) {
+                    res = (readRegFast(e.rd) & ~(fieldMask << lsb)) | shifted;
+                } else {
+                    res = shifted;
+                }
+            }
+            if (!is64) res &= 0xFFFFFFFFULL;
+            writeRegFast(e.rd, res);
+            cpu.pc = nextPc;
+            return true;
+        }
+
+        case FastOpKind::LdrStrImm:
+        case FastOpKind::LdrStrReg: {
+            const uint32_t sizeLog2 = e.flags & 0x3U;
+            const uint32_t opc = (e.flags >> 2) & 0x3U;
+            const uint8_t sizeBytes = static_cast<uint8_t>(1U << sizeLog2);
+            const uint64_t addr = (e.kind == FastOpKind::LdrStrImm)
+                ? (readRegFast(e.rn, true) + static_cast<uint64_t>(e.imm))
+                : (readRegFast(e.rn, true) +
+                   extendValue(readRegFast(e.rm), e.aux & 7U, (e.aux & 8U) ? sizeLog2 : 0U, true));
+            if (opc == 0U) {
+                if (!fastWriteRamChecked(addr, readRegFast(e.rd), sizeBytes, cpu, faultRaised, outFatalStop)) {
+                    return faultRaised;
+                }
+            } else {
+                uint64_t val = 0ULL;
+                if (!fastReadRamChecked(addr, sizeBytes, cpu, val, faultRaised, outFatalStop)) {
+                    return faultRaised;
+                }
+                if (opc == 2U || opc == 3U) {
+                    if (sizeBytes == 1U) val = static_cast<uint64_t>(signExtend(val, 8));
+                    else if (sizeBytes == 2U) val = static_cast<uint64_t>(signExtend(val, 16));
+                    else if (sizeBytes == 4U) val = static_cast<uint64_t>(signExtend(val, 32));
+                    if (opc == 3U) val &= 0xFFFFFFFFULL;
+                }
+                writeRegFast(e.rd, val);
+            }
+            cpu.pc = nextPc;
+            return true;
+        }
+
+        case FastOpKind::LdpStpGpr: {
+            const uint32_t opc = e.flags & 0x3U;
+            const uint32_t mode = (e.flags >> 2) & 0x3U;
+            const bool isLoad = ((e.flags >> 4) & 1U) != 0U;
+            const uint8_t sizeBytes = static_cast<uint8_t>((opc == 2U) ? 8U : 4U);
+            const uint64_t base = readRegFast(e.rn, true);
+            const uint64_t addr = (mode == 1U)
+                ? base
+                : static_cast<uint64_t>(static_cast<int64_t>(base) + e.imm);
+            if (isLoad) {
+                uint64_t v1 = 0ULL;
+                uint64_t v2 = 0ULL;
+                if (__builtin_expect((cpu.sctlrEl1 & 1ULL) != 0ULL &&
+                                     ((addr & 0xFFFULL) + sizeBytes * 2U <= 0x1000ULL) &&
+                                     cpu.tlb != nullptr, 1)) {
+                    const uint64_t vaPage = addr >> 12;
+                    const SwTlbEntry& te = cpu.tlb->entries[vaPage & (SwTlbCache::kEntries - 1U)];
+                    if (__builtin_expect(te.epoch == cpu.tlbEpoch && te.vaPage == vaPage && te.hostPtr != nullptr, 1)) {
+                        const uint8_t* p = te.hostPtr + (addr & 0xFFFULL);
+                        std::memcpy(&v1, p, sizeBytes);
+                        std::memcpy(&v2, p + sizeBytes, sizeBytes);
+                        goto ldp_done;
+                    }
+                }
+                if (!fastReadRamChecked(addr, sizeBytes, cpu, v1, faultRaised, outFatalStop) ||
+                    !fastReadRamChecked(addr + sizeBytes, sizeBytes, cpu, v2, faultRaised, outFatalStop)) {
+                    return faultRaised;
+                }
+            ldp_done:
+                if (opc == 1U) {
+                    v1 = static_cast<uint64_t>(signExtend(v1, 32));
+                    v2 = static_cast<uint64_t>(signExtend(v2, 32));
+                }
+                writeRegFast(e.rd, v1);
+                writeRegFast(e.rt2, v2);
+            } else {
+                const uint64_t v1 = readRegFast(e.rd);
+                const uint64_t v2 = readRegFast(e.rt2);
+                if (!fastWriteRamChecked(addr, v1, sizeBytes, cpu, faultRaised, outFatalStop) ||
+                    !fastWriteRamChecked(addr + sizeBytes, v2, sizeBytes, cpu, faultRaised, outFatalStop)) {
+                    return faultRaised;
+                }
+            }
+            if (mode == 1U || mode == 3U) {
+                writeRegFast(e.rn, static_cast<uint64_t>(static_cast<int64_t>(base) + e.imm), true);
+            }
+            cpu.pc = nextPc;
+            return true;
+        }
+
+        default:
+            outHandledFast = false;
+            return true;
+    }
+}
+
 bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
     outFatalStop = false;
     bool faultRaised = false;
@@ -2306,6 +2761,13 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         }
     }
     recordTraceEntry(cpu, cpu.pc, insn);
+    return stepInstructionSlow(cpu, insn, outFatalStop, nullptr);
+}
+
+bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
+                                       bool& outFatalStop, FastDecodeEntry* outDecode) {
+    outFatalStop = false;
+    bool faultRaised = false;
 
     if (insn == 0) {
         char buf[160];
@@ -2391,6 +2853,11 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
             outFatalStop = true;
             return false;
         }
+        if (outDecode != nullptr) {
+            outDecode->kind = FastOpKind::BrReg;
+            outDecode->flags = static_cast<uint8_t>(op);
+            outDecode->rn = static_cast<uint8_t>(rn);
+        }
         cpu.pc = target;
         return true;
     }
@@ -2415,6 +2882,8 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         }
         if ((insn & 0xFFFFF0FFU) == 0xD503305FU) {
             cpu.exclusiveValid = false; // CLREX
+        } else if (insn == 0xD503201FU && outDecode != nullptr) {
+            outDecode->kind = FastOpKind::Nop;
         }
         cpu.pc = nextPc;
         return true;
@@ -2817,11 +3286,18 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         const uint64_t immhi = (insn >> 5) & 0x7FFFFU;
         const uint64_t immlo = (insn >> 29) & 0x3U;
         int64_t imm = signExtend((immhi << 2) | immlo, 21);
+        uint64_t targetAddr = 0ULL;
         if (isAdrp) {
             imm <<= 12;
-            writeReg(rd, (cpu.pc & ~0xFFFULL) + static_cast<uint64_t>(imm));
+            targetAddr = (cpu.pc & ~0xFFFULL) + static_cast<uint64_t>(imm);
         } else {
-            writeReg(rd, cpu.pc + static_cast<uint64_t>(imm));
+            targetAddr = cpu.pc + static_cast<uint64_t>(imm);
+        }
+        writeReg(rd, targetAddr);
+        if (outDecode != nullptr) {
+            outDecode->kind = FastOpKind::Adr;
+            outDecode->rd = static_cast<uint8_t>(rd);
+            outDecode->imm = static_cast<int64_t>(targetAddr);
         }
         cpu.pc = nextPc;
         return true;
@@ -2841,6 +3317,13 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         else if (opc == 0) res = ~(imm16 << shift);
         if (!is64) res &= 0xFFFFFFFFULL;
         writeReg(rd, res);
+        if (outDecode != nullptr && opc != 1U) {
+            outDecode->kind = FastOpKind::MovImm;
+            outDecode->flags = static_cast<uint8_t>((is64 ? 1U : 0U) | (opc << 1));
+            outDecode->rd = static_cast<uint8_t>(rd);
+            outDecode->aux = static_cast<uint8_t>(shift);
+            outDecode->imm = static_cast<int64_t>(imm16 << shift);
+        }
         cpu.pc = nextPc;
         return true;
     }
@@ -2868,6 +3351,13 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
                 writeReg(rd, res, false);
             } else {
                 writeReg(rd, res, true);
+            }
+            if (outDecode != nullptr) {
+                outDecode->kind = FastOpKind::LogicImm;
+                outDecode->flags = static_cast<uint8_t>((is64 ? 1U : 0U) | (opc << 1));
+                outDecode->rd = static_cast<uint8_t>(rd);
+                outDecode->rn = static_cast<uint8_t>(rn);
+                outDecode->imm = static_cast<int64_t>(imm);
             }
             cpu.pc = nextPc;
             return true;
@@ -2918,6 +3408,14 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
             }
             if (!is64) res &= 0xFFFFFFFFULL;
             writeReg(rd, res);
+            if (outDecode != nullptr) {
+                outDecode->kind = FastOpKind::Bitfield;
+                outDecode->flags = static_cast<uint8_t>((is64 ? 1U : 0U) | (opc << 1));
+                outDecode->rd = static_cast<uint8_t>(rd);
+                outDecode->rn = static_cast<uint8_t>(rn);
+                outDecode->aux = static_cast<uint8_t>(immr);
+                outDecode->rm = static_cast<uint8_t>(imms);
+            }
             cpu.pc = nextPc;
             return true;
         }
@@ -2955,6 +3453,11 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         const bool isLink = (insn >> 31) & 1U;
         const int64_t offset = signExtend(insn & 0x03FFFFFFU, 26) * 4;
         if (isLink) cpu.x[30] = nextPc;
+        if (outDecode != nullptr) {
+            outDecode->kind = FastOpKind::B;
+            outDecode->flags = isLink ? 1U : 0U;
+            outDecode->imm = offset;
+        }
         cpu.pc = static_cast<uint64_t>(static_cast<int64_t>(cpu.pc) + offset);
         return true;
     }
@@ -2962,8 +3465,13 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
     // 7. B.cond
     if ((insn & 0xFF000010U) == 0x54000000U) {
         const uint32_t cond = insn & 0xFU;
+        const int64_t offset = signExtend((insn >> 5) & 0x7FFFFU, 19) * 4;
+        if (outDecode != nullptr) {
+            outDecode->kind = FastOpKind::BCond;
+            outDecode->flags = static_cast<uint8_t>(cond);
+            outDecode->imm = offset;
+        }
         if (checkCondition(cond, cpu.nzcv)) {
-            const int64_t offset = signExtend((insn >> 5) & 0x7FFFFU, 19) * 4;
             cpu.pc = static_cast<uint64_t>(static_cast<int64_t>(cpu.pc) + offset);
             return true;
         }
@@ -2976,11 +3484,17 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         const bool is64 = (insn >> 31) & 1U;
         const bool isNz = (insn >> 24) & 1U;
         const uint32_t rt = insn & 0x1FU;
+        const int64_t offset = signExtend((insn >> 5) & 0x7FFFFU, 19) * 4;
+        if (outDecode != nullptr) {
+            outDecode->kind = FastOpKind::Cbz;
+            outDecode->flags = static_cast<uint8_t>((is64 ? 1U : 0U) | (isNz ? 2U : 0U));
+            outDecode->rd = static_cast<uint8_t>(rt);
+            outDecode->imm = offset;
+        }
         uint64_t val = readReg(rt);
         if (!is64) val &= 0xFFFFFFFFULL;
         const bool taken = isNz ? (val != 0) : (val == 0);
         if (taken) {
-            const int64_t offset = signExtend((insn >> 5) & 0x7FFFFU, 19) * 4;
             cpu.pc = static_cast<uint64_t>(static_cast<int64_t>(cpu.pc) + offset);
             return true;
         }
@@ -2995,9 +3509,16 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         const uint32_t bitPos = bitHi | bitLo;
         const bool isNz = (insn >> 24) & 1U;
         const uint32_t rt = insn & 0x1FU;
+        const int64_t offset = signExtend((insn >> 5) & 0x3FFFU, 14) * 4;
+        if (outDecode != nullptr) {
+            outDecode->kind = FastOpKind::Tbz;
+            outDecode->flags = isNz ? 1U : 0U;
+            outDecode->rd = static_cast<uint8_t>(rt);
+            outDecode->aux = static_cast<uint8_t>(bitPos);
+            outDecode->imm = offset;
+        }
         const bool bitSet = ((readReg(rt) >> bitPos) & 1ULL) != 0ULL;
         if (bitSet == isNz) {
-            const int64_t offset = signExtend((insn >> 5) & 0x3FFFU, 14) * 4;
             cpu.pc = static_cast<uint64_t>(static_cast<int64_t>(cpu.pc) + offset);
             return true;
         }
@@ -3024,6 +3545,13 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
                              : computeNzcvAdd(a, imm12, res, is64);
         }
         writeReg(rd, res, !setFlags);
+        if (outDecode != nullptr) {
+            outDecode->kind = FastOpKind::AddSubImm;
+            outDecode->flags = static_cast<uint8_t>((is64 ? 1U : 0U) | (isSub ? 2U : 0U) | (setFlags ? 4U : 0U));
+            outDecode->rd = static_cast<uint8_t>(rd);
+            outDecode->rn = static_cast<uint8_t>(rn);
+            outDecode->imm = static_cast<int64_t>(imm12);
+        }
         cpu.pc = nextPc;
         return true;
     }
@@ -3048,6 +3576,15 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
                              : computeNzcvAdd(a, b, res, is64);
         }
         writeReg(rd, res);
+        if (outDecode != nullptr) {
+            outDecode->kind = FastOpKind::AddSubReg;
+            outDecode->flags = static_cast<uint8_t>((is64 ? 1U : 0U) | (isSub ? 2U : 0U) |
+                                                    (setFlags ? 4U : 0U) | (shiftType << 3));
+            outDecode->rd = static_cast<uint8_t>(rd);
+            outDecode->rn = static_cast<uint8_t>(rn);
+            outDecode->rm = static_cast<uint8_t>(rm);
+            outDecode->aux = static_cast<uint8_t>(imm6);
+        }
         cpu.pc = nextPc;
         return true;
     }
@@ -3097,6 +3634,15 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         if (!is64) res &= 0xFFFFFFFFULL;
         if (opc == 3) cpu.nzcv = computeNzcvLogic(res, is64);
         writeReg(rd, res);
+        if (outDecode != nullptr) {
+            outDecode->kind = FastOpKind::LogicReg;
+            outDecode->flags = static_cast<uint8_t>((is64 ? 1U : 0U) | (opc << 1) |
+                                                    ((invert ? 1U : 0U) << 3) | (shiftType << 4));
+            outDecode->rd = static_cast<uint8_t>(rd);
+            outDecode->rn = static_cast<uint8_t>(rn);
+            outDecode->rm = static_cast<uint8_t>(rm);
+            outDecode->aux = static_cast<uint8_t>(imm6);
+        }
         cpu.pc = nextPc;
         return true;
     }
@@ -3485,6 +4031,14 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
             if (mode == 1U || mode == 3U) {
                 writeReg(rn, static_cast<uint64_t>(static_cast<int64_t>(base) + simm7), true);
             }
+            if (outDecode != nullptr && !isSimd && (isLoad || opc != 1U)) {
+                outDecode->kind = FastOpKind::LdpStpGpr;
+                outDecode->flags = static_cast<uint8_t>(opc | (mode << 2) | ((isLoad ? 1U : 0U) << 4));
+                outDecode->rd = static_cast<uint8_t>(rt1);
+                outDecode->rt2 = static_cast<uint8_t>(rt2);
+                outDecode->rn = static_cast<uint8_t>(rn);
+                outDecode->imm = simm7;
+            }
             cpu.pc = nextPc;
             return true;
         }
@@ -3731,6 +4285,17 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
             if (!performSingleLoadStoreGpr(sizeLog2, opc, rt, addr)) {
                 return faultRaised;
             }
+            if (outDecode != nullptr) {
+                if (sizeLog2 == 3U && opc == 2U) {
+                    outDecode->kind = FastOpKind::Nop;
+                } else {
+                    outDecode->kind = FastOpKind::LdrStrImm;
+                    outDecode->flags = static_cast<uint8_t>(sizeLog2 | (opc << 2));
+                    outDecode->rd = static_cast<uint8_t>(rt);
+                    outDecode->rn = static_cast<uint8_t>(rn);
+                    outDecode->imm = static_cast<int64_t>(imm12 << scaleShift);
+                }
+            }
             cpu.pc = nextPc;
             return true;
         } else {
@@ -3759,6 +4324,18 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         if (!isSimd) {
             if (!performSingleLoadStoreGpr(sizeLog2, opc, rt, addr)) {
                 return faultRaised;
+            }
+            if (outDecode != nullptr) {
+                if (sizeLog2 == 3U && opc == 2U) {
+                    outDecode->kind = FastOpKind::Nop;
+                } else {
+                    outDecode->kind = FastOpKind::LdrStrReg;
+                    outDecode->flags = static_cast<uint8_t>(sizeLog2 | (opc << 2));
+                    outDecode->rd = static_cast<uint8_t>(rt);
+                    outDecode->rn = static_cast<uint8_t>(rn);
+                    outDecode->rm = static_cast<uint8_t>(rm);
+                    outDecode->aux = static_cast<uint8_t>(option | (shiftScale ? 8U : 0U));
+                }
             }
             cpu.pc = nextPc;
             return true;

@@ -113,6 +113,45 @@ private:
         const uint8_t* ifetchHostPage = nullptr;
     };
 
+    enum class FastOpKind : uint8_t {
+        None = 0,
+        Nop,
+        B,
+        BCond,
+        Cbz,
+        Tbz,
+        BrReg,
+        Adr,
+        MovImm,
+        AddSubImm,
+        AddSubReg,
+        LogicReg,
+        LogicImm,
+        Bitfield,
+        LdrStrImm,
+        LdrStrReg,
+        LdpStpGpr
+    };
+
+    struct FastDecodeEntry {
+        uint64_t pc = ~0ULL;
+        uint32_t insn = 0U;
+        FastOpKind kind = FastOpKind::None;
+        uint8_t flags = 0U;
+        uint8_t rd = 0U;
+        uint8_t rn = 0U;
+        uint8_t rm = 0U;
+        uint8_t rt2 = 0U;
+        uint8_t aux = 0U;
+        uint8_t pad = 0U;
+        int64_t imm = 0LL;
+    };
+
+    struct FastDecodeCache {
+        static constexpr size_t kEntries = 8192U;
+        std::array<FastDecodeEntry, kEntries> entries{};
+    };
+
     struct Arm64VcpuState {
         uint32_t cpuId = 0;
         uint64_t mpidrEl1 = 0x80000000ULL;
@@ -199,9 +238,16 @@ private:
         std::vector<uint8_t> stagedRxFrame;
     };
 
+    void startWatchdogMonitor(bool springBoardActive);
     void runCpuLoop(uint32_t cpuIdx);
     void runNetworkPollLoop();
     bool stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop);
+    bool stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn, bool& outFatalStop, FastDecodeEntry* outDecode);
+    bool executeFastEntry(Arm64VcpuState& cpu, const FastDecodeEntry& e, bool& outHandledFast, bool& outFatalStop);
+    bool fastReadRamChecked(uint64_t addr, uint8_t sizeBytes, Arm64VcpuState& cpu,
+                            uint64_t& outVal, bool& outFaultRaised, bool& outFatalStop);
+    bool fastWriteRamChecked(uint64_t addr, uint64_t value, uint8_t sizeBytes, Arm64VcpuState& cpu,
+                             bool& outFaultRaised, bool& outFatalStop);
     void raiseSynchronousException(Arm64VcpuState& cpu, uint32_t ec, uint32_t iss, uint64_t trapPc, uint64_t farAddr);
     void raiseAsynchronousException(Arm64VcpuState& cpu, bool isFiq);
     void invalidateTlb(Arm64VcpuState& cpu);
@@ -283,6 +329,10 @@ private:
     std::atomic<uint64_t> gpuFramesPresented_{0};
     std::atomic<uint64_t> guestFbWrites_{0};
     std::atomic<uint32_t> activeVcpuCount_{0};
+    std::atomic<uint32_t> recentUniquePcCount_{0};
+    std::atomic<bool> cpu0WfiSleeping_{false};
+    std::atomic<uint64_t> watchdogLastInsns_{0};
+    std::atomic<uint64_t> watchdogLastSampleMs_{0};
     std::atomic<bool> springBoardReady_{false};
     std::atomic<bool> guestOwnsFramebuffer_{false};
     std::atomic<bool> displayAsleep_{false};

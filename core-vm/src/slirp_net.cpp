@@ -128,10 +128,16 @@ void SlirpEngine::enqueueIpPacketToGuest(uint8_t proto,
                                          uint32_t srcIpBe,
                                          uint32_t dstIpBe,
                                          const std::vector<uint8_t>& l4Payload) {
-    const size_t totalIpLen = 20 + l4Payload.size();
-    std::vector<uint8_t> frame(14 + totalIpLen, 0);
+    if (l4Payload.size() > 65515U) {
+        return;
+    }
+    const size_t totalIpLen = 20U + l4Payload.size();
+    std::vector<uint8_t> frame(14U + totalIpLen, 0);
 
     // Ethernet II header
+    if (frame.size() < 34U) {
+        return;
+    }
     std::memcpy(frame.data(), guestMac_.data(), 6);
     std::memcpy(frame.data() + 6, gatewayMac_.data(), 6);
     writeBe16(frame.data() + 12, kEtherTypeIpv4);

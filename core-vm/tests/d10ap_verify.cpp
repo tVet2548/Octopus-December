@@ -1597,7 +1597,232 @@ int main() {
         std::cout << "Part G AIC Regression (Masked Reset 0xFFFFFFFF, Pre-Driver Touch/Key Suppression on DAIFClr #3, AIC_MASK_CLR/SET, AIC_IACK IRQ40) OK\n";
     }
 
+    // Part H: AdvSIMD Scalar Two-Register Misc (exact 0x7e61d800 UCVTF D0, D0 trace sequence + FCVT*S/U + SCVTF/UCVTF +
+    //         FRECPE/FRSQRTE/FRECPX + SQABS/SQNEG + FADDP/FMAXNMP/FMINP + Scalar Indexed FMLA/FMULX + FP16 FCVT/FCVTL/FCVTN)
+    {
+        auto emitMov64 = [](std::vector<uint32_t>& out, uint32_t rd, uint64_t val) {
+            out.push_back(0xD2800000U | ((val & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2A00000U | (((val >> 16) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2C00000U | (((val >> 32) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2E00000U | (((val >> 48) & 0xFFFFU) << 5) | rd);
+        };
+        auto emitB = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x14000000U | (static_cast<uint32_t>(disp) & 0x03FFFFFFU);
+        };
+        auto emitBne = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x54000001U | ((static_cast<uint32_t>(disp) & 0x7FFFFU) << 5);
+        };
+
+        std::vector<uint32_t> code;
+        std::vector<size_t> failSites;
+        auto pushFail = [&]() {
+            failSites.push_back(code.size());
+            code.push_back(0U);
+        };
+        auto markStage = [&](char c) {
+            code.push_back(0xD2800000U | (static_cast<uint32_t>(c) << 5) | 28U); // MOV X28, #c
+        };
+
+        // Allocate stack scratch space
+        code.push_back(0xD10103FFU); // SUB SP, SP, #0x40
+
+        // 1) Exact kernel trace sequence from PC=0xfffffff006154250..0xfffffff006154260:
+        //    numer=125, denom=3, delta*1000=125000000 -> (125000000.0 * (125.0 / 3.0)) -> FCVTZU D0, D0 == 5208333333
+        markStage('1');
+        emitMov64(code, 8U, 125000000ULL);
+        code.push_back(0x9E630108U); // UCVTF D8, X8 (exact trace opcode)
+        emitMov64(code, 0U, (3ULL << 32) | 125ULL);
+        code.push_back(0xF90013E0U); // STR X0, [SP, #0x20]
+        code.push_back(0x2D4407E0U); // LDP S0, S1, [SP, #0x20] (exact trace opcode)
+        code.push_back(0x7E61D800U); // UCVTF D0, D0 (exact halting opcode!)
+        code.push_back(0x7E61D821U); // UCVTF D1, D1
+        code.push_back(0x1E611800U); // FDIV D0, D0, D1
+        code.push_back(0x1E600900U); // FMUL D0, D8, D0
+        code.push_back(0x7EE1B800U); // FCVTZU D0, D0
+        code.push_back(0x9E660000U); // FMOV X0, D0
+        emitMov64(code, 1U, 5208333333ULL);
+        code.push_back(0xEB01001FU); // CMP X0, X1
+        pushFail();
+
+        // 2) Scalar SCVTF / UCVTF / FCVTNS / FCVTNU / FCVTAS / FCVTAU / FCVTMS / FCVTPS / saturation
+        markStage('2');
+        emitMov64(code, 2U, static_cast<uint64_t>(-42LL));
+        code.push_back(0x9E670042U); // FMOV D2, X2
+        code.push_back(0x5E61D842U); // SCVTF D2, D2
+        code.push_back(0x5EE1B843U); // FCVTZS D3, D2
+        code.push_back(0x9E660060U); // FMOV X0, D3
+        code.push_back(0xEB02001FU); // CMP X0, X2 (-42)
+        pushFail();
+
+        // Test -2.5: FCVTNS -> -2 (ties to even), FCVTAS -> -3 (ties away), FCVTMS -> -3, FCVTPS -> -2
+        emitMov64(code, 0U, 0xC004000000000000ULL); // -2.5 in IEEE-754 double
+        code.push_back(0x9E670002U); // FMOV D2, X0
+        code.push_back(0x5E61A843U); // FCVTNS D3, D2
+        code.push_back(0x9E660061U); // FMOV X1, D3
+        emitMov64(code, 2U, static_cast<uint64_t>(-2LL));
+        code.push_back(0xEB02003FU); // CMP X1, X2
+        pushFail();
+        code.push_back(0x5E61C843U); // FCVTAS D3, D2
+        code.push_back(0x9E660061U); // FMOV X1, D3
+        emitMov64(code, 2U, static_cast<uint64_t>(-3LL));
+        code.push_back(0xEB02003FU); // CMP X1, X2
+        pushFail();
+        code.push_back(0x5E61B843U); // FCVTMS D3, D2
+        code.push_back(0x9E660061U); // FMOV X1, D3
+        code.push_back(0xEB02003FU); // CMP X1, X2 (-3)
+        pushFail();
+        code.push_back(0x5EE1A843U); // FCVTPS D3, D2
+        code.push_back(0x9E660061U); // FMOV X1, D3
+        emitMov64(code, 2U, static_cast<uint64_t>(-2LL));
+        code.push_back(0xEB02003FU); // CMP X1, X2 (-2)
+        pushFail();
+
+        // 32-bit float scalar UCVTF S4, S4 (300u -> 300.0f) & FCVTZU S4, S4 -> 300u
+        code.push_back(0x52802580U); // MOV W0, #300
+        code.push_back(0x1E270004U); // FMOV S4, W0
+        code.push_back(0x7E21D884U); // UCVTF S4, S4
+        code.push_back(0x7EA1B884U); // FCVTZU S4, S4
+        code.push_back(0x1E260081U); // FMOV W1, S4
+        code.push_back(0x6B00003FU); // CMP W1, W0
+        pushFail();
+
+        // 3) SQABS / SQNEG saturating on INT64_MIN, FRECPE / FRECPS / FRSQRTE / FRSQRTS / FMULX / FRECPX
+        markStage('3');
+        emitMov64(code, 0U, 0x8000000000000000ULL);
+        code.push_back(0x9E670005U); // FMOV D5, X0
+        code.push_back(0x5EE078A5U); // SQABS D5, D5 -> INT64_MAX
+        code.push_back(0x9E6600A1U); // FMOV X1, D5
+        emitMov64(code, 2U, 0x7FFFFFFFFFFFFFFFULL);
+        code.push_back(0xEB02003FU); // CMP X1, X2
+        pushFail();
+        code.push_back(0x9E670005U); // FMOV D5, X0 (INT64_MIN)
+        code.push_back(0x7EE078A5U); // SQNEG D5, D5 -> INT64_MAX
+        code.push_back(0x9E6600A1U); // FMOV X1, D5
+        code.push_back(0xEB02003FU); // CMP X1, X2
+        pushFail();
+
+        // FRECPE (1/4 = 0.25), FRSQRTE (1/sqrt(4) = 0.5), FRECPX (0x4010... -> exp=1025 -> 2045-1025=1020 -> 0x3FC0...)
+        emitMov64(code, 0U, 0x4010000000000000ULL); // 4.0
+        code.push_back(0x9E670005U); // FMOV D5, X0
+        code.push_back(0x5EE1D8A6U); // FRECPE D6, D5 (0.25)
+        code.push_back(0x9E6600C1U); // FMOV X1, D6
+        emitMov64(code, 2U, 0x3FD0000000000000ULL); // 0.25
+        code.push_back(0xEB02003FU); // CMP X1, X2
+        pushFail();
+        code.push_back(0x7EE1D8A6U); // FRSQRTE D6, D5 (0.5)
+        code.push_back(0x9E6600C1U); // FMOV X1, D6
+        emitMov64(code, 2U, 0x3FE0000000000000ULL); // 0.5
+        code.push_back(0xEB02003FU); // CMP X1, X2
+        pushFail();
+        code.push_back(0x5EE1F8A6U); // FRECPX D6, D5 (0.125 = 2^(1020-1023) = 0x3FC0...)
+        code.push_back(0x9E6600C1U); // FMOV X1, D6
+        emitMov64(code, 2U, 0x3FC0000000000000ULL);
+        code.push_back(0xEB02003FU); // CMP X1, X2
+        pushFail();
+
+        // Scalar FMULX (0.0 * -inf = -2.0) & FRECPS (2.0 - 4.0 * 0.25 = 1.0)
+        code.push_back(0x9E6703E6U); // FMOV D6, XZR (+0.0)
+        emitMov64(code, 0U, 0xFFF0000000000000ULL); // -inf
+        code.push_back(0x9E670007U); // FMOV D7, X0
+        code.push_back(0x7E67DCC6U); // FMULX D6, D6, D7 (-2.0)
+        code.push_back(0x9E6600C1U); // FMOV X1, D6
+        emitMov64(code, 2U, 0xC000000000000000ULL); // -2.0
+        code.push_back(0xEB02003FU); // CMP X1, X2
+        pushFail();
+        emitMov64(code, 0U, 0x3FD0000000000000ULL); // 0.25
+        code.push_back(0x9E670006U); // FMOV D6, X0
+        code.push_back(0x5E66FCA6U); // FRECPS D6, D5, D6 -> 2.0 - 4.0*0.25 = 1.0
+        code.push_back(0x9E6600C1U); // FMOV X1, D6
+        emitMov64(code, 2U, 0x3FF0000000000000ULL); // 1.0
+        code.push_back(0xEB02003FU); // CMP X1, X2
+        pushFail();
+
+        // 4) Scalar Pairwise FADDP D0, V5.2D & Scalar Indexed FMLA D0, D1, V5.D[1] & FP16 FCVT
+        markStage('4');
+        emitMov64(code, 0U, 0x3FF8000000000000ULL); // 1.5
+        emitMov64(code, 1U, 0x4004000000000000ULL); // 2.5
+        code.push_back(0x9E670005U); // FMOV D5, X0
+        code.push_back(0x9EAF0025U); // FMOV V5.D[1], X1
+        code.push_back(0x7E70D8A0U); // FADDP D0, V5.2D -> 4.0
+        code.push_back(0x9E660002U); // FMOV X2, D0
+        emitMov64(code, 3U, 0x4010000000000000ULL); // 4.0
+        code.push_back(0xEB03005FU); // CMP X2, X3
+        pushFail();
+        // FMLA D0, D5, V5.D[1] -> 4.0 + 1.5 * 2.5 = 7.75 (0x401F000000000000)
+        code.push_back(0x5F4518A0U); // FMLA D0, D5, V5.D[1]
+        code.push_back(0x9E660002U); // FMOV X2, D0
+        emitMov64(code, 3U, 0x401F000000000000ULL); // 7.75
+        code.push_back(0xEB03005FU); // CMP X2, X3
+        pushFail();
+
+        // Scalar FP16 round-trip: FCVT H6, D0 (7.75 -> 0x47C0) then FCVT D7, H6 (0x47C0 -> 7.75)
+        code.push_back(0x1E63C006U); // FCVT H6, D0
+        code.push_back(0x1EE2C0C7U); // FCVT D7, H6
+        code.push_back(0x9E6600E2U); // FMOV X2, D7
+        code.push_back(0xEB03005FU); // CMP X2, X3 (7.75)
+        pushFail();
+
+        // Print "SC\n"
+        emitMov64(code, 9U, 0x20A0C0020ULL);
+        code.push_back(0xD2800A6AU); // MOV X10, #'S'
+        code.push_back(0xB900012AU); // STR W10, [X9]
+        code.push_back(0xD280086AU); // MOV X10, #'C'
+        code.push_back(0xB900012AU); // STR W10, [X9]
+        code.push_back(0xD280014AU); // MOV X10, #'\n'
+        code.push_back(0xB900012AU); // STR W10, [X9]
+        const size_t okWaitIdx = code.size();
+        code.push_back(0xD503207FU); // WFI
+        code.push_back(emitB(code.size(), okWaitIdx));
+
+        const size_t failIdx = code.size();
+        for (size_t site : failSites) code[site] = emitBne(site, failIdx);
+        emitMov64(code, 9U, 0x20A0C0020ULL);
+        code.push_back(0xB900013CU); // STR W28, [X9]
+        code.push_back(0xD28008CAU); // MOV X10, #'F'
+        code.push_back(0xB900012AU); // STR W10, [X9]
+        code.push_back(0xD280014AU); // MOV X10, #'\n'
+        code.push_back(0xB900012AU); // STR W10, [X9]
+        const size_t failWaitIdx = code.size();
+        code.push_back(0xD503207FU); // WFI
+        code.push_back(emitB(code.size(), failWaitIdx));
+
+        const auto simdMachO = buildMiniArm64MachO(code);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(simdMachO.data()), static_cast<std::streamsize>(simdMachO.size()));
+        }
+        assert(vm.start(cfg));
+        bool sawSc = false;
+        for (int i = 0; i < 40; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] SC")) {
+                    sawSc = true;
+                    break;
+                }
+                if (endsWith(l, "F")) {
+                    std::cerr << "ARM64 Part H AdvSIMD Scalar regression hit FAIL branch: " << l << "\n";
+                    return 1;
+                }
+            }
+            if (sawSc) break;
+        }
+        if (!sawSc) {
+            const auto stErr = vm.status();
+            std::cerr << "Part H sawSc=false insns=" << stErr.instructionsExecuted
+                      << " pc=0x" << std::hex << stErr.guestPc << std::dec
+                      << " halt=" << stErr.haltReason << "\n";
+        }
+        assert(sawSc);
+        vm.stop();
+        std::cout << "Part H AdvSIMD Scalar (0x7e61d800 UCVTF D0,D0 / SCVTF / FCVT*S/U / SQABS / SQNEG / FRECPE / FRSQRTE / FRECPX / FRECPS / FMULX / FADDP / Indexed FMLA / FP16 FCVT) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK\n";
     return 0;
 }

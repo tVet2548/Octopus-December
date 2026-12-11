@@ -552,6 +552,8 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
         displayAsleep_.store(false);
         guestVolumePercent_.store(65U);
         reduceShaderLoad_.store(cfg.reduceShaderLoad);
+        unmappedMmioLogCount_.store(0U);
+        gpioMmioLogCount_.store(0U);
         lastTouchLogMs_ = 0;
         restoredUptimeOffsetMs_ = 0;
         aic_ = AicState{};
@@ -2064,6 +2066,36 @@ bool D10ApMachine::translateViaDartInstanceLocked(const DartMmioInstance& dart, 
         return false;
     };
 
+    auto tryWalkDirectL2 = [&](uint64_t l2Base, uint64_t virtIova) -> bool {
+        if (!isValidDramPage(l2Base)) return false;
+        // T8010/S8000 single-level 16KB DART L2 table (2048 x 64-bit PTEs, L2 [24:14], off [13:0])
+        {
+            const uint64_t l2Idx = (virtIova >> 14) & 0x7FFULL;
+            uint64_t l2Pte = 0ULL;
+            if (readGuestRamDma(l2Base + l2Idx * 8ULL, &l2Pte, 8U) && (l2Pte & 0x3ULL) != 0ULL) {
+                const uint64_t pgBase = l2Pte & 0x0000000FFFFFC000ULL;
+                if (isValidDramPage(pgBase)) {
+                    outPa = pgBase | (virtIova & 0x3FFFULL);
+                    return true;
+                }
+            }
+        }
+        // T8010/S8000 4KB single-level fallback (512 x 64-bit PTEs, L2 [20:12], off [11:0])
+        {
+            const uint64_t l2Idx = (virtIova >> 12) & 0x1FFULL;
+            uint64_t l2Pte = 0ULL;
+            if (readGuestRamDma(l2Base + l2Idx * 8ULL, &l2Pte, 8U) && (l2Pte & 0x3ULL) != 0ULL) {
+                const uint64_t pgBase = l2Pte & 0x0000000FFFFFF000ULL;
+                if (isValidDramPage(pgBase)) {
+                    outPa = pgBase | (virtIova & 0xFFFULL);
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    // Pass 1: 2-level page table walk (L1 -> L2 -> Page)
     for (uint64_t ttbr : dart.streamTtbr) {
         if (ttbr != 0ULL && tryWalkRoot(ttbr)) {
             return true;
@@ -2071,6 +2103,25 @@ bool D10ApMachine::translateViaDartInstanceLocked(const DartMmioInstance& dart, 
     }
     for (auto it = dart.candidateTtbrs.rbegin(); it != dart.candidateTtbrs.rend(); ++it) {
         if (tryWalkRoot(*it)) {
+            return true;
+        }
+    }
+
+    // Pass 2: T8010 AppleS8000DART 1-level direct L2 indexed by stream sub-table iova[26:25]
+    const size_t subIdx = static_cast<size_t>((iova >> 25) & 0x3ULL);
+    for (size_t sid = 0U; sid < 16U; ++sid) {
+        const uint64_t ttbr = dart.streamTtbr[sid * 4U + subIdx];
+        if (ttbr != 0ULL && tryWalkDirectL2(ttbr, iova)) {
+            return true;
+        }
+    }
+    for (uint64_t ttbr : dart.streamTtbr) {
+        if (ttbr != 0ULL && tryWalkDirectL2(ttbr, iova)) {
+            return true;
+        }
+    }
+    for (auto it = dart.candidateTtbrs.rbegin(); it != dart.candidateTtbrs.rend(); ++it) {
+        if (tryWalkDirectL2(*it, iova)) {
             return true;
         }
     }
@@ -2102,26 +2153,35 @@ uint64_t D10ApMachine::translateDmaAddrLocked(uint64_t iovaOrPa, bool preferDisp
 uint64_t D10ApMachine::readDartMmio(size_t dartIdx, uint64_t offset, uint8_t sizeBytes) {
     std::lock_guard<std::mutex> ioLock(ioMutex_);
     if (dartIdx >= dartDevices_.size()) return 0ULL;
-    const auto& d = dartDevices_[dartIdx];
+    auto& d = dartDevices_[dartIdx];
     const uint64_t aligned = offset & ~0x3ULL;
     auto readWord = [&](uint64_t wOff) -> uint32_t {
         auto it = d.regs.find(wOff);
         if (it != d.regs.end()) return it->second;
-        if (wOff == 0x0000ULL) return 0x00010010U; // Params: rev1, 16 streams
-        if (wOff == 0x0004ULL) return 0x00004000U; // 16KB page size hint
+        if (wOff == 0x0000ULL) return 0x02010010U; // Params1: 16KB page shift (14=12+2), rev1, 16 streams
+        if (wOff == 0x0004ULL) return 0x00004001U; // Params2: 16KB page size hint + BYPASS_SUPPORT
         return 0U;
     };
     const uint32_t lo = readWord(aligned);
+    uint64_t res = lo;
     if (sizeBytes == 8U) {
         const uint32_t hi = readWord(aligned + 4ULL);
-        return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-    }
-    if (sizeBytes < 4U) {
+        res = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+    } else if (sizeBytes < 4U) {
         const uint32_t shift = static_cast<uint32_t>((offset & 3ULL) * 8ULL);
         const uint32_t mask = (sizeBytes == 1U) ? 0xFFU : 0xFFFFU;
-        return (lo >> shift) & mask;
+        res = (lo >> shift) & mask;
     }
-    return lo;
+    if (d.isApcie && d.dartLogCount < 24U) {
+        d.dartLogCount++;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "[DART_RD] %s+0x%llx sz=%u -> 0x%llx",
+                      d.name.c_str(), static_cast<unsigned long long>(offset),
+                      sizeBytes, static_cast<unsigned long long>(res));
+        DualLogger::instance().log(LogStream::UartKernel, buf);
+    }
+    return res;
 }
 
 void D10ApMachine::writeDartMmio(size_t dartIdx, uint64_t offset, uint64_t value, uint8_t sizeBytes) {
@@ -2129,8 +2189,12 @@ void D10ApMachine::writeDartMmio(size_t dartIdx, uint64_t offset, uint64_t value
     if (dartIdx >= dartDevices_.size()) return;
     auto& d = dartDevices_[dartIdx];
 
+    auto isValidDramPage = [&](uint64_t pa) -> bool {
+        return pa >= kGuestDramBase && (pa + 0x1000ULL) <= (kGuestDramBase + guestRamSize_);
+    };
+
     auto recordCandidateTtbr = [&](uint64_t paCandidate) {
-        if (paCandidate >= kGuestDramBase && (paCandidate + 0x1000ULL) <= (kGuestDramBase + guestRamSize_)) {
+        if (isValidDramPage(paCandidate)) {
             if (std::find(d.candidateTtbrs.begin(), d.candidateTtbrs.end(), paCandidate) == d.candidateTtbrs.end()) {
                 if (d.candidateTtbrs.size() >= 64U) {
                     d.candidateTtbrs.erase(d.candidateTtbrs.begin());
@@ -2141,12 +2205,10 @@ void D10ApMachine::writeDartMmio(size_t dartIdx, uint64_t offset, uint64_t value
     };
 
     auto storeWord = [&](uint64_t wOff, uint32_t wordVal) {
-        // Clear self-clearing TLB flush busy bits
-        if (wOff == 0x0020ULL) {
-            wordVal &= ~(1U << 20);
-        } else if (wOff == 0x0010ULL || wOff == 0x0014ULL || wOff == 0x0080ULL) {
-            wordVal &= ~(1U << 0);
-        } else if (wOff == 0x0030ULL || wOff == 0x0034ULL) {
+        // Clear self-clearing TLB flush / command busy bits (keep DART_CONFIG 0x0080 intact)
+        if (wOff == 0x0010ULL || wOff == 0x0014ULL || wOff == 0x0020ULL) {
+            wordVal &= ~((1U << 20) | (1U << 2) | (1U << 1) | (1U << 0));
+        } else if (wOff == 0x001CULL || wOff == 0x0030ULL || wOff == 0x0034ULL) {
             // Error status W1C
             auto itOld = d.regs.find(wOff);
             if (itOld != d.regs.end()) {
@@ -2161,12 +2223,24 @@ void D10ApMachine::writeDartMmio(size_t dartIdx, uint64_t offset, uint64_t value
             const size_t sid = static_cast<size_t>((wOff - 0x0100ULL) / 4ULL);
             if (sid < d.streamTcr.size()) d.streamTcr[sid] = wordVal;
         }
-        if (wOff >= 0x0200ULL && wOff < 0x0800ULL && wordVal != 0U) {
-            // Detect encoded PFN in 32-bit T8010/T8020 TTBR
-            const uint64_t pfn12 = static_cast<uint64_t>(wordVal & 0x0FFFFFFFULL) << 12;
-            const uint64_t pfn14 = static_cast<uint64_t>(wordVal & 0x03FFFFFFULL) << 14;
-            recordCandidateTtbr(pfn12);
-            recordCandidateTtbr(pfn14);
+        if (wOff >= 0x0200ULL && wOff < 0x0800ULL) {
+            const size_t slot = static_cast<size_t>((wOff - 0x0200ULL) / 4ULL);
+            if (wordVal != 0U) {
+                // Detect encoded PFN in 32-bit T8010/T8020 TTBR (bits [27:0] or [25:0])
+                const uint64_t pfn12 = static_cast<uint64_t>(wordVal & 0x0FFFFFFFULL) << 12;
+                const uint64_t pfn14 = static_cast<uint64_t>(wordVal & 0x03FFFFFFULL) << 14;
+                recordCandidateTtbr(pfn12);
+                recordCandidateTtbr(pfn14);
+                if (slot < d.streamTtbr.size()) {
+                    if (isValidDramPage(pfn12)) {
+                        d.streamTtbr[slot] = pfn12;
+                    } else if (isValidDramPage(pfn14)) {
+                        d.streamTtbr[slot] = pfn14;
+                    }
+                }
+            } else if (slot < d.streamTtbr.size()) {
+                d.streamTtbr[slot] = 0ULL;
+            }
         }
     };
 
@@ -2175,9 +2249,18 @@ void D10ApMachine::writeDartMmio(size_t dartIdx, uint64_t offset, uint64_t value
         storeWord(aligned, static_cast<uint32_t>(value & 0xFFFFFFFFULL));
         storeWord(aligned + 4ULL, static_cast<uint32_t>((value >> 32) & 0xFFFFFFFFULL));
         if (aligned >= 0x0200ULL) {
-            recordCandidateTtbr(value & 0x0000000FFFFFF000ULL);
-            recordCandidateTtbr((value & 0x000000000FFFFFFFULL) << 12);
-            recordCandidateTtbr((value & 0x0000000003FFFFFFULL) << 14);
+            const uint64_t pa64 = value & 0x0000000FFFFFF000ULL;
+            const uint64_t pfn12 = (value & 0x000000000FFFFFFFULL) << 12;
+            const uint64_t pfn14 = (value & 0x0000000003FFFFFFULL) << 14;
+            recordCandidateTtbr(pa64);
+            recordCandidateTtbr(pfn12);
+            recordCandidateTtbr(pfn14);
+            const size_t slot = static_cast<size_t>((aligned - 0x0200ULL) / 4ULL);
+            if (slot < d.streamTtbr.size()) {
+                if (isValidDramPage(pa64)) d.streamTtbr[slot] = pa64;
+                else if (isValidDramPage(pfn12)) d.streamTtbr[slot] = pfn12;
+                else if (isValidDramPage(pfn14)) d.streamTtbr[slot] = pfn14;
+            }
         }
     } else {
         uint32_t nextWord = static_cast<uint32_t>(value & 0xFFFFFFFFULL);
@@ -2194,8 +2277,23 @@ void D10ApMachine::writeDartMmio(size_t dartIdx, uint64_t offset, uint64_t value
         const uint32_t hi = d.regs.count(pairBase + 4ULL) ? d.regs[pairBase + 4ULL] : 0U;
         const uint64_t combined = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
         if (pairBase >= 0x0200ULL) {
-            recordCandidateTtbr(combined & 0x0000000FFFFFF000ULL);
+            const uint64_t pa64 = combined & 0x0000000FFFFFF000ULL;
+            recordCandidateTtbr(pa64);
+            const size_t slot = static_cast<size_t>((pairBase - 0x0200ULL) / 4ULL);
+            if (slot < d.streamTtbr.size() && isValidDramPage(pa64)) {
+                d.streamTtbr[slot] = pa64;
+            }
         }
+    }
+
+    if ((d.isApcie || d.dartLogCount < 8U) && d.dartLogCount < 24U) {
+        d.dartLogCount++;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "[DART_WR] %s+0x%llx sz=%u val=0x%llx",
+                      d.name.c_str(), static_cast<unsigned long long>(offset),
+                      sizeBytes, static_cast<unsigned long long>(value));
+        DualLogger::instance().log(LogStream::UartKernel, buf);
     }
 }
 
@@ -2283,7 +2381,7 @@ uint64_t D10ApMachine::readEcamMmio(uint64_t offset, uint8_t sizeBytes) {
             case 0x034U: return 0x00000040U; // CapPtr -> PM Cap @ 0x40
             case 0x03CU: return static_cast<uint32_t>(ep.intLine) | (0x01U << 8);
             case 0x040U: return 0x00035001U; // PM Cap (ID=1, Next=0x50)
-            case 0x044U: return 0x00000000U;
+            case 0x044U: return static_cast<uint32_t>(ep.pmCsr);
             case 0x050U: return 0x00007005U | (static_cast<uint32_t>(ep.msiMsgCtrl) << 16); // MSI Cap (ID=5, Next=0x70)
             case 0x054U: return ep.msiAddrLo;
             case 0x058U: return ep.msiAddrHi;
@@ -2328,11 +2426,14 @@ uint64_t D10ApMachine::readEcamMmio(uint64_t offset, uint8_t sizeBytes) {
         val = (sizeBytes == 8U) ? ~0ULL : ((1ULL << (sizeBytes * 8U)) - 1ULL);
     }
 
-    if (apcieState_.ecamLogCount < 48U && hit && reg < 0x100U) {
+    if (apcieState_.ecamLogCount < 48U &&
+        ((hit && reg < 0x100U) ||
+         (!hit && fn == 0U && reg < 0x10U && ((bus == 0U && dev < 4U) || (bus > 0U && dev == 0U))))) {
         apcieState_.ecamLogCount++;
         char buf[160];
         std::snprintf(buf, sizeof(buf),
-                      "[ECAM_RD] b=%u d=%u f=%u reg=0x%03x sz=%u -> 0x%llx",
+                      hit ? "[ECAM_RD] b=%u d=%u f=%u reg=0x%03x sz=%u -> 0x%llx"
+                          : "[ECAM_MISS] b=%u d=%u f=%u reg=0x%03x sz=%u -> 0x%llx",
                       bus, dev, fn, reg, sizeBytes, static_cast<unsigned long long>(val));
         DualLogger::instance().log(LogStream::UartKernel, buf);
     }
@@ -2433,6 +2534,7 @@ void D10ApMachine::writeEcamMmio(uint64_t offset, uint64_t value, uint8_t sizeBy
                                          (static_cast<uint64_t>(dw) << 32);
                         break;
                     case 0x03CU: ep.intLine = static_cast<uint8_t>(dw & 0xFFU); break;
+                    case 0x044U: ep.pmCsr = static_cast<uint16_t>(dw & 0x0003U); break;
                     case 0x050U:
                         ep.msiMsgCtrl = (ep.msiMsgCtrl & ~0x0071U) | static_cast<uint16_t>((dw >> 16) & 0x0071U);
                         break;
@@ -2447,6 +2549,7 @@ void D10ApMachine::writeEcamMmio(uint64_t offset, uint64_t value, uint8_t sizeBy
                     case 0x004U: return static_cast<uint32_t>(ep.command);
                     case 0x010U: return static_cast<uint32_t>(ep.bar0PciAddr & 0xFFFFFFFFULL) | 0x4U;
                     case 0x014U: return static_cast<uint32_t>((ep.bar0PciAddr >> 32) & 0xFFFFFFFFULL);
+                    case 0x044U: return static_cast<uint32_t>(ep.pmCsr);
                     case 0x050U: return static_cast<uint32_t>(ep.msiMsgCtrl) << 16;
                     case 0x054U: return ep.msiAddrLo;
                     case 0x058U: return ep.msiAddrHi;
@@ -2483,6 +2586,7 @@ uint64_t D10ApMachine::readApcieCtrlMmio(size_t regionIdx, uint64_t offset, uint
 
     auto readWord = [&](uint64_t wOff) -> uint32_t {
         const uint64_t lowOff = wOff & 0xFFFULL;
+        const bool isPortCfgKeep = (lowOff == 0x0800ULL || lowOff == 0x0810ULL || lowOff == 0x0814ULL);
         auto it = regn.regs.find(wOff);
         if (it != regn.regs.end()) {
             uint32_t val = it->second;
@@ -2490,7 +2594,9 @@ uint64_t D10ApMachine::readApcieCtrlMmio(size_t regionIdx, uint64_t offset, uint
                 val = (val | 0x00000001U) & ~(1U << 2); // PORT_LINKSTS_UP, !BUSY
             } else if (lowOff == 0x0084ULL) {
                 val |= 0x00000011U; // LinkUp + L0
-            } else if (wOff == regn.lastPollOffset) {
+            } else if (lowOff == 0x0804ULL) {
+                val |= 0x00000001U; // T8010 PORT_STATUS_READY
+            } else if (!isPortCfgKeep && wOff == regn.lastPollOffset) {
                 uint32_t& cnt = regn.readPolls[wOff];
                 cnt++;
                 if (cnt >= 12U) {
@@ -2513,6 +2619,7 @@ uint64_t D10ApMachine::readApcieCtrlMmio(size_t regionIdx, uint64_t offset, uint
         // Known unwritten Apple APCIE status offsets
         if (lowOff == 0x0208ULL) return 0x00000001U; // PORT_LINKSTS_UP
         if (lowOff == 0x0084ULL) return 0x00000011U; // LTSSM L0 + LinkUp
+        if (lowOff == 0x0804ULL) return 0x00000001U; // T8010 PORT_STATUS_READY
         if (lowOff == 0x0100ULL || lowOff == 0x0140ULL) return regn.msiStatusBitmap;
 
         // If tight polling on unwritten PHY/ready status reg, report ready bits
@@ -3624,14 +3731,6 @@ uint64_t D10ApMachine::readPhysicalAtPa(uint64_t paddr, uint8_t sizeBytes, const
         return 0;
     }
 
-    if (paddr >= kD10ApNvmeDiskBase && paddr < kD10ApNvmeDiskBase + kD10ApNvmeDiskSize) {
-        return readNvmeMmio(paddr - kD10ApNvmeDiskBase);
-    }
-
-    if (paddr >= kD10ApSlirpNicBase && paddr < kD10ApSlirpNicBase + kD10ApSlirpNicSize) {
-        return readSlirpNicMmio(paddr - kD10ApSlirpNicBase);
-    }
-
     if (paddr >= aicRegs_.basePhys && paddr < aicRegs_.basePhys + aicRegs_.sizeBytes) {
         const uint64_t off = paddr - aicRegs_.basePhys;
         if (off == 0x0000) return (1ULL << 16) | static_cast<uint64_t>(aic_.numExtInts);
@@ -3667,7 +3766,7 @@ uint64_t D10ApMachine::readPhysicalAtPa(uint64_t paddr, uint8_t sizeBytes, const
         return readWdtMmio(paddr - wdtRegs_.basePhys, sizeBytes);
     }
 
-    // Check DT-discovered hardware before generic SoC paravirt stubs
+    // Check DT-discovered hardware before generic SoC paravirt/synthetic MMIO apertures
     {
         uint64_t ecamBase = 0ULL;
         uint64_t ecamSize = 0ULL;
@@ -3740,12 +3839,47 @@ uint64_t D10ApMachine::readPhysicalAtPa(uint64_t paddr, uint8_t sizeBytes, const
         if (hitApcieIdx != SIZE_MAX) return readApcieCtrlMmio(hitApcieIdx, hitApcieOff, sizeBytes);
     }
 
+    if (paddr >= kD10ApNvmeDiskBase && paddr < kD10ApNvmeDiskBase + kD10ApNvmeDiskSize) {
+        return readNvmeMmio(paddr - kD10ApNvmeDiskBase);
+    }
+
+    if (paddr >= kD10ApSlirpNicBase && paddr < kD10ApSlirpNicBase + kD10ApSlirpNicSize) {
+        return readSlirpNicMmio(paddr - kD10ApSlirpNicBase);
+    }
+
     if ((paddr >= kD10ApPmgrBase && paddr < kD10ApPmgrBase + kD10ApPmgrSize) ||
         (paddr >= kD10ApPmuGpioBase && paddr < kD10ApPmuGpioBase + kD10ApPmuGpioSize) ||
         (paddr >= kD10ApParavirtBase && paddr < kD10ApParavirtBase + kD10ApParavirtSize) ||
         (paddr >= kD10ApSocMmioBase && paddr < kD10ApSocMmioEnd)) {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        return paravirtStubs_.handleMmioRead(paddr, sizeBytes);
+        uint64_t val = 0ULL;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            val = paravirtStubs_.handleMmioRead(paddr, sizeBytes);
+        }
+        if (paddr >= 0x20F100000ULL && paddr < 0x20F200000ULL) {
+            const uint32_t seq = gpioMmioLogCount_.fetch_add(1U, std::memory_order_relaxed);
+            if (seq < 16U) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf),
+                              "[GPIO_MMIO] RD pa=0x%llx sz=%u -> 0x%llx",
+                              static_cast<unsigned long long>(paddr), sizeBytes,
+                              static_cast<unsigned long long>(val));
+                DualLogger::instance().log(LogStream::UartKernel, buf);
+            }
+        }
+        return val;
+    }
+
+    if (paddr >= kD10ApSocMmioEnd) {
+        const uint32_t seq = unmappedMmioLogCount_.fetch_add(1U, std::memory_order_relaxed);
+        if (seq < 24U) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "[UNMAPPED_MMIO_RD] pa=0x%llx sz=%u pc=0x%llx",
+                          static_cast<unsigned long long>(paddr), sizeBytes,
+                          static_cast<unsigned long long>(cpu ? cpu->pc : 0ULL));
+            DualLogger::instance().log(LogStream::UartKernel, buf);
+        }
     }
 
     return 0;
@@ -3791,16 +3925,6 @@ void D10ApMachine::writePhysicalAtPa(uint64_t paddr, uint64_t value, uint8_t siz
 
     if (paddr >= kD10ApUart0Base && paddr < kD10ApUart0Base + kD10ApUart0Size) {
         handleUartWrite(paddr - kD10ApUart0Base, static_cast<uint32_t>(value));
-        return;
-    }
-
-    if (paddr >= kD10ApNvmeDiskBase && paddr < kD10ApNvmeDiskBase + kD10ApNvmeDiskSize) {
-        writeNvmeMmio(paddr - kD10ApNvmeDiskBase, value);
-        return;
-    }
-
-    if (paddr >= kD10ApSlirpNicBase && paddr < kD10ApSlirpNicBase + kD10ApSlirpNicSize) {
-        writeSlirpNicMmio(paddr - kD10ApSlirpNicBase, value);
         return;
     }
 
@@ -3919,13 +4043,47 @@ void D10ApMachine::writePhysicalAtPa(uint64_t paddr, uint64_t value, uint8_t siz
         if (hitApcieIdx != SIZE_MAX) { writeApcieCtrlMmio(hitApcieIdx, hitApcieOff, value, sizeBytes); return; }
     }
 
+    if (paddr >= kD10ApNvmeDiskBase && paddr < kD10ApNvmeDiskBase + kD10ApNvmeDiskSize) {
+        writeNvmeMmio(paddr - kD10ApNvmeDiskBase, value);
+        return;
+    }
+
+    if (paddr >= kD10ApSlirpNicBase && paddr < kD10ApSlirpNicBase + kD10ApSlirpNicSize) {
+        writeSlirpNicMmio(paddr - kD10ApSlirpNicBase, value);
+        return;
+    }
+
     if ((paddr >= kD10ApPmgrBase && paddr < kD10ApPmgrBase + kD10ApPmgrSize) ||
         (paddr >= kD10ApPmuGpioBase && paddr < kD10ApPmuGpioBase + kD10ApPmuGpioSize) ||
         (paddr >= kD10ApParavirtBase && paddr < kD10ApParavirtBase + kD10ApParavirtSize) ||
         (paddr >= kD10ApSocMmioBase && paddr < kD10ApSocMmioEnd)) {
+        if (paddr >= 0x20F100000ULL && paddr < 0x20F200000ULL) {
+            const uint32_t seq = gpioMmioLogCount_.fetch_add(1U, std::memory_order_relaxed);
+            if (seq < 16U) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf),
+                              "[GPIO_MMIO] WR pa=0x%llx sz=%u val=0x%llx",
+                              static_cast<unsigned long long>(paddr), sizeBytes,
+                              static_cast<unsigned long long>(value));
+                DualLogger::instance().log(LogStream::UartKernel, buf);
+            }
+        }
         std::lock_guard<std::mutex> lock(stateMutex_);
         paravirtStubs_.handleMmioWrite(paddr, value, sizeBytes);
         return;
+    }
+
+    if (paddr >= kD10ApSocMmioEnd) {
+        const uint32_t seq = unmappedMmioLogCount_.fetch_add(1U, std::memory_order_relaxed);
+        if (seq < 24U) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "[UNMAPPED_MMIO_WR] pa=0x%llx sz=%u val=0x%llx pc=0x%llx",
+                          static_cast<unsigned long long>(paddr), sizeBytes,
+                          static_cast<unsigned long long>(value),
+                          static_cast<unsigned long long>(cpu ? cpu->pc : 0ULL));
+            DualLogger::instance().log(LogStream::UartKernel, buf);
+        }
     }
 }
 

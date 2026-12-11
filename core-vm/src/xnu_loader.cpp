@@ -611,6 +611,18 @@ uint64_t translateArmIoAddress(const DtNode& armIoNode, uint64_t childAddr) {
                 }
             }
         }
+        if (!matched && n >= 20U && (n % 20U) == 0U) {
+            for (size_t off = 0; off + 20U <= n; off += 20U) {
+                const uint64_t rChild = readLe64(pRanges->value.data() + off);
+                const uint64_t rParent = readLe64(pRanges->value.data() + off + 8U);
+                const uint64_t rLen = readLe32(pRanges->value.data() + off + 16U);
+                if (rLen > 0ULL && childAddr >= rChild && childAddr < rChild + rLen) {
+                    translated = rParent + (childAddr - rChild);
+                    matched = true;
+                    break;
+                }
+            }
+        }
         if (!matched && n >= 16U && (n % 16U) == 0U) {
             for (size_t off = 0; off + 16U <= n; off += 16U) {
                 const uint64_t rChild = readLe32(pRanges->value.data() + off);
@@ -1329,8 +1341,12 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
             if (const DtProperty* pBrReg = findDtProp(br, "reg")) {
                 if (pBrReg->value.size() >= 4U) {
                     const uint32_t cell0 = readLe32(pBrReg->value.data());
-                    if (cell0 < 0x10000U) {
-                        bInfo.devNum = (cell0 >> 11) & 0x1FU;
+                    // IEEE1275 PCI reg cell0: bits [23:16]=bus, [15:11]=device, [10:8]=fn
+                    if (((cell0 >> 16) & 0xFFU) == 0U && pBrReg->value.size() <= 20U) {
+                        const uint32_t pciDev = (cell0 >> 11) & 0x1FU;
+                        if (pciDev != 0U || bInfo.portIndex == 0U) {
+                            bInfo.devNum = pciDev;
+                        }
                     }
                 }
                 if (pBrReg->value.size() >= 16U && (pBrReg->value.size() % 16U) == 0U) {
@@ -3305,16 +3321,33 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     if (result.hasApcieNode) {
                         oss << ",apcie=OK(ecam=0x" << std::hex << result.apcieEcamBase
                             << "+0x" << result.apcieEcamSize << std::dec
-                            << ",ctrlRegs=" << result.apcieCtrlRegions.size()
-                            << ",ranges=" << result.apcieRanges.size()
-                            << ",bridges=" << result.apcieBridges.size();
+                            << ",ctrlRegs=" << result.apcieCtrlRegions.size();
+                        if (!result.apcieCtrlRegions.empty()) {
+                            oss << "[";
+                            const size_t lim = std::min<size_t>(result.apcieCtrlRegions.size(), 4U);
+                            for (size_t ci = 0U; ci < lim; ++ci) {
+                                if (ci > 0U) oss << ",";
+                                oss << "0x" << std::hex << result.apcieCtrlRegions[ci].physBase
+                                    << "+0x" << result.apcieCtrlRegions[ci].sizeBytes << std::dec;
+                            }
+                            if (result.apcieCtrlRegions.size() > lim) oss << ",...";
+                            oss << "]";
+                        }
+                        oss << ",ranges=" << result.apcieRanges.size();
+                        if (!result.apcieRanges.empty()) {
+                            oss << "[pci=0x" << std::hex << result.apcieRanges.front().pciBase
+                                << "->cpu=0x" << result.apcieRanges.front().cpuBase
+                                << "+0x" << result.apcieRanges.front().sizeBytes << std::dec << "]";
+                        }
+                        oss << ",bridges=" << result.apcieBridges.size();
                         if (!result.apcieInterrupts.empty()) {
                             oss << ",irqs=" << result.apcieInterrupts.size();
                         }
                         if (!result.apcieBridges.empty()) {
                             const auto& b0 = result.apcieBridges.front();
                             oss << ",br0=" << b0.name
-                                << "(ep=" << b0.endpointName
+                                << "(dev=" << b0.devNum
+                                << ",ep=" << b0.endpointName
                                 << " " << std::hex << b0.endpointVendorId
                                 << ":" << b0.endpointDeviceId
                                 << " cls=" << b0.endpointClassCode << std::dec
@@ -3325,6 +3358,16 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                         oss << ",apcie=MISSING";
                     }
                     oss << ",darts=" << result.dartDevices.size();
+                    for (const auto& dd : result.dartDevices) {
+                        if (dd.name.find("pcie") != std::string::npos ||
+                            dd.name.find("apcie") != std::string::npos ||
+                            dd.name.find("s3e") != std::string::npos) {
+                            if (!dd.regions.empty()) {
+                                oss << "[" << dd.name << "@0x" << std::hex << dd.regions.front().physBase
+                                    << "+0x" << dd.regions.front().sizeBytes << std::dec << "]";
+                            }
+                        }
+                    }
                     if (result.hasDisp0Node) {
                         oss << ",disp0=OK(regs=" << result.disp0Regions.size();
                         if (!result.disp0Regions.empty()) {

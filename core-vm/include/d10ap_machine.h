@@ -266,6 +266,7 @@ private:
         std::array<uint32_t, 64> streamTcr{};
         std::array<uint64_t, 64> streamTtbr{};
         std::vector<uint64_t> candidateTtbrs;
+        uint32_t dartLogCount = 0U;
     };
 
     struct NvmeQueuePair {
@@ -295,6 +296,7 @@ private:
         uint16_t msiData = 0U;
         uint8_t cacheLineSize = 16U;
         uint8_t intLine = 0U;
+        uint16_t pmCsr = 0U;
 
         uint32_t intMask = 0U;
         uint32_t cc = 0U;
@@ -545,6 +547,8 @@ private:
     std::atomic<bool> displayAsleep_{false};
     std::atomic<uint32_t> guestVolumePercent_{65};
     std::atomic<bool> reduceShaderLoad_{true};
+    std::atomic<uint32_t> unmappedMmioLogCount_{0};
+    std::atomic<uint32_t> gpioMmioLogCount_{0};
     uint32_t unhandledOpcode_ = 0;
     uint64_t unhandledOpcodePc_ = 0;
     std::string haltReason_;

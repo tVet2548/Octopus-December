@@ -4462,7 +4462,267 @@ int main() {
         std::cout << "Part T RootFS Multi-Name/Subfolder + 4K GPT + UDIF koly DMG Rejection + Strict VFS + apcie Ranges OK\n";
     }
 
+    // Part U: DT priority over 0x20C/0x20D + T8010 DART 1-level L2 DMA + APCIE PORT_STATUS/PERST + EP PMCSR + 20B arm-io ranges
+    {
+        const fs::path rootfsPathU = tempRoot / "ios11_rootfs.img";
+        {
+            std::vector<uint8_t> diskU(64U * 1024U, 0U);
+            const char gptSig[8] = {'E', 'F', 'I', ' ', 'P', 'A', 'R', 'T'};
+            std::memcpy(diskU.data() + 512U, gptSig, 8U);
+            diskU[1024U + 0U] = 'H';
+            diskU[1024U + 1U] = '+';
+            std::ofstream dOut(rootfsPathU, std::ios::binary | std::ios::trunc);
+            dOut.write(reinterpret_cast<const char*>(diskU.data()), static_cast<std::streamsize>(diskU.size()));
+        }
+
+        // 20-byte /arm-io/ranges entry: (u64 child=0, u64 parent=0x200000000, u32 len=0x20000000)
+        std::vector<uint8_t> ranges20B;
+        appendLe64(ranges20B, 0ULL);
+        appendLe64(ranges20B, 0x200000000ULL);
+        appendLe32(ranges20B, 0x20000000U);
+
+        std::vector<uint8_t> apcieRegPropU;
+        appendLe64(apcieRegPropU, 0x610000000ULL);
+        appendLe64(apcieRegPropU, 0x01000000ULL);
+        appendLe64(apcieRegPropU, 0x611000000ULL);
+        appendLe64(apcieRegPropU, 0x00004000ULL);
+
+        std::vector<uint8_t> apcieRangesPropU;
+        appendLe32(apcieRangesPropU, 0x02000000U);
+        appendLe32(apcieRangesPropU, 0x00000000U);
+        appendLe32(apcieRangesPropU, 0x80000000U);
+        appendLe64(apcieRangesPropU, 0x600000000ULL);
+        appendLe64(apcieRangesPropU, 0x10000000ULL);
+
+        DtNode s3eU;
+        s3eU.props = {
+            {"name", makeBytes("s3e")},
+            {"compatible", makeBytes("pci106b,2003\0nvme")},
+            {"class-code", makeU32(0x010802U)},
+        };
+        std::vector<uint8_t> bridgeRegU(16U, 0U);
+        DtNode bridge0U;
+        bridge0U.props = {
+            {"name", makeBytes("pci-bridge0")},
+            {"reg", bridgeRegU},
+        };
+        bridge0U.children = {s3eU};
+
+        DtNode apcieU;
+        apcieU.props = {
+            {"name", makeBytes("apcie")},
+            {"compatible", makeBytes("apcie,t8010")},
+            {"reg", apcieRegPropU},
+            {"ranges", apcieRangesPropU},
+            {"interrupts", makeU32(90U)},
+        };
+        apcieU.children = {bridge0U};
+
+        // Place dart-apcie inside 0x20C000000 to verify DT priority beats kD10ApNvmeDiskBase!
+        DtNode dartApcieU;
+        dartApcieU.props = {
+            {"name", makeBytes("dart-apcie")},
+            {"compatible", makeBytes("dart,t8010")},
+            {"reg", makeU64Pair(0x0C000000ULL, 0x4000ULL)},
+        };
+
+        DtNode aicU;
+        aicU.props = {
+            {"name", makeBytes("aic")},
+            {"compatible", makeBytes("aic,t8010")},
+            {"reg", makeU64Pair(0x0E100000ULL, 0x8000ULL)},
+        };
+
+        DtNode armIoU;
+        armIoU.props = {
+            {"name", makeBytes("arm-io")},
+            {"ranges", ranges20B},
+        };
+        armIoU.children = {aicU, dartApcieU, apcieU};
+
+        DtNode rootU;
+        rootU.props = root.props;
+        rootU.children = {cpus, chosen, armIoU};
+
+        std::vector<uint8_t> dtBlobU;
+        serializeDt(rootU, dtBlobU);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobU.data()), static_cast<std::streamsize>(dtBlobU.size()));
+        }
+
+        const LoadedXnuImage imgU = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgU.ok);
+        assert(imgU.aicRegPhys == 0x20E100000ULL);
+        assert(imgU.dartDevices.size() == 1U);
+        assert(imgU.dartDevices[0].regions[0].physBase == 0x20C000000ULL);
+
+        std::vector<uint32_t> code;
+        std::vector<size_t> failSites;
+        auto expectEq32 = [&](uint32_t expected) {
+            emitMov64H(code, 1U, expected);
+            code.push_back(0x6B01001FU); // CMP W0, W1
+            failSites.push_back(code.size());
+            code.push_back(0U);
+        };
+        auto expectEq64 = [&](uint64_t expected) {
+            emitMov64H(code, 1U, expected);
+            code.push_back(0xEB01001FU); // CMP X0, X1
+            failSites.push_back(code.size());
+            code.push_back(0U);
+        };
+
+        emitMov64H(code, 19U, 0x20A0C0020ULL); // UART0
+        emitMov64H(code, 20U, 0x611000000ULL); // APCIE ctrl
+        emitMov64H(code, 21U, 0x610000000ULL); // ECAM
+        emitMov64H(code, 22U, 0x600000000ULL); // NVMe BAR0 CPU base
+        emitMov64H(code, 23U, 0x20C000000ULL); // dart-apcie overriding 0x20C000000
+
+        // 1) Check DART T8010 Params1/2, TLB_OP busy clear, DART_CONFIG preserve
+        code.push_back(emitLdrWH(0U, 23U, 0x0000U));
+        expectEq32(0x02010010U);
+        code.push_back(emitLdrWH(0U, 23U, 0x0004U));
+        expectEq32(0x00004001U);
+        emitMov64H(code, 2U, 0x00100005ULL); // FLUSH_ALL (1<<20) | BUSY (1<<2) | OP (1<<0)
+        code.push_back(emitStrWH(2U, 23U, 0x0010U));
+        code.push_back(emitLdrWH(0U, 23U, 0x0010U));
+        expectEq32(0U);
+        emitMov64H(code, 2U, 0x00000001ULL); // DART_CONFIG enable bit 0 preserved
+        code.push_back(emitStrWH(2U, 23U, 0x0080U));
+        code.push_back(emitLdrWH(0U, 23U, 0x0080U));
+        expectEq32(1U);
+
+        // 2) Check APCIE PORT_STATUS (0x0804) == READY & repeated reads of 0x0814 PERST keep bit 0
+        code.push_back(emitLdrWH(0U, 20U, 0x0804U));
+        code.push_back(0x12000000U); // AND W0, W0, #1
+        expectEq32(1U);
+        emitMov64H(code, 2U, 1ULL);
+        code.push_back(emitStrWH(2U, 20U, 0x0814U));
+        for (int rep = 0; rep < 10; ++rep) {
+            code.push_back(emitLdrWH(0U, 20U, 0x0814U));
+        }
+        expectEq32(1U);
+
+        // 3) Bring up Bridge 0 -> Bus 1 -> Endpoint BAR0 + PMCSR
+        emitMov64H(code, 2U, 0x00010100ULL);
+        code.push_back(emitStrWH(2U, 21U, 0x018U));
+        emitMov64H(code, 2U, 0x0006ULL);
+        code.push_back(emitStrWH(2U, 21U, 0x004U));
+        emitMov64H(code, 25U, 0x610100000ULL);
+        emitMov64H(code, 2U, 0x80000000ULL);
+        code.push_back(emitStrWH(2U, 25U, 0x010U));
+        code.push_back(emitStrWH(31U, 25U, 0x014U));
+        emitMov64H(code, 2U, 0x0006ULL);
+        code.push_back(emitStrWH(2U, 25U, 0x004U));
+        emitMov64H(code, 2U, 0x0003ULL); // Set D3 then back to D0 via PMCSR @ 0x044
+        code.push_back(emitStrWH(2U, 25U, 0x044U));
+        code.push_back(emitLdrWH(0U, 25U, 0x044U));
+        expectEq32(0x0003U);
+        code.push_back(emitStrWH(31U, 25U, 0x044U));
+
+        // 4) Configure T8010 1-level direct L2 DART table (no L1!) at 0x806040000
+        // IOVA 0x4000 -> subIdx 0 (0x0200), l2Idx = 1 -> PA 0x806054000
+        emitMov64H(code, 2U, 0x806040000ULL);
+        emitMov64H(code, 3U, 0x806054003ULL);
+        code.push_back(emitStrXH(3U, 2U, 8U));
+        emitMov64H(code, 3U, 0x80806040ULL); // (0x806040000 >> 12) | VALID bit 31
+        code.push_back(emitStrWH(3U, 23U, 0x0200U));
+
+        // NVMe Admin + IO Read LBA 1 via 1-level direct L2 IOVA 0x4000
+        emitMov64H(code, 2U, 0x000F000FULL);
+        code.push_back(emitStrWH(2U, 22U, 0x0024U));
+        emitMov64H(code, 2U, 0x806030000ULL);
+        code.push_back(emitStrXH(2U, 22U, 0x0028U));
+        emitMov64H(code, 2U, 0x806034000ULL);
+        code.push_back(emitStrXH(2U, 22U, 0x0030U));
+        emitMov64H(code, 2U, 0x00460101ULL);
+        code.push_back(emitStrWH(2U, 22U, 0x0014U));
+
+        auto writeSqeU = [&](uint64_t sqBasePa, uint32_t slot, uint32_t cdw0, uint32_t nsid,
+                             uint64_t prp1, uint64_t prp2, uint32_t cdw10, uint32_t cdw11, uint32_t cdw12) {
+            emitMov64H(code, 2U, sqBasePa + static_cast<uint64_t>(slot) * 64ULL);
+            emitMov64H(code, 3U, cdw0);
+            code.push_back(emitStrWH(3U, 2U, 0U));
+            emitMov64H(code, 3U, nsid);
+            code.push_back(emitStrWH(3U, 2U, 4U));
+            emitMov64H(code, 3U, prp1);
+            code.push_back(emitStrXH(3U, 2U, 24U));
+            emitMov64H(code, 3U, prp2);
+            code.push_back(emitStrXH(3U, 2U, 32U));
+            emitMov64H(code, 3U, cdw10);
+            code.push_back(emitStrWH(3U, 2U, 40U));
+            emitMov64H(code, 3U, cdw11);
+            code.push_back(emitStrWH(3U, 2U, 44U));
+            emitMov64H(code, 3U, cdw12);
+            code.push_back(emitStrWH(3U, 2U, 48U));
+        };
+        writeSqeU(0x806030000ULL, 0U, 0x00010005U, 0U, 0x806038000ULL, 0ULL, (15U << 16) | 1U, 0x1U, 0U);
+        writeSqeU(0x806030000ULL, 1U, 0x00020001U, 0U, 0x80603C000ULL, 0ULL, (15U << 16) | 1U, (1U << 16) | 1U, 0U);
+        emitMov64H(code, 2U, 2ULL);
+        code.push_back(emitStrWH(2U, 22U, 0x1000U));
+
+        writeSqeU(0x80603C000ULL, 0U, 0x00030002U, 1U, 0x4000ULL, 0ULL, 1U, 0U, 0U);
+        emitMov64H(code, 2U, 1ULL);
+        code.push_back(emitStrWH(2U, 22U, 0x1008U));
+
+        emitMov64H(code, 2U, 0x806054000ULL);
+        code.push_back(emitLdrXH(0U, 2U, 0U));
+        expectEq64(0x5452415020494645ULL); // "EFI PART"
+
+        // Print "U0\n"
+        code.push_back(0xD2800AAAU); // 'U'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        code.push_back(0xD280060AU); // '0'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        code.push_back(0xD280014AU); // '\n'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        const size_t uOkWfi = code.size();
+        code.push_back(0xD503207FU);
+        code.push_back(emitBH(code.size(), uOkWfi));
+
+        const size_t uFailIdx = code.size();
+        for (size_t site : failSites) {
+            code[site] = emitBccH(site, uFailIdx, 1U);
+        }
+        code.push_back(0xD28008CAU); // 'F'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        code.push_back(0xD280014AU);
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        const size_t uFailWfi = code.size();
+        code.push_back(0xD503207FU);
+        code.push_back(emitBH(code.size(), uFailWfi));
+
+        const auto uMachO = buildMiniArm64MachO(code);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(uMachO.data()), static_cast<std::streamsize>(uMachO.size()));
+        }
+        assert(vm.start(cfg));
+        bool sawU0 = false;
+        for (int i = 0; i < 90; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] F")) {
+                    std::cerr << "ARM64 Part U T8010 DART/APCIE/MMIO priority hit FAIL branch: " << l << "\n";
+                    return 1;
+                }
+                if (endsWith(l, "] U0")) {
+                    sawU0 = true;
+                    break;
+                }
+            }
+            if (sawU0) break;
+        }
+        assert(sawU0);
+        vm.stop();
+        fs::remove(rootfsPathU, ec);
+        std::cout << "Part U DT MMIO Priority + T8010 DART Direct-L2 DMA + APCIE PORT_STATUS/PERST + EP PMCSR + 20B arm-io ranges OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK, ScalarFpCompareSelect OK, AppleEmbeddedPcieNvmeDartCow OK, IoMobileFramebufferDisp0 OK, AppleT700XTempSensor OK, RootfsDiscoveryAndStorage OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK, ScalarFpCompareSelect OK, AppleEmbeddedPcieNvmeDartCow OK, IoMobileFramebufferDisp0 OK, AppleT700XTempSensor OK, RootfsDiscoveryAndStorage OK, T8010DartDirectL2AndApciePriority OK\n";
     return 0;
 }

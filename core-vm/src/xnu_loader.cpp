@@ -285,6 +285,9 @@ struct DeviceTreeSummary {
     uint32_t pmgrOptionalBridgeMaskBefore = 0;
     uint32_t pmgrOptionalBridgeMaskAfter = 0;
     bool pmgrHasBridgeSettings = false;
+    uint32_t pmgrPerfDomainsCount = 0;
+    uint32_t pmgrVoltageStatesPatched = 0;
+    std::string pmgrVoltageStatesDiag;
     bool hasAicNode = false;
     uint64_t aicRegPhys = 0;
     uint64_t aicRegSize = 0;
@@ -714,6 +717,147 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
             out.pmgrOptionalBridgeMaskAfter = static_cast<uint32_t>(readDtUint(*pOptAfter));
         } else {
             out.pmgrOptionalBridgeMaskAfter = maskBefore;
+        }
+
+        // ApplePMGR::initDriver() (ApplePMGR.cpp:860..1251):
+        //   - "perf-domains" has 28-byte (0x1c) entries: [0]=domainID (1..8), [2]=domainType (1=CPU, else non-CPU).
+        //   - "devices" has 48-byte (0x30) entries: [0]=minPerfState, [2]=perfDomainID (1..8 or 0xFF reserved), [3]=deviceID.
+        //   - "voltage-states<domainID>" has 8-byte (word0, word1) entries:
+        //       * domainType == 1 (CPU): perfStateCount = leading count with word0 != 0 (< 16), freqMHz = 0x03e80000 / word0.
+        //       * domainType != 1 (non-CPU): perfStateCount = lastEntry.word0 + 1, and each k < perfStateCount
+        //         requires some entry with word0 >= k.
+        //   - Line 1251 REQUIRE: device->minPerfState < perfDomain->perfStateCount.
+        uint32_t maxMinPerfStateByDomain[256]{};
+        bool hasDeviceForDomain[256]{};
+        if (const DtProperty* pDevices = findDtProp(node, "devices")) {
+            const size_t devCount = pDevices->value.size() / 48U;
+            for (size_t di = 0U; di < devCount; ++di) {
+                const uint8_t* ent = pDevices->value.data() + di * 48U;
+                const uint8_t devId = ent[3];
+                const uint8_t domId = ent[2];
+                const uint8_t minPs = ent[0];
+                if (devId != 0U && domId >= 1U && domId <= 8U) {
+                    if (!hasDeviceForDomain[domId] || minPs > maxMinPerfStateByDomain[domId]) {
+                        maxMinPerfStateByDomain[domId] = minPs;
+                        hasDeviceForDomain[domId] = true;
+                    }
+                }
+            }
+        }
+
+        if (const DtProperty* pPerfDomains = findDtProp(node, "perf-domains")) {
+            const size_t pdCount = pPerfDomains->value.size() / 28U;
+            out.pmgrPerfDomainsCount = static_cast<uint32_t>(pdCount);
+            std::ostringstream vsDiag;
+            for (size_t pi = 0U; pi < pdCount; ++pi) {
+                const uint8_t* pd = pPerfDomains->value.data() + pi * 28U;
+                const uint8_t domId = pd[0];
+                const uint8_t domType = pd[2];
+                if (domId < 1U || domId > 8U) {
+                    continue;
+                }
+                const std::string vsKey = "voltage-states" + std::to_string(static_cast<uint32_t>(domId));
+                DtProperty* pVs = findDtPropMut(node, vsKey.c_str());
+
+                const uint32_t minReqStates = hasDeviceForDomain[domId]
+                    ? std::min<uint32_t>(15U, maxMinPerfStateByDomain[domId] + 1U)
+                    : 1U;
+                const size_t existingSlots = pVs ? (pVs->value.size() / 8U) : 0U;
+
+                auto computeCurPerfStateCount = [&](const DtProperty* prop) -> uint32_t {
+                    if (!prop || prop->value.size() < 8U) return 0U;
+                    const size_t cnt = prop->value.size() / 8U;
+                    if (domType == 1U) {
+                        uint32_t n = 0U;
+                        for (size_t k = 0U; k < cnt; ++k) {
+                            const uint32_t w0 = readLe32(prop->value.data() + k * 8U);
+                            const uint32_t w1 = readLe32(prop->value.data() + k * 8U + 4U);
+                            if (w0 == 0U || w1 == 0U) break;
+                            n++;
+                        }
+                        return (n < 16U) ? n : 0U;
+                    }
+                    const uint32_t lastW0 = readLe32(prop->value.data() + (cnt - 1U) * 8U);
+                    const uint32_t psCnt = lastW0 + 1U;
+                    for (uint32_t k = 0U; k < psCnt; ++k) {
+                        bool ok = false;
+                        for (size_t j = 0U; j < cnt; ++j) {
+                            if (readLe32(prop->value.data() + j * 8U) >= k) {
+                                ok = true;
+                                break;
+                            }
+                        }
+                        if (!ok) return 0U;
+                    }
+                    return psCnt;
+                };
+
+                const uint32_t curStates = computeCurPerfStateCount(pVs);
+                const bool needsPatch =
+                    (pVs == nullptr) ||
+                    (existingSlots == 0U) ||
+                    (pVs->value.size() % 8U != 0U) ||
+                    (curStates < minReqStates);
+
+                if (prepareForBoot && needsPatch) {
+                    uint32_t targetSlots = std::max<uint32_t>(
+                        static_cast<uint32_t>(existingSlots), minReqStates);
+                    if (domType == 1U) {
+                        // Keep active CPU DVFM count strictly < kCPUPerfStateMaxCount (16)
+                        const uint32_t activeCount = std::min<uint32_t>(
+                            15U, std::max<uint32_t>(minReqStates, std::min<uint32_t>(targetSlots, 7U)));
+                        targetSlots = std::max<uint32_t>(targetSlots, activeCount);
+                        std::vector<uint8_t> newBytes(static_cast<size_t>(targetSlots) * 8U, 0U);
+                        for (uint32_t k = 0U; k < activeCount; ++k) {
+                            const uint32_t freqMhz = (activeCount > 1U)
+                                ? (600U + (k * (2340U - 600U)) / (activeCount - 1U))
+                                : 2340U;
+                            const uint32_t freqWord = 0x03E80000U / freqMhz; // 65,536,000 / MHz
+                            const uint32_t voltMv = 620U + k * 60U;
+                            const size_t off = static_cast<size_t>(k) * 8U;
+                            newBytes[off + 0U] = static_cast<uint8_t>(freqWord & 0xFFU);
+                            newBytes[off + 1U] = static_cast<uint8_t>((freqWord >> 8) & 0xFFU);
+                            newBytes[off + 2U] = static_cast<uint8_t>((freqWord >> 16) & 0xFFU);
+                            newBytes[off + 3U] = static_cast<uint8_t>((freqWord >> 24) & 0xFFU);
+                            newBytes[off + 4U] = static_cast<uint8_t>(voltMv & 0xFFU);
+                            newBytes[off + 5U] = static_cast<uint8_t>((voltMv >> 8) & 0xFFU);
+                            newBytes[off + 6U] = static_cast<uint8_t>((voltMv >> 16) & 0xFFU);
+                            newBytes[off + 7U] = static_cast<uint8_t>((voltMv >> 24) & 0xFFU);
+                        }
+                        setDtPropValue(node, vsKey.c_str(), newBytes);
+                        if (out.pmgrVoltageStatesPatched > 0U) vsDiag << ",";
+                        vsDiag << "vs" << static_cast<uint32_t>(domId)
+                               << "(cpu):" << curStates << "->" << activeCount;
+                    } else {
+                        targetSlots = std::max<uint32_t>(targetSlots, 4U);
+                        std::vector<uint8_t> newBytes(static_cast<size_t>(targetSlots) * 8U, 0U);
+                        for (uint32_t k = 0U; k < targetSlots; ++k) {
+                            uint32_t voltMv = 650U + k * 50U;
+                            if (pVs && (static_cast<size_t>(k) * 8U + 8U) <= pVs->value.size()) {
+                                const uint32_t oldV = readLe32(pVs->value.data() + static_cast<size_t>(k) * 8U + 4U);
+                                if (oldV != 0U) voltMv = oldV;
+                            }
+                            const size_t off = static_cast<size_t>(k) * 8U;
+                            newBytes[off + 0U] = static_cast<uint8_t>(k & 0xFFU);
+                            newBytes[off + 1U] = static_cast<uint8_t>((k >> 8) & 0xFFU);
+                            newBytes[off + 2U] = static_cast<uint8_t>((k >> 16) & 0xFFU);
+                            newBytes[off + 3U] = static_cast<uint8_t>((k >> 24) & 0xFFU);
+                            newBytes[off + 4U] = static_cast<uint8_t>(voltMv & 0xFFU);
+                            newBytes[off + 5U] = static_cast<uint8_t>((voltMv >> 8) & 0xFFU);
+                            newBytes[off + 6U] = static_cast<uint8_t>((voltMv >> 16) & 0xFFU);
+                            newBytes[off + 7U] = static_cast<uint8_t>((voltMv >> 24) & 0xFFU);
+                        }
+                        setDtPropValue(node, vsKey.c_str(), newBytes);
+                        if (out.pmgrVoltageStatesPatched > 0U) vsDiag << ",";
+                        vsDiag << "vs" << static_cast<uint32_t>(domId)
+                               << ":" << curStates << "->" << targetSlots;
+                    }
+                    out.pmgrVoltageStatesPatched++;
+                    modified = true;
+                    patchedNames.push_back(nodeName + ":" + vsKey);
+                }
+            }
+            out.pmgrVoltageStatesDiag = vsDiag.str();
         }
     }
 
@@ -2191,6 +2335,9 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     result.pmgrBridgeCount = dtSum.pmgrBridgeCount;
                     result.pmgrOptionalBridgeMaskBefore = dtSum.pmgrOptionalBridgeMaskBefore;
                     result.pmgrOptionalBridgeMaskAfter = dtSum.pmgrOptionalBridgeMaskAfter;
+                    result.pmgrPerfDomainsCount = dtSum.pmgrPerfDomainsCount;
+                    result.pmgrVoltageStatesPatched = dtSum.pmgrVoltageStatesPatched;
+                    result.pmgrVoltageStatesDiag = dtSum.pmgrVoltageStatesDiag;
                     result.hasAicNode = dtSum.hasAicNode;
                     result.aicRegPhys = dtSum.aicRegPhys;
                     result.aicRegSize = dtSum.aicRegSize;
@@ -2498,7 +2645,13 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                         oss << ",pmgr=OK(bridges=" << rbBridgeCnt
                             << ",optMask=0x" << std::hex << result.pmgrOptionalBridgeMaskBefore
                             << "->0x" << rbMaskAfter << std::dec
-                            << ",bridgeSettings=" << (rbSingleBs ? "single" : "per-bridge") << ")";
+                            << ",bridgeSettings=" << (rbSingleBs ? "single" : "per-bridge")
+                            << ",perfDomains=" << result.pmgrPerfDomainsCount
+                            << ",vsPatched=" << result.pmgrVoltageStatesPatched;
+                        if (!result.pmgrVoltageStatesDiag.empty()) {
+                            oss << "[" << result.pmgrVoltageStatesDiag << "]";
+                        }
+                        oss << ")";
                     } else {
                         oss << ",pmgr=MISSING";
                     }

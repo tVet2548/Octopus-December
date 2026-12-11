@@ -89,6 +89,9 @@ struct LoadedXnuImage {
     uint32_t pmgrBridgeCount = 0;
     uint32_t pmgrOptionalBridgeMaskBefore = 0;
     uint32_t pmgrOptionalBridgeMaskAfter = 0;
+    uint32_t pmgrPerfDomainsCount = 0;
+    uint32_t pmgrVoltageStatesPatched = 0;
+    std::string pmgrVoltageStatesDiag;
     bool hasAicNode = false;
     uint64_t aicRegPhys = 0;
     uint64_t aicRegSize = 0;

@@ -2717,7 +2717,7 @@ int main() {
         {
             std::ifstream logIn(tempRoot / "logs" / "uart_kernel.log");
             std::string allLogs((std::istreambuf_iterator<char>(logIn)), std::istreambuf_iterator<char>());
-            assert(allLogs.find("pmgr=OK(bridges=4,optMask=0x0->0xe,bridgeSettings=per-bridge)") != std::string::npos);
+            assert(allLogs.find("pmgr=OK(bridges=4,optMask=0x0->0xe,bridgeSettings=per-bridge,perfDomains=0,vsPatched=0)") != std::string::npos);
         }
 
         // Scenario M2: existing `optional-bridge-mask = 0x1` must be preserved and OR'd with `0xE` -> `0xF`
@@ -3091,7 +3091,168 @@ int main() {
         std::cout << "Part N AppleInterruptController (/arm-io/aic ipid-mask 40->44 + dynamic AIC MMIO) OK\n";
     }
 
+    // Part O: ApplePMGR /arm-io/pmgr `voltage-states*` patching (`ApplePMGR.cpp:1251`)
+    {
+        std::vector<uint8_t> perfDomains(3U * 28U, 0U);
+        perfDomains[0U * 28U + 0U] = 1U; // domain 1: CPU (type = 1)
+        perfDomains[0U * 28U + 2U] = 1U;
+        perfDomains[1U * 28U + 0U] = 2U; // domain 2: SOC (type = 0)
+        perfDomains[1U * 28U + 2U] = 0U;
+        perfDomains[2U * 28U + 0U] = 3U; // domain 3: GFX (type = 0, missing voltage-states3)
+        perfDomains[2U * 28U + 2U] = 0U;
+
+        std::vector<uint8_t> pmgrDevices(3U * 48U, 0U);
+        pmgrDevices[0U * 48U + 0U] = 0U; // minPerfState = 0
+        pmgrDevices[0U * 48U + 2U] = 1U; // domain 1 (CPU)
+        pmgrDevices[0U * 48U + 3U] = 10U;
+        pmgrDevices[1U * 48U + 0U] = 3U; // minPerfState = 3 -> requires perfStateCount >= 4
+        pmgrDevices[1U * 48U + 2U] = 2U; // domain 2
+        pmgrDevices[1U * 48U + 3U] = 11U;
+        pmgrDevices[2U * 48U + 0U] = 1U; // minPerfState = 1 -> requires perfStateCount >= 2
+        pmgrDevices[2U * 48U + 2U] = 3U; // domain 3
+        pmgrDevices[2U * 48U + 3U] = 12U;
+
+        // Scenario O1:
+        // - voltage-states1: 18 zeroed slots (active entries must stay < 16!)
+        // - voltage-states2: 2 zeroed slots (must expand to >= 4 for minPerfState=3)
+        // - voltage-states3: missing (must be created)
+        DtNode rootO1;
+        rootO1.props = {
+            {"name", makeBytes("device-tree")},
+            {"model", makeBytes("iPhone9,1")},
+            {"compatible", makeBytes("iPhone9,1\0D10AP\0AppleARM")},
+        };
+        DtNode cpu0O1;
+        cpu0O1.props = {
+            {"name", makeBytes("cpu0")},
+            {"device_type", makeBytes("cpu")},
+            {"reg", makeU32(0)},
+            {"cpu-id", makeU32(0)},
+            {"state", makeBytes("running")},
+            {"timebase-frequency", makeU32(24000000U)},
+            {"clock-frequency", makeU32(2340000000U)},
+        };
+        DtNode cpusO1;
+        cpusO1.props = {{"name", makeBytes("cpus")}};
+        cpusO1.children = {cpu0O1};
+
+        DtNode pmgrO1;
+        pmgrO1.props = {
+            {"name", makeBytes("pmgr")},
+            {"compatible", makeBytes("pmgr,t8010")},
+            {"#bridges", makeU32(2U)},
+            {"optional-bridge-mask", makeU32(0x3U)},
+            {"perf-domains", perfDomains},
+            {"devices", pmgrDevices},
+            {"voltage-states1", std::vector<uint8_t>(18U * 8U, 0U)},
+            {"voltage-states2", std::vector<uint8_t>(2U * 8U, 0U)},
+        };
+        DtNode armIoO1;
+        armIoO1.props = {{"name", makeBytes("arm-io")}};
+        armIoO1.children = {pmgrO1};
+        rootO1.children = {cpusO1, armIoO1};
+
+        std::vector<uint8_t> dtBlobO1;
+        serializeDt(rootO1, dtBlobO1);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobO1.data()), static_cast<std::streamsize>(dtBlobO1.size()));
+        }
+
+        const LoadedXnuImage imgO1 = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgO1.ok);
+        assert(imgO1.hasPmgrNode);
+        assert(imgO1.pmgrPerfDomainsCount == 3U);
+        assert(imgO1.pmgrVoltageStatesPatched == 3U);
+
+        DtNode ramDtO1;
+        size_t posO1 = 0U;
+        assert(parseDt(ram.data() + (imgO1.deviceTreePhys - kGuestDramBase), imgO1.deviceTreeBytes, posO1, ramDtO1));
+        const DtNode* ramArmIoO1 = nullptr;
+        for (const auto& c : ramDtO1.children) {
+            const auto* nm = findProp(c, "name");
+            if (nm && std::string(reinterpret_cast<const char*>(nm->val.data())) == "arm-io") {
+                ramArmIoO1 = &c;
+                break;
+            }
+        }
+        assert(ramArmIoO1 && ramArmIoO1->children.size() == 1U);
+        const DtNode& ramPmgrO1 = ramArmIoO1->children[0];
+
+        const auto* rbVs1 = findProp(ramPmgrO1, "voltage-states1");
+        assert(rbVs1 && rbVs1->val.size() == 18U * 8U);
+        uint32_t cpuActive = 0U;
+        uint32_t prevMhz = 0U;
+        for (size_t k = 0U; k < 18U; ++k) {
+            const uint32_t w0 = readLe32(rbVs1->val.data() + k * 8U);
+            const uint32_t w1 = readLe32(rbVs1->val.data() + k * 8U + 4U);
+            if (w0 == 0U) break;
+            assert(w1 > 0U);
+            const uint32_t mhz = 0x03E80000U / w0;
+            assert(mhz >= prevMhz);
+            prevMhz = mhz;
+            cpuActive++;
+        }
+        assert(cpuActive > 0U && cpuActive < 16U);
+
+        const auto* rbVs2 = findProp(ramPmgrO1, "voltage-states2");
+        assert(rbVs2 && rbVs2->val.size() >= 4U * 8U);
+        const size_t vs2Cnt = rbVs2->val.size() / 8U;
+        assert(readLe32(rbVs2->val.data() + (vs2Cnt - 1U) * 8U) + 1U > 3U);
+
+        const auto* rbVs3 = findProp(ramPmgrO1, "voltage-states3");
+        assert(rbVs3 && rbVs3->val.size() >= 4U * 8U);
+        const size_t vs3Cnt = rbVs3->val.size() / 8U;
+        assert(readLe32(rbVs3->val.data() + (vs3Cnt - 1U) * 8U) + 1U > 1U);
+
+        {
+            std::ifstream logIn(tempRoot / "logs" / "uart_kernel.log");
+            std::string allLogs((std::istreambuf_iterator<char>(logIn)), std::istreambuf_iterator<char>());
+            assert(allLogs.find("perfDomains=3,vsPatched=3[") != std::string::npos);
+        }
+
+        // Scenario O2: Already-valid voltage-states* tables are preserved untouched
+        DtNode rootO2 = rootO1;
+        std::vector<uint8_t> customVs1(2U * 8U, 0U);
+        const uint32_t cFreq0 = 0x03E80000U / 1000U;
+        const uint32_t cFreq1 = 0x03E80000U / 2000U;
+        std::memcpy(customVs1.data() + 0U, &cFreq0, 4U);
+        const uint32_t cVolt0 = 700U;
+        std::memcpy(customVs1.data() + 4U, &cVolt0, 4U);
+        std::memcpy(customVs1.data() + 8U, &cFreq1, 4U);
+        const uint32_t cVolt1 = 900U;
+        std::memcpy(customVs1.data() + 12U, &cVolt1, 4U);
+
+        auto makeIndexedTable = [](uint32_t n) {
+            std::vector<uint8_t> v(n * 8U, 0U);
+            for (uint32_t k = 0U; k < n; ++k) {
+                const uint32_t mv = 777U + k;
+                std::memcpy(v.data() + k * 8U, &k, 4U);
+                std::memcpy(v.data() + k * 8U + 4U, &mv, 4U);
+            }
+            return v;
+        };
+        rootO2.children[1].children[0].props[6].val = customVs1;
+        rootO2.children[1].children[0].props[7].val = makeIndexedTable(4U);
+        rootO2.children[1].children[0].props.push_back({"voltage-states3", makeIndexedTable(2U)});
+
+        std::vector<uint8_t> dtBlobO2;
+        serializeDt(rootO2, dtBlobO2);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobO2.data()), static_cast<std::streamsize>(dtBlobO2.size()));
+        }
+        const LoadedXnuImage imgO2 = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgO2.ok);
+        assert(imgO2.pmgrPerfDomainsCount == 3U);
+        assert(imgO2.pmgrVoltageStatesPatched == 0U);
+
+        std::cout << "Part O ApplePMGR (/arm-io/pmgr voltage-states* CPU/non-CPU perfStateCount patch + preservation) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK\n";
     return 0;
 }

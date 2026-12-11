@@ -718,6 +718,78 @@ def patch_apple_devicetree_clocks(
                             if opt_b is None or len(opt_b) < 4 or (cur_mask & missing_mask) != missing_mask:
                                 _set_ordered_prop(props, "optional-bridge-mask", struct.pack("<I", cur_mask | missing_mask))
                                 patched_count += 1
+                    devices_b = _find_ordered_prop(props, "devices")
+                    max_min_ps_by_dom: Dict[int, int] = {}
+                    if devices_b is not None:
+                        dev_cnt = len(devices_b) // 48
+                        for di in range(dev_cnt):
+                            off = di * 48
+                            min_ps = devices_b[off]
+                            dom_id = devices_b[off + 2]
+                            dev_id = devices_b[off + 3]
+                            if dev_id != 0 and 1 <= dom_id <= 8:
+                                if dom_id not in max_min_ps_by_dom or min_ps > max_min_ps_by_dom[dom_id]:
+                                    max_min_ps_by_dom[dom_id] = min_ps
+                    perf_domains_b = _find_ordered_prop(props, "perf-domains")
+                    if perf_domains_b is not None:
+                        pd_cnt = len(perf_domains_b) // 28
+                        for pi in range(pd_cnt):
+                            off = pi * 28
+                            dom_id = perf_domains_b[off]
+                            dom_type = perf_domains_b[off + 2]
+                            if not (1 <= dom_id <= 8):
+                                continue
+                            vs_key = f"voltage-states{dom_id}"
+                            vs_b = _find_ordered_prop(props, vs_key)
+                            min_req = min(15, max_min_ps_by_dom[dom_id] + 1) if dom_id in max_min_ps_by_dom else 1
+                            existing_slots = (len(vs_b) // 8) if vs_b is not None else 0
+
+                            cur_states = 0
+                            if vs_b is not None and len(vs_b) >= 8:
+                                if dom_type == 1:
+                                    n = 0
+                                    for k in range(existing_slots):
+                                        w0, w1 = struct.unpack_from("<II", vs_b, k * 8)
+                                        if w0 == 0 or w1 == 0:
+                                            break
+                                        n += 1
+                                    cur_states = n if n < 16 else 0
+                                else:
+                                    last_w0 = struct.unpack_from("<I", vs_b, (existing_slots - 1) * 8)[0]
+                                    ps_cnt = last_w0 + 1
+                                    all_w0 = [struct.unpack_from("<I", vs_b, j * 8)[0] for j in range(existing_slots)]
+                                    if all(any(w0 >= k for w0 in all_w0) for k in range(ps_cnt)):
+                                        cur_states = ps_cnt
+
+                            needs_patch = (
+                                vs_b is None
+                                or existing_slots == 0
+                                or (len(vs_b) % 8) != 0
+                                or cur_states < min_req
+                            )
+                            if needs_patch:
+                                target_slots = max(existing_slots, min_req)
+                                if dom_type == 1:
+                                    active_cnt = min(15, max(min_req, min(target_slots, 7)))
+                                    target_slots = max(target_slots, active_cnt)
+                                    buf = bytearray(target_slots * 8)
+                                    for k in range(active_cnt):
+                                        freq_mhz = 2340 if active_cnt <= 1 else (600 + (k * (2340 - 600)) // (active_cnt - 1))
+                                        freq_word = 0x03E80000 // freq_mhz
+                                        volt_mv = 620 + k * 60
+                                        struct.pack_into("<II", buf, k * 8, freq_word, volt_mv)
+                                else:
+                                    target_slots = max(target_slots, 4)
+                                    buf = bytearray(target_slots * 8)
+                                    for k in range(target_slots):
+                                        volt_mv = 650 + k * 50
+                                        if vs_b is not None and (k * 8 + 8) <= len(vs_b):
+                                            old_v = struct.unpack_from("<I", vs_b, k * 8 + 4)[0]
+                                            if old_v != 0:
+                                                volt_mv = old_v
+                                        struct.pack_into("<II", buf, k * 8, k, volt_mv)
+                                _set_ordered_prop(props, vs_key, bytes(buf))
+                                patched_count += 1
                 if _is_aic_device_node(node_name, compat_csv):
                     ipid_b = _find_ordered_prop(props, "ipid-mask")
                     if ipid_b is None:
@@ -986,6 +1058,7 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
     pmgr_found = False
     pmgr_bridge_count = 0
     pmgr_optional_bridge_mask = 0
+    pmgr_perf_domains_count = 0
     aic_found = False
     aic_ipid_mask_len = 0
     arm_io_zero_clock_nodes: List[str] = []
@@ -1003,7 +1076,7 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
 
         def _inspect_arm_io(n: Dict[str, Any]) -> None:
             nonlocal arm_io_nodes_count, wdt_found, wdt_clock_hz, wdt_clock_ids
-            nonlocal pmgr_found, pmgr_bridge_count, pmgr_optional_bridge_mask
+            nonlocal pmgr_found, pmgr_bridge_count, pmgr_optional_bridge_mask, pmgr_perf_domains_count
             nonlocal aic_found, aic_ipid_mask_len
             arm_io_nodes_count += 1
             nprops = n["props"]
@@ -1024,6 +1097,7 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
                 pmgr_found = True
                 pmgr_bridge_count = _decode_dt_uint(nprops.get("#bridges", b""))
                 pmgr_optional_bridge_mask = _decode_dt_uint(nprops.get("optional-bridge-mask", b""))
+                pmgr_perf_domains_count = len(nprops.get("perf-domains", b"")) // 28
             if _is_aic_device_node(n_str, comp_str):
                 aic_found = True
                 aic_ipid_mask_len = len(nprops.get("ipid-mask", b""))
@@ -1078,6 +1152,7 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
         "pmgr_found": pmgr_found,
         "pmgr_bridge_count": pmgr_bridge_count,
         "pmgr_optional_bridge_mask": pmgr_optional_bridge_mask,
+        "pmgr_perf_domains_count": pmgr_perf_domains_count,
         "aic_found": aic_found,
         "aic_ipid_mask_len": aic_ipid_mask_len,
         "arm_io_zero_clock_nodes": arm_io_zero_clock_nodes,
@@ -1854,6 +1929,10 @@ def run_self_test() -> None:
                         ("compatible", b"pmgr,t8010\x00"),
                         ("#bridges", struct.pack("<I", 4)),
                         ("bridge-settings-0", struct.pack("<QQ", 1, 2)),
+                        ("perf-domains", bytes([1, 0, 1]) + b"\x00" * 25 + bytes([2, 0, 0]) + b"\x00" * 25),
+                        ("devices", bytes([0, 0, 1, 10]) + b"\x00" * 44 + bytes([2, 0, 2, 11]) + b"\x00" * 44),
+                        ("voltage-states1", b"\x00" * (8 * 6)),
+                        ("voltage-states2", b"\x00" * (8 * 4)),
                     ],
                     [],
                 ),
@@ -1872,8 +1951,8 @@ def run_self_test() -> None:
             [_serialize_adt_node([("name", b"cpus\x00")], [cpu0_zero, cpu1_zero64]), arm_io_zero],
         )
         patched_zero_dt, patched_cnt = patch_apple_devicetree_clocks(zero_dt)
-        # cpu0(2 updated + 4 created=6) + cpu1(2 updated + 4 created=6) + wdt(clock-frequency created=1) + spi0(1) + pmgr(optional-bridge-mask=1) + aic(ipid-mask=1) + clock-frequencies(66) = 82
-        assert patched_cnt == 82
+        # cpu0(2 updated + 4 created=6) + cpu1(2 updated + 4 created=6) + wdt(clock-frequency created=1) + spi0(1) + pmgr(optional-bridge-mask=1 + vs1=1 + vs2=1) + aic(ipid-mask=1) + clock-frequencies(66) = 84
+        assert patched_cnt == 84
         patched_zero_dt, patched_chosen_cnt = patch_apple_devicetree_chosen(patched_zero_dt)
         assert patched_chosen_cnt >= 7  # created /chosen + 6 core properties
         parsed_zero_dt = parse_apple_devicetree(patched_zero_dt)
@@ -1890,12 +1969,18 @@ def run_self_test() -> None:
         assert parsed_zero_dt["pmgr_found"] is True
         assert parsed_zero_dt["pmgr_bridge_count"] == 4
         assert parsed_zero_dt["pmgr_optional_bridge_mask"] == 0xE
+        assert parsed_zero_dt["pmgr_perf_domains_count"] == 2
         assert parsed_zero_dt["aic_found"] is True
         assert parsed_zero_dt["aic_ipid_mask_len"] == 44
         assert parsed_zero_dt["arm_io_zero_clock_nodes"] == []
         assert parsed_zero_dt["chosen_found"] is True
         assert parsed_zero_dt["chosen_random_seed_len"] == CHOSEN_RANDOM_SEED_BYTES
         assert parsed_zero_dt["chosen_random_seed_nonzero"] is True
+        pmgr_props = dict(_parse_adt_node_ordered(patched_zero_dt, 0, 0)[0]["children"][1]["children"][3]["props"])
+        assert len(pmgr_props["voltage-states1"]) == 8 * 6
+        assert struct.unpack_from("<II", pmgr_props["voltage-states1"], 0)[0] != 0
+        assert len(pmgr_props["voltage-states2"]) == 8 * 4
+        assert struct.unpack_from("<I", pmgr_props["voltage-states2"], 3 * 8)[0] + 1 == 4
         aic_props = dict(_parse_adt_node_ordered(patched_zero_dt, 0, 0)[0]["children"][1]["children"][4]["props"])
         assert len(aic_props["ipid-mask"]) == 44
         assert aic_props["ipid-mask"][:40] == struct.pack("<10I", *([0xAAAAAAAA] * 10))

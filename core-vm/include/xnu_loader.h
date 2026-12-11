@@ -37,6 +37,43 @@ static_assert(offsetof(AppleArm64BootArgs, deviceTreeP) == 96, "XNU boot_args de
 static_assert(offsetof(AppleArm64BootArgs, bootFlags) == 368, "XNU boot_args bootFlags offset mismatch");
 static_assert(sizeof(AppleArm64BootArgs) == 384, "XNU boot_args size mismatch");
 
+struct DtMmioRegion {
+    std::string label;
+    uint64_t physBase = 0;
+    uint64_t sizeBytes = 0;
+};
+
+struct DtApcieRangeWindow {
+    uint32_t flags = 0;
+    uint64_t pciBase = 0;
+    uint64_t cpuBase = 0;
+    uint64_t sizeBytes = 0;
+};
+
+struct DtApcieBridgeInfo {
+    std::string name;
+    uint32_t portIndex = 0;
+    uint32_t devNum = 0;
+    uint32_t bridgeVendorId = 0x106BU;
+    uint32_t bridgeDeviceId = 0x1001U;
+    uint32_t endpointVendorId = 0x106BU;
+    uint32_t endpointDeviceId = 0x2003U;
+    uint32_t endpointClassCode = 0x010802U; // Mass Storage / NVM Express
+    uint32_t msiVectorOffset = 0;
+    uint32_t msiVectorsCount = 0;
+    std::string endpointName;
+    std::string endpointCompat;
+    std::vector<uint32_t> interrupts;
+    std::vector<DtMmioRegion> regions;
+};
+
+struct DtDartDeviceInfo {
+    std::string name;
+    std::string compatible;
+    std::vector<DtMmioRegion> regions;
+    std::vector<uint32_t> interrupts;
+};
+
 struct LoadedXnuImage {
     bool ok = false;
     std::string sourceFormat; // "macho-raw", "macho-patched", "complzss-decoded", "lzfse-decoded"
@@ -99,6 +136,20 @@ struct LoadedXnuImage {
     uint64_t aicRegSize = 0;
     uint32_t aicIpidMaskLenBefore = 0;
     uint32_t aicIpidMaskLenAfter = 0;
+    bool hasApcieNode = false;
+    uint64_t apcieEcamBase = 0;
+    uint64_t apcieEcamSize = 0;
+    std::vector<DtMmioRegion> apcieCtrlRegions;
+    std::vector<DtApcieRangeWindow> apcieRanges;
+    std::vector<uint32_t> apcieInterrupts;
+    std::vector<DtApcieBridgeInfo> apcieBridges;
+    std::vector<DtDartDeviceInfo> dartDevices;
+    bool hasDisp0Node = false;
+    std::vector<DtMmioRegion> disp0Regions;
+    std::vector<uint32_t> disp0Interrupts;
+    uint32_t disp0Width = 0;
+    uint32_t disp0Height = 0;
+    std::vector<DtMmioRegion> tempSensorRegions;
     std::string armIoPatchedNodesList;
     std::string errorMessage;
 };

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace iosvm {
@@ -253,6 +254,146 @@ private:
         bool initializedLogged = false;
     };
 
+    struct DartMmioInstance {
+        std::string name;
+        std::string compatible;
+        bool isDisp0 = false;
+        bool isApcie = false;
+        std::vector<DtMmioRegion> regions;
+        std::vector<uint32_t> interrupts;
+        std::unordered_map<uint64_t, uint32_t> regs;
+        std::array<uint32_t, 64> streamTcr{};
+        std::array<uint64_t, 64> streamTtbr{};
+        std::vector<uint64_t> candidateTtbrs;
+    };
+
+    struct NvmeQueuePair {
+        uint64_t sqBase = 0ULL;
+        uint64_t cqBase = 0ULL;
+        uint32_t sqSize = 0U;
+        uint32_t cqSize = 0U;
+        uint32_t sqHead = 0U;
+        uint32_t sqTail = 0U;
+        uint32_t cqHead = 0U;
+        uint32_t cqTail = 0U;
+        uint16_t cqPhase = 1U;
+        uint16_t irqVector = 0U;
+        bool sqActive = false;
+        bool cqActive = false;
+        bool cqIrqEnabled = false;
+    };
+
+    struct NvmePciControllerState {
+        bool present = true;
+        uint64_t bar0PciAddr = 0ULL;
+        bool bar0Assigned = false;
+        uint16_t command = 0U; // Bit 1 MemEn, Bit 2 BME, Bit 10 IntDisable
+        uint16_t msiMsgCtrl = (5U << 1) | (1U << 7); // 64-bit, up to 32 vectors
+        uint32_t msiAddrLo = 0U;
+        uint32_t msiAddrHi = 0U;
+        uint16_t msiData = 0U;
+        uint8_t cacheLineSize = 16U;
+        uint8_t intLine = 0U;
+
+        uint32_t intMask = 0U;
+        uint32_t cc = 0U;
+        uint32_t csts = 0U;
+        uint32_t aqa = 0U;
+        uint64_t asq = 0ULL;
+        uint64_t acq = 0ULL;
+        uint32_t pageShift = 12U;
+        uint32_t iosqes = 6U;
+        uint32_t iocqes = 4U;
+        uint32_t numQueuesFeature = (15U << 16) | 15U;
+        uint32_t writeCacheFeature = 1U;
+        uint32_t irqCoalescingFeature = 0U;
+        uint32_t asyncEventCfgFeature = 0U;
+        std::array<NvmeQueuePair, 32> queues{};
+        std::unordered_map<uint64_t, uint32_t> vendorRegs;
+        uint32_t mmioLogCount = 0U;
+    };
+
+    struct PciBridgeState {
+        std::string name;
+        uint32_t portIndex = 0U;
+        uint32_t devNum = 0U;
+        uint16_t bridgeVendorId = 0x106BU;
+        uint16_t bridgeDeviceId = 0x1001U;
+        uint16_t endpointVendorId = 0x106BU;
+        uint16_t endpointDeviceId = 0x2003U;
+        uint32_t endpointClassCode = 0x010802U;
+        uint32_t msiVectorOffset = 0U;
+        uint32_t msiVectorsCount = 0U;
+        std::vector<uint32_t> interrupts;
+        bool hasNvmeEndpoint = false;
+
+        uint16_t command = 0U;
+        uint16_t pmCsr = 0U;
+        uint16_t linkCtl = 0U;
+        uint16_t devCtl = 0U;
+        uint16_t slotCtl = 0U;
+        uint16_t rootCtl = 0U;
+        uint16_t bridgeCtrl = 0U;
+        uint8_t primaryBus = 0U;
+        uint8_t secondaryBus = 0U;
+        uint8_t subordinateBus = 0U;
+        uint8_t cacheLineSize = 16U;
+        uint8_t intLine = 0U;
+        uint16_t memBase = 0xFFF0U;
+        uint16_t memLimit = 0x0000U;
+        uint16_t prefBase = 0xFFF1U;
+        uint16_t prefLimit = 0x0001U;
+        uint32_t prefBaseUpper = 0U;
+        uint32_t prefLimitUpper = 0U;
+    };
+
+    struct ApcieCtrlRegionState {
+        std::string label;
+        uint64_t physBase = 0ULL;
+        uint64_t sizeBytes = 0ULL;
+        std::unordered_map<uint64_t, uint32_t> regs;
+        std::unordered_map<uint64_t, uint32_t> readPolls;
+        uint64_t lastPollOffset = ~0ULL;
+        uint32_t msiStatusBitmap = 0U;
+    };
+
+    struct ApcieState {
+        uint64_t ecamBase = 0x610000000ULL;
+        uint64_t ecamSize = 0x01000000ULL;
+        std::vector<ApcieCtrlRegionState> ctrlRegions;
+        std::vector<DtApcieRangeWindow> ranges;
+        std::vector<uint32_t> interrupts;
+        std::vector<PciBridgeState> bridges;
+        NvmePciControllerState nvme;
+        uint32_t mmioLogCount = 0U;
+        uint32_t ecamLogCount = 0U;
+    };
+
+    struct Disp0RegionState {
+        std::string label;
+        uint64_t physBase = 0ULL;
+        uint64_t sizeBytes = 0ULL;
+        std::unordered_map<uint64_t, uint32_t> regs;
+    };
+
+    struct Disp0State {
+        std::vector<Disp0RegionState> regions;
+        std::vector<uint32_t> interrupts;
+        uint64_t lastSurfaceAddr = 0ULL;
+        uint32_t width = kGuestFbWidth;
+        uint32_t height = kGuestFbHeight;
+        uint32_t strideBytes = kGuestFbWidth * 4U;
+        bool vblPending = false;
+        uint32_t mmioLogCount = 0U;
+    };
+
+    struct TempSensorRegionState {
+        std::string label;
+        uint64_t physBase = 0ULL;
+        uint64_t sizeBytes = 0ULL;
+        std::unordered_map<uint64_t, uint32_t> regs;
+    };
+
     void startWatchdogMonitor(bool springBoardActive);
     void runCpuLoop(uint32_t cpuIdx);
     void runNetworkPollLoop();
@@ -306,6 +447,37 @@ private:
     bool recomputeAicPendingLocked() const;
     uint32_t popAicIrq();
     void markRamDirty(uint64_t offsetBytes, size_t lenBytes);
+    void openStorageBackingFiles();
+    void initHardwareFromDt();
+    uint64_t diskBackingBytes() const;
+    bool diskReadBytes(uint64_t byteOffset, uint8_t* dst, size_t len);
+    bool diskWriteBytes(uint64_t byteOffset, const uint8_t* src, size_t len);
+
+    uint64_t translateDmaAddrLocked(uint64_t iovaOrPa, bool preferDisp0) const;
+    bool translateViaDartInstanceLocked(const DartMmioInstance& dart, uint64_t iova, uint64_t& outPa) const;
+    bool readGuestRamDma(uint64_t physAddr, void* dst, size_t len) const;
+    bool writeGuestRamDma(uint64_t physAddr, const void* src, size_t len);
+    bool transferNvmePrpDataLocked(uint64_t prp1, uint64_t prp2, uint8_t* rwBuf, size_t totalBytes, bool isWriteToGuest);
+
+    uint64_t resolveNvmeBar0CpuBaseLocked() const;
+    uint64_t readEcamMmio(uint64_t offset, uint8_t sizeBytes);
+    void writeEcamMmio(uint64_t offset, uint64_t value, uint8_t sizeBytes);
+    uint64_t readApcieCtrlMmio(size_t regionIdx, uint64_t offset, uint8_t sizeBytes);
+    void writeApcieCtrlMmio(size_t regionIdx, uint64_t offset, uint64_t value, uint8_t sizeBytes);
+    uint64_t readNvmeBar0Mmio(uint64_t offset, uint8_t sizeBytes);
+    void writeNvmeBar0Mmio(uint64_t offset, uint64_t value, uint8_t sizeBytes);
+    void processNvmeSubmissionQueueLocked(uint16_t qid, std::vector<uint32_t>& outIrqsToRaise);
+    void collectNvmeIrqsLocked(uint16_t vector, std::vector<uint32_t>& outIrqsToRaise) const;
+    void recheckPendingDeviceIrqsAfterUnmask(const std::array<uint32_t, 16>& unmaskedWords);
+
+    uint64_t readDartMmio(size_t dartIdx, uint64_t offset, uint8_t sizeBytes);
+    void writeDartMmio(size_t dartIdx, uint64_t offset, uint64_t value, uint8_t sizeBytes);
+    uint64_t readDisp0Mmio(size_t regionIdx, uint64_t offset, uint8_t sizeBytes);
+    void writeDisp0Mmio(size_t regionIdx, uint64_t offset, uint64_t value, uint8_t sizeBytes);
+    void maybeDetectDisp0SurfaceLocked(Disp0RegionState& reg, uint64_t offAligned, uint64_t rawVal, uint8_t sizeBytes);
+    uint64_t readTempSensorMmio(size_t regionIdx, uint64_t offset, uint8_t sizeBytes);
+    void writeTempSensorMmio(size_t regionIdx, uint64_t offset, uint64_t value, uint8_t sizeBytes);
+
     uint64_t readNvmeMmio(uint64_t offset);
     void writeNvmeMmio(uint64_t offset, uint64_t value);
     uint64_t readSlirpNicMmio(uint64_t offset);
@@ -317,6 +489,7 @@ private:
 
     mutable std::mutex stateMutex_;
     mutable std::mutex fbMutex_;
+    mutable std::mutex ioMutex_;
     std::atomic<bool> running_{false};
     std::atomic<bool> fatalHaltTriggered_{false};
     std::atomic<bool> traceDumpRequested_{false};
@@ -326,15 +499,22 @@ private:
 
     uint8_t* guestRam_ = nullptr;
     size_t guestRamSize_ = 0;
-    uint64_t fbOffset_ = 0x50000000ULL;
+    std::atomic<uint64_t> fbOffset_{0x50000000ULL};
+    std::atomic<uint32_t> fbStrideBytes_{kGuestFbWidth * 4U};
     std::vector<uint8_t> dirtyBlocks_;
     std::vector<uint8_t> virtualDiskCache_;
     int rootfsFd_ = -1;
     uint64_t rootfsBytes_ = 0;
+    uint32_t lbaShift_ = 9U;
+    std::unordered_map<uint64_t, std::array<uint8_t, 512>> cowBlocks_;
     NvmeMmioRegs nvmeRegs_{};
     SlirpNicMmioRegs slirpNicRegs_{};
     WdtMmioRegs wdtRegs_{};
     AicMmioRegs aicRegs_{};
+    ApcieState apcieState_{};
+    std::vector<DartMmioInstance> dartDevices_{};
+    Disp0State disp0State_{};
+    std::vector<TempSensorRegionState> tempSensors_{};
     Arm64VcpuState vcpu0Snapshot_{};
     std::array<uint32_t, 8> uartRegs_{};
 

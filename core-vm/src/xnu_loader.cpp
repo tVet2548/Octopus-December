@@ -295,6 +295,20 @@ struct DeviceTreeSummary {
     uint64_t aicRegSize = 0;
     uint32_t aicIpidMaskLenBefore = 0;
     uint32_t aicIpidMaskLenAfter = 0;
+    bool hasApcieNode = false;
+    uint64_t apcieEcamBase = 0;
+    uint64_t apcieEcamSize = 0;
+    std::vector<DtMmioRegion> apcieCtrlRegions;
+    std::vector<DtApcieRangeWindow> apcieRanges;
+    std::vector<uint32_t> apcieInterrupts;
+    std::vector<DtApcieBridgeInfo> apcieBridges;
+    std::vector<DtDartDeviceInfo> dartDevices;
+    bool hasDisp0Node = false;
+    std::vector<DtMmioRegion> disp0Regions;
+    std::vector<uint32_t> disp0Interrupts;
+    uint32_t disp0Width = 0;
+    uint32_t disp0Height = 0;
+    std::vector<DtMmioRegion> tempSensorRegions;
     std::string armIoPatchedNodesList;
 };
 
@@ -541,31 +555,45 @@ bool isAicDeviceNode(const std::string& nodeName, const std::string& compatList)
            compatList.find("aic-s5l") != std::string::npos;
 }
 
-void resolveArmIoRegRegion(const DtNode& armIoNode, const DtNode& devNode,
-                           uint64_t& outPhysBase, uint64_t& outSize) {
-    outPhysBase = 0ULL;
-    outSize = 0ULL;
-    const DtProperty* pReg = findDtProp(devNode, "reg");
-    if (!pReg) return;
-
-    uint64_t childAddr = 0ULL;
-    uint64_t regSz = 0ULL;
-    if (pReg->value.size() >= 16U) {
-        childAddr = readLe64(pReg->value.data());
-        regSz = readLe64(pReg->value.data() + 8U);
-    } else if (pReg->value.size() == 12U) {
-        childAddr = readLe64(pReg->value.data());
-        regSz = readLe32(pReg->value.data() + 8U);
-    } else if (pReg->value.size() >= 8U) {
-        childAddr = readLe32(pReg->value.data());
-        regSz = readLe32(pReg->value.data() + 4U);
-    } else if (pReg->value.size() >= 4U) {
-        childAddr = readLe32(pReg->value.data());
-        regSz = 0x4000ULL;
-    } else {
-        return;
+bool isApcieDeviceNode(const std::string& nodeName, const std::string& compatList) {
+    if (nodeName == "apcie" || nodeName.rfind("apcie@", 0) == 0) {
+        return true;
     }
+    return compatList.find("apcie") != std::string::npos;
+}
 
+bool isDartDeviceNode(const std::string& nodeName, const std::string& compatList) {
+    if (nodeName.rfind("dart", 0) == 0) {
+        return true;
+    }
+    return compatList.find("dart,") != std::string::npos ||
+           compatList.find("dart-") != std::string::npos ||
+           compatList.find("s5l8960x-dart") != std::string::npos;
+}
+
+bool isDisp0DeviceNode(const std::string& nodeName, const std::string& compatList) {
+    if (nodeName == "disp0" || nodeName.rfind("disp0@", 0) == 0 ||
+        nodeName == "ade" || nodeName == "adbe") {
+        return true;
+    }
+    return compatList.find("disp0") != std::string::npos ||
+           compatList.find("t8010,disp") != std::string::npos ||
+           compatList.find("adbe") != std::string::npos ||
+           compatList.find("display-pipe") != std::string::npos;
+}
+
+bool isTempSensorDeviceNode(const std::string& nodeName, const std::string& compatList) {
+    if (nodeName.find("temp-sensor") != std::string::npos ||
+        nodeName.find("tempsensor") != std::string::npos ||
+        nodeName.find("die-temp") != std::string::npos) {
+        return true;
+    }
+    return compatList.find("t700x") != std::string::npos ||
+           compatList.find("temp-sensor") != std::string::npos ||
+           compatList.find("tempsensor") != std::string::npos;
+}
+
+uint64_t translateArmIoAddress(const DtNode& armIoNode, uint64_t childAddr) {
     uint64_t translated = childAddr;
     if (const DtProperty* pRanges = findDtProp(armIoNode, "ranges")) {
         const size_t n = pRanges->value.size();
@@ -575,7 +603,7 @@ void resolveArmIoRegRegion(const DtNode& armIoNode, const DtNode& devNode,
                 const uint64_t rChild = readLe64(pRanges->value.data() + off);
                 const uint64_t rParent = readLe64(pRanges->value.data() + off + 8U);
                 const uint64_t rLen = readLe64(pRanges->value.data() + off + 16U);
-                if (childAddr >= rChild && childAddr < rChild + rLen) {
+                if (rLen > 0ULL && childAddr >= rChild && childAddr < rChild + rLen) {
                     translated = rParent + (childAddr - rChild);
                     matched = true;
                     break;
@@ -587,7 +615,7 @@ void resolveArmIoRegRegion(const DtNode& armIoNode, const DtNode& devNode,
                 const uint64_t rChild = readLe32(pRanges->value.data() + off);
                 const uint64_t rParent = readLe64(pRanges->value.data() + off + 4U);
                 const uint64_t rLen = readLe32(pRanges->value.data() + off + 12U);
-                if (childAddr >= rChild && childAddr < rChild + rLen) {
+                if (rLen > 0ULL && childAddr >= rChild && childAddr < rChild + rLen) {
                     translated = rParent + (childAddr - rChild);
                     matched = true;
                     break;
@@ -600,9 +628,165 @@ void resolveArmIoRegRegion(const DtNode& armIoNode, const DtNode& devNode,
     } else if (childAddr < kD10ApSocMmioBase) {
         translated = kD10ApSocMmioBase + childAddr;
     }
+    return translated;
+}
 
-    outPhysBase = translated;
-    outSize = regSz;
+std::vector<DtMmioRegion> resolveArmIoAllRegRegions(const DtNode& armIoNode,
+                                                    const DtNode& devNode,
+                                                    const std::string& labelPrefix) {
+    std::vector<DtMmioRegion> out;
+    const DtProperty* pReg = findDtProp(devNode, "reg");
+    if (!pReg || pReg->value.size() < 4U) return out;
+
+    const size_t n = pReg->value.size();
+    if (n >= 16U && (n % 16U) == 0U) {
+        for (size_t off = 0U; off + 16U <= n; off += 16U) {
+            const uint64_t childAddr = readLe64(pReg->value.data() + off);
+            const uint64_t regSz = readLe64(pReg->value.data() + off + 8U);
+            if (regSz == 0ULL) continue;
+            const uint64_t pa = translateArmIoAddress(armIoNode, childAddr);
+            out.push_back(DtMmioRegion{labelPrefix + "#" + std::to_string(off / 16U), pa, regSz});
+        }
+        return out;
+    }
+    if (n == 12U) {
+        const uint64_t childAddr = readLe64(pReg->value.data());
+        const uint64_t regSz = readLe32(pReg->value.data() + 8U);
+        if (regSz > 0ULL) {
+            out.push_back(DtMmioRegion{labelPrefix + "#0", translateArmIoAddress(armIoNode, childAddr), regSz});
+        }
+        return out;
+    }
+    if (n >= 8U && (n % 8U) == 0U) {
+        for (size_t off = 0U; off + 8U <= n; off += 8U) {
+            const uint64_t childAddr = readLe32(pReg->value.data() + off);
+            const uint64_t regSz = readLe32(pReg->value.data() + off + 4U);
+            if (regSz == 0ULL) continue;
+            out.push_back(DtMmioRegion{labelPrefix + "#" + std::to_string(off / 8U),
+                                       translateArmIoAddress(armIoNode, childAddr), regSz});
+        }
+        return out;
+    }
+    const uint64_t childAddr = readLe32(pReg->value.data());
+    out.push_back(DtMmioRegion{labelPrefix + "#0", translateArmIoAddress(armIoNode, childAddr), 0x4000ULL});
+    return out;
+}
+
+void resolveArmIoRegRegion(const DtNode& armIoNode, const DtNode& devNode,
+                           uint64_t& outPhysBase, uint64_t& outSize) {
+    outPhysBase = 0ULL;
+    outSize = 0ULL;
+    const auto regs = resolveArmIoAllRegRegions(armIoNode, devNode, "reg");
+    if (!regs.empty()) {
+        outPhysBase = regs.front().physBase;
+        outSize = regs.front().sizeBytes;
+    }
+}
+
+std::vector<uint32_t> readDtUint32Array(const DtProperty* prop) {
+    std::vector<uint32_t> out;
+    if (!prop || prop->value.size() < 4U) return out;
+    const size_t cnt = prop->value.size() / 4U;
+    out.reserve(cnt);
+    for (size_t i = 0; i < cnt; ++i) {
+        out.push_back(readLe32(prop->value.data() + i * 4U));
+    }
+    return out;
+}
+
+std::vector<DtApcieRangeWindow> parseApcieRangesProp(const DtNode& armIoNode, const DtProperty* prop) {
+    std::vector<DtApcieRangeWindow> out;
+    if (!prop || prop->value.size() < 24U) return out;
+    const size_t n = prop->value.size();
+
+    auto isSaneWindow = [](uint64_t cpu, uint64_t sz) {
+        return sz >= 0x1000ULL && sz <= 0x80000000ULL &&
+               cpu >= kD10ApSocMmioBase && cpu < kGuestDramBase;
+    };
+
+    if ((n % 28U) == 0U) {
+        std::vector<DtApcieRangeWindow> cand;
+        bool allValid = true;
+        for (size_t off = 0U; off + 28U <= n; off += 28U) {
+            const uint32_t flags = readLe32(prop->value.data() + off);
+            const uint32_t pciMid = readLe32(prop->value.data() + off + 4U);
+            const uint32_t pciLo = readLe32(prop->value.data() + off + 8U);
+            const uint64_t pciAddr = (static_cast<uint64_t>(pciMid) << 32) | pciLo;
+            const uint64_t rawCpu = readLe64(prop->value.data() + off + 12U);
+            const uint64_t sz = readLe64(prop->value.data() + off + 20U);
+            const uint64_t cpu = (rawCpu < kD10ApSocMmioBase) ? translateArmIoAddress(armIoNode, rawCpu) : rawCpu;
+            if (!isSaneWindow(cpu, sz)) {
+                allValid = false;
+                break;
+            }
+            cand.push_back(DtApcieRangeWindow{flags, pciAddr, cpu, sz});
+        }
+        if (allValid && !cand.empty()) return cand;
+    }
+
+    if ((n % 24U) == 0U) {
+        std::vector<DtApcieRangeWindow> cand;
+        bool allValid = true;
+        for (size_t off = 0U; off + 24U <= n; off += 24U) {
+            const uint64_t pciAddr = readLe64(prop->value.data() + off);
+            const uint64_t rawCpu = readLe64(prop->value.data() + off + 8U);
+            const uint64_t sz = readLe64(prop->value.data() + off + 16U);
+            const uint64_t cpu = (rawCpu < kD10ApSocMmioBase) ? translateArmIoAddress(armIoNode, rawCpu) : rawCpu;
+            if (!isSaneWindow(cpu, sz)) {
+                allValid = false;
+                break;
+            }
+            cand.push_back(DtApcieRangeWindow{0x02000000U, pciAddr, cpu, sz});
+        }
+        if (allValid && !cand.empty()) return cand;
+    }
+
+    if ((n % 32U) == 0U) {
+        std::vector<DtApcieRangeWindow> cand;
+        bool allValid = true;
+        for (size_t off = 0U; off + 32U <= n; off += 32U) {
+            const uint32_t flags = readLe32(prop->value.data() + off);
+            const uint64_t pciAddr = readLe64(prop->value.data() + off + 8U);
+            const uint64_t rawCpu = readLe64(prop->value.data() + off + 16U);
+            const uint64_t sz = readLe64(prop->value.data() + off + 24U);
+            const uint64_t cpu = (rawCpu < kD10ApSocMmioBase) ? translateArmIoAddress(armIoNode, rawCpu) : rawCpu;
+            if (!isSaneWindow(cpu, sz)) {
+                allValid = false;
+                break;
+            }
+            cand.push_back(DtApcieRangeWindow{flags, pciAddr, cpu, sz});
+        }
+        if (allValid && !cand.empty()) return cand;
+    }
+
+    return out;
+}
+
+void parsePciCompatIds(const std::string& compatList, uint32_t& ioVendorId, uint32_t& ioDeviceId) {
+    // Parse IEEE1275 "pciXXXX,YYYY" compatible strings if present (hexadecimal vendor/device)
+    size_t pos = 0;
+    while ((pos = compatList.find("pci", pos)) != std::string::npos) {
+        const size_t comma = compatList.find(',', pos + 3U);
+        if (comma != std::string::npos && comma > pos + 3U && comma - (pos + 3U) <= 4U) {
+            const std::string vHex = compatList.substr(pos + 3U, comma - (pos + 3U));
+            size_t endD = comma + 1U;
+            while (endD < compatList.size() && std::isxdigit(static_cast<unsigned char>(compatList[endD]))) {
+                endD++;
+            }
+            if (endD > comma + 1U && endD - (comma + 1U) <= 4U) {
+                const std::string dHex = compatList.substr(comma + 1U, endD - (comma + 1U));
+                unsigned int v = 0, d = 0;
+                if (std::sscanf(vHex.c_str(), "%x", &v) == 1 &&
+                    std::sscanf(dHex.c_str(), "%x", &d) == 1 &&
+                    v != 0U && d != 0U) {
+                    ioVendorId = v;
+                    ioDeviceId = d;
+                    return;
+                }
+            }
+        }
+        pos += 3U;
+    }
 }
 
 void patchArmIoClocksRec(const DtNode& armIoRoot,
@@ -1054,6 +1238,128 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
             modified = true;
             patchedNames.push_back(nodeName + ":ipid-mask");
         }
+    }
+
+    if (isApcieDeviceNode(nodeName, compatList)) {
+        out.hasApcieNode = true;
+        const auto regs = resolveArmIoAllRegRegions(armIoRoot, node, "apcie");
+        for (const auto& r : regs) {
+            if (r.sizeBytes >= 0x100000ULL &&
+                (out.apcieEcamBase == 0ULL || r.sizeBytes > out.apcieEcamSize)) {
+                if (out.apcieEcamBase != 0ULL) {
+                    out.apcieCtrlRegions.push_back(DtMmioRegion{"apcie-alt", out.apcieEcamBase, out.apcieEcamSize});
+                }
+                out.apcieEcamBase = r.physBase;
+                out.apcieEcamSize = r.sizeBytes;
+            } else {
+                out.apcieCtrlRegions.push_back(r);
+            }
+        }
+        out.apcieRanges = parseApcieRangesProp(armIoRoot, findDtProp(node, "ranges"));
+        out.apcieInterrupts = readDtUint32Array(findDtProp(node, "interrupts"));
+
+        for (size_t bi = 0; bi < node.children.size(); ++bi) {
+            const auto& br = node.children[bi];
+            const DtProperty* brNameP = findDtProp(br, "name");
+            const std::string brName = brNameP ? readDtCString(brNameP->value) : ("bridge" + std::to_string(bi));
+            if (brName.find("bridge") == std::string::npos &&
+                brName.find("pcie") == std::string::npos &&
+                brName.find("port") == std::string::npos) {
+                continue;
+            }
+            DtApcieBridgeInfo bInfo;
+            bInfo.name = brName;
+            bInfo.portIndex = static_cast<uint32_t>(out.apcieBridges.size());
+            // Extract numeric port index from e.g. "pci-bridge0"
+            for (size_t k = brName.size(); k > 0U; --k) {
+                if (!std::isdigit(static_cast<unsigned char>(brName[k - 1U]))) {
+                    if (k < brName.size()) {
+                        bInfo.portIndex = static_cast<uint32_t>(std::strtoul(brName.substr(k).c_str(), nullptr, 10));
+                    }
+                    break;
+                }
+            }
+            bInfo.devNum = bInfo.portIndex;
+            if (const DtProperty* pBrReg = findDtProp(br, "reg")) {
+                if (pBrReg->value.size() >= 4U) {
+                    const uint32_t cell0 = readLe32(pBrReg->value.data());
+                    if (cell0 < 0x10000U) {
+                        bInfo.devNum = (cell0 >> 11) & 0x1FU;
+                    }
+                }
+                if (pBrReg->value.size() >= 16U && (pBrReg->value.size() % 16U) == 0U) {
+                    for (const auto& r : resolveArmIoAllRegRegions(armIoRoot, br, brName)) {
+                        if (r.physBase >= kD10ApSocMmioBase && r.physBase < kGuestDramBase &&
+                            r.sizeBytes >= 0x1000ULL && (r.physBase & 0xFFFULL) == 0ULL) {
+                            bInfo.regions.push_back(r);
+                        }
+                    }
+                }
+            }
+            if (const DtProperty* pBvid = findDtProp(br, "vendor-id")) {
+                bInfo.bridgeVendorId = static_cast<uint32_t>(readDtUint(*pBvid));
+            }
+            if (const DtProperty* pBdid = findDtProp(br, "device-id")) {
+                bInfo.bridgeDeviceId = static_cast<uint32_t>(readDtUint(*pBdid));
+            }
+            if (const DtProperty* pMsiOff = findDtProp(br, "msi-vector-offset")) {
+                bInfo.msiVectorOffset = static_cast<uint32_t>(readDtUint(*pMsiOff));
+            }
+            if (const DtProperty* pMsiVecs = findDtProp(br, "msi-vectors")) {
+                bInfo.msiVectorsCount = static_cast<uint32_t>(readDtUint(*pMsiVecs));
+            }
+            bInfo.interrupts = readDtUint32Array(findDtProp(br, "interrupts"));
+            if (!br.children.empty()) {
+                const DtNode& ep = br.children.front();
+                const DtProperty* epNameP = findDtProp(ep, "name");
+                bInfo.endpointName = epNameP ? readDtCString(epNameP->value) : std::string("ep");
+                bInfo.endpointCompat = readDtCompatList(findDtProp(ep, "compatible"));
+                parsePciCompatIds(bInfo.endpointCompat, bInfo.endpointVendorId, bInfo.endpointDeviceId);
+                if (const DtProperty* pEvid = findDtProp(ep, "vendor-id")) {
+                    const uint32_t v = static_cast<uint32_t>(readDtUint(*pEvid));
+                    if (v != 0U) bInfo.endpointVendorId = v;
+                }
+                if (const DtProperty* pEdid = findDtProp(ep, "device-id")) {
+                    const uint32_t d = static_cast<uint32_t>(readDtUint(*pEdid));
+                    if (d != 0U) bInfo.endpointDeviceId = d;
+                }
+                if (const DtProperty* pCls = findDtProp(ep, "class-code")) {
+                    const uint32_t c = static_cast<uint32_t>(readDtUint(*pCls));
+                    if (c != 0U) bInfo.endpointClassCode = c & 0xFFFFFFU;
+                }
+            }
+            out.apcieBridges.push_back(std::move(bInfo));
+        }
+    }
+
+    if (isDartDeviceNode(nodeName, compatList)) {
+        DtDartDeviceInfo dInfo;
+        dInfo.name = nodeName;
+        dInfo.compatible = compatList;
+        dInfo.regions = resolveArmIoAllRegRegions(armIoRoot, node, nodeName);
+        dInfo.interrupts = readDtUint32Array(findDtProp(node, "interrupts"));
+        if (!dInfo.regions.empty()) {
+            out.dartDevices.push_back(std::move(dInfo));
+        }
+    }
+
+    if (isDisp0DeviceNode(nodeName, compatList)) {
+        out.hasDisp0Node = true;
+        const auto regs = resolveArmIoAllRegRegions(armIoRoot, node, nodeName);
+        out.disp0Regions.insert(out.disp0Regions.end(), regs.begin(), regs.end());
+        const auto irqs = readDtUint32Array(findDtProp(node, "interrupts"));
+        out.disp0Interrupts.insert(out.disp0Interrupts.end(), irqs.begin(), irqs.end());
+        if (const DtProperty* pW = findDtProp(node, "width")) {
+            out.disp0Width = static_cast<uint32_t>(readDtUint(*pW));
+        }
+        if (const DtProperty* pH = findDtProp(node, "height")) {
+            out.disp0Height = static_cast<uint32_t>(readDtUint(*pH));
+        }
+    }
+
+    if (isTempSensorDeviceNode(nodeName, compatList)) {
+        const auto regs = resolveArmIoAllRegRegions(armIoRoot, node, nodeName);
+        out.tempSensorRegions.insert(out.tempSensorRegions.end(), regs.begin(), regs.end());
     }
 
     for (auto& ch : node.children) {
@@ -2514,6 +2820,20 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     result.aicRegSize = dtSum.aicRegSize;
                     result.aicIpidMaskLenBefore = dtSum.aicIpidMaskLenBefore;
                     result.aicIpidMaskLenAfter = dtSum.aicIpidMaskLenAfter;
+                    result.hasApcieNode = dtSum.hasApcieNode;
+                    result.apcieEcamBase = dtSum.apcieEcamBase;
+                    result.apcieEcamSize = dtSum.apcieEcamSize;
+                    result.apcieCtrlRegions = dtSum.apcieCtrlRegions;
+                    result.apcieRanges = dtSum.apcieRanges;
+                    result.apcieInterrupts = dtSum.apcieInterrupts;
+                    result.apcieBridges = dtSum.apcieBridges;
+                    result.dartDevices = dtSum.dartDevices;
+                    result.hasDisp0Node = dtSum.hasDisp0Node;
+                    result.disp0Regions = dtSum.disp0Regions;
+                    result.disp0Interrupts = dtSum.disp0Interrupts;
+                    result.disp0Width = dtSum.disp0Width;
+                    result.disp0Height = dtSum.disp0Height;
+                    result.tempSensorRegions = dtSum.tempSensorRegions;
                     result.armIoPatchedNodesList = dtSum.armIoPatchedNodesList;
                 } else if (!dtSum.valid) {
                     DualLogger::instance().log(
@@ -2842,6 +3162,37 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     } else {
                         oss << ",aic=MISSING";
                     }
+                    if (result.hasApcieNode) {
+                        oss << ",apcie=OK(ecam=0x" << std::hex << result.apcieEcamBase
+                            << "+0x" << result.apcieEcamSize << std::dec
+                            << ",ctrlRegs=" << result.apcieCtrlRegions.size()
+                            << ",ranges=" << result.apcieRanges.size()
+                            << ",bridges=" << result.apcieBridges.size();
+                        if (!result.apcieInterrupts.empty()) {
+                            oss << ",irqs=" << result.apcieInterrupts.size();
+                        }
+                        if (!result.apcieBridges.empty()) {
+                            const auto& b0 = result.apcieBridges.front();
+                            oss << ",br0=" << b0.name
+                                << "(ep=" << b0.endpointName
+                                << " " << std::hex << b0.endpointVendorId
+                                << ":" << b0.endpointDeviceId
+                                << " cls=" << b0.endpointClassCode << std::dec
+                                << ",irqs=" << b0.interrupts.size() << ")";
+                        }
+                        oss << ")";
+                    } else {
+                        oss << ",apcie=MISSING";
+                    }
+                    oss << ",darts=" << result.dartDevices.size();
+                    if (result.hasDisp0Node) {
+                        oss << ",disp0=OK(regs=" << result.disp0Regions.size();
+                        if (!result.disp0Regions.empty()) {
+                            oss << "@0x" << std::hex << result.disp0Regions.front().physBase << std::dec;
+                        }
+                        oss << ",irqs=" << result.disp0Interrupts.size() << ")";
+                    }
+                    oss << ",tempSensors=" << result.tempSensorRegions.size();
                     oss << ")";
                     break;
                 }

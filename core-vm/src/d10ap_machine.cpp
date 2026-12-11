@@ -639,11 +639,11 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
     initHardwareFromDt();
 
     // Ensure Setup Wizard bypass plist is seeded
-    char resolvedBuf[1024]{};
-    if (sandbox_resolve_path("/../rootfs/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",
-                             resolvedBuf, sizeof(resolvedBuf)) > 0) {
+    std::string buddyHostPath;
+    if (resolveHostPathInSandbox("rootfs/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",
+                                 buddyHostPath)) {
         std::error_code ec;
-        const fs::path buddyPath(resolvedBuf);
+        const fs::path buddyPath(buddyHostPath);
         if (!fs::exists(buddyPath, ec)) {
             fs::create_directories(buddyPath.parent_path(), ec);
             std::ofstream plistOut(buddyPath, std::ios::binary | std::ios::trunc);
@@ -808,11 +808,11 @@ bool D10ApMachine::syncClipboardFromAndroid(const std::string& utf8Text) {
         std::lock_guard<std::mutex> lock(stateMutex_);
         guestClipboardCache_ = clipped;
     }
-    char resolvedBuf[1024]{};
-    if (sandbox_resolve_path("/../clipboard/pasteboard.txt", resolvedBuf, sizeof(resolvedBuf)) > 0) {
+    std::string clipHostPath;
+    if (resolveHostPathInSandbox("clipboard/pasteboard.txt", clipHostPath)) {
         std::error_code ec;
-        fs::create_directories(fs::path(resolvedBuf).parent_path(), ec);
-        std::ofstream out(resolvedBuf, std::ios::binary | std::ios::trunc);
+        fs::create_directories(fs::path(clipHostPath).parent_path(), ec);
+        std::ofstream out(clipHostPath, std::ios::binary | std::ios::trunc);
         if (out.is_open()) {
             out.write(clipped.data(), static_cast<std::streamsize>(clipped.size()));
         }
@@ -825,9 +825,9 @@ bool D10ApMachine::syncClipboardFromAndroid(const std::string& utf8Text) {
 }
 
 std::string D10ApMachine::readGuestClipboard() {
-    char resolvedBuf[1024]{};
-    if (sandbox_resolve_path("/../clipboard/pasteboard.txt", resolvedBuf, sizeof(resolvedBuf)) > 0) {
-        std::ifstream in(resolvedBuf, std::ios::binary);
+    std::string clipHostPath;
+    if (resolveHostPathInSandbox("clipboard/pasteboard.txt", clipHostPath)) {
+        std::ifstream in(clipHostPath, std::ios::binary);
         if (in.is_open()) {
             std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             if (!content.empty()) {
@@ -1608,6 +1608,52 @@ uint32_t D10ApMachine::popAicIrq() {
     return 0;
 }
 
+bool D10ApMachine::resolveHostPathInSandbox(const std::string& relPath, std::string& outHostPath) const {
+    outHostPath.clear();
+    if (config_.sandboxRoot.empty() || relPath.empty()) return false;
+    if (relPath.find('\0') != std::string::npos || relPath.find('\\') != std::string::npos) {
+        return false;
+    }
+
+    std::vector<std::string> segments;
+    size_t start = 0U;
+    while (start <= relPath.size()) {
+        const size_t slash = relPath.find('/', start);
+        const size_t end = (slash == std::string::npos) ? relPath.size() : slash;
+        const std::string seg = relPath.substr(start, end - start);
+        if (seg == "..") {
+            return false;
+        }
+        if (!seg.empty() && seg != ".") {
+            segments.push_back(seg);
+        }
+        if (slash == std::string::npos) break;
+        start = slash + 1U;
+    }
+    if (segments.empty()) return false;
+
+    std::error_code ec;
+    const fs::path rootCanon = fs::weakly_canonical(fs::path(config_.sandboxRoot), ec);
+    const fs::path rootBase = ec ? fs::path(config_.sandboxRoot).lexically_normal() : rootCanon;
+    fs::path resolved = rootBase;
+    for (const auto& seg : segments) {
+        resolved /= seg;
+    }
+    const fs::path resolvedCanon = fs::weakly_canonical(resolved, ec);
+    const fs::path finalPath = ec ? resolved.lexically_normal() : resolvedCanon;
+
+    const std::string rootStr = rootBase.string();
+    const std::string finalStr = finalPath.string();
+    if (finalStr.size() <= rootStr.size() || finalStr.compare(0, rootStr.size(), rootStr) != 0) {
+        return false;
+    }
+    if (finalStr[rootStr.size()] != '/' && rootStr.back() != '/') {
+        return false;
+    }
+    outHostPath = finalStr;
+    return true;
+}
+
 void D10ApMachine::openStorageBackingFiles() {
     if (rootfsFd_ >= 0) {
         ::close(rootfsFd_);
@@ -1621,43 +1667,65 @@ void D10ApMachine::openStorageBackingFiles() {
         lbaShift_ = 9U;
     }
 
-    char resolvedBuf[1024]{};
-    if (sandbox_resolve_path("/../ios11_rootfs.img", resolvedBuf, sizeof(resolvedBuf)) > 0) {
-        const int fd = ::open(resolvedBuf, O_RDONLY);
+    const RootfsCandidateInfo rootfsCand = discoverBestRootfsCandidate(config_.sandboxRoot, config_.rootfsPath);
+    if (rootfsCand.present && rootfsCand.rawReady) {
+        const int fd = ::open(rootfsCand.path.c_str(), O_RDONLY);
         if (fd >= 0) {
             struct stat st{};
             if (::fstat(fd, &st) == 0 && st.st_size > 0) {
                 rootfsFd_ = fd;
                 rootfsBytes_ = static_cast<uint64_t>(st.st_size);
-                // Detect GPT LBA size (512B vs 4096B)
-                std::array<uint8_t, 8> sig{};
-                uint32_t detectedShift = 9U;
-                if (rootfsBytes_ >= 520ULL &&
-                    ::pread(fd, sig.data(), sig.size(), 512) == 8 &&
-                    std::memcmp(sig.data(), "EFI PART", 8) == 0) {
-                    detectedShift = 9U;
-                } else if (rootfsBytes_ >= 4104ULL &&
-                           ::pread(fd, sig.data(), sig.size(), 4096) == 8 &&
-                           std::memcmp(sig.data(), "EFI PART", 8) == 0) {
-                    detectedShift = 12U;
-                }
+                const uint32_t detectedShift = (rootfsCand.lbaSize == 4096U) ? 12U : 9U;
                 {
                     std::lock_guard<std::mutex> ioLock(ioMutex_);
                     lbaShift_ = detectedShift;
                 }
+                DualLogger::instance().log(
+                    LogStream::UartKernel,
+                    "[D10AP_STORAGE] RootFS attached: path=" + rootfsCand.path +
+                    " bytes=" + std::to_string(rootfsBytes_) +
+                    " format=" + rootfsCand.format +
+                    " lbaSize=" + std::to_string(1U << detectedShift) +
+                    " cow=RO-overlay");
             } else {
                 ::close(fd);
+                DualLogger::instance().log(
+                    LogStream::UartKernel,
+                    "[D10AP_STORAGE] Failed fstat on RootFS candidate: " + rootfsCand.path);
             }
+        } else {
+            DualLogger::instance().log(
+                LogStream::UartKernel,
+                "[D10AP_STORAGE] Failed to open RootFS candidate: " + rootfsCand.path +
+                " errno=" + std::to_string(errno));
         }
+    } else if (rootfsCand.present) {
+        DualLogger::instance().log(
+            LogStream::UartKernel,
+            "[D10AP_STORAGE] Rejected RootFS candidate (" + rootfsCand.path +
+            "): format=" + rootfsCand.format +
+            " bytes=" + std::to_string(rootfsCand.sizeBytes) +
+            " (must be decompressed raw GPT/HFS+/APFS, not UDIF DMG)");
+    } else {
+        DualLogger::instance().log(
+            LogStream::UartKernel,
+            "[D10AP_STORAGE] No RootFS disk image found in sandboxRoot=" + config_.sandboxRoot +
+            (config_.rootfsPath.empty() ? "" : (" (preferred=" + config_.rootfsPath + ")")));
     }
-    if (sandbox_resolve_path("/../firmware/ramdisk.d10ap.raw", resolvedBuf, sizeof(resolvedBuf)) > 0) {
-        std::ifstream rd(resolvedBuf, std::ios::binary | std::ios::ate);
+
+    std::string ramdiskPath;
+    if (resolveHostPathInSandbox("firmware/ramdisk.d10ap.raw", ramdiskPath)) {
+        std::ifstream rd(ramdiskPath, std::ios::binary | std::ios::ate);
         if (rd.is_open()) {
             const auto sz = rd.tellg();
             if (sz > 0 && sz <= 64 * 1024 * 1024) {
                 virtualDiskCache_.resize(static_cast<size_t>(sz));
                 rd.seekg(0, std::ios::beg);
                 rd.read(reinterpret_cast<char*>(virtualDiskCache_.data()), sz);
+                DualLogger::instance().log(
+                    LogStream::UartKernel,
+                    "[D10AP_STORAGE] Ramdisk attached: path=" + ramdiskPath +
+                    " ramdiskBytes=" + std::to_string(virtualDiskCache_.size()));
             }
         }
     }
@@ -1700,6 +1768,7 @@ void D10ApMachine::initHardwareFromDt() {
     apcieState_.ranges = loadedKernel_.apcieRanges;
     if (apcieState_.ranges.empty()) {
         apcieState_.ranges.push_back(DtApcieRangeWindow{0x02000000U, 0x00000000ULL, 0x600000000ULL, 0x10000000ULL});
+        apcieState_.ranges.push_back(DtApcieRangeWindow{0x02000000U, 0x80000000ULL, 0x600000000ULL, 0x10000000ULL});
     }
     apcieState_.interrupts = loadedKernel_.apcieInterrupts;
 
@@ -1809,11 +1878,27 @@ uint64_t D10ApMachine::diskBackingBytes() const {
 }
 
 bool D10ApMachine::diskReadBytes(uint64_t byteOffset, uint8_t* dst, size_t len) {
+    static_assert(sizeof(off_t) == 8, "64-bit off_t required for >2GiB RootFS images");
     if (dst == nullptr || len == 0U) return false;
     const uint64_t total = diskBackingBytes();
-    if (total == 0ULL || byteOffset + len > total) {
+    if (total == 0ULL || byteOffset > total || len > total - byteOffset) {
         return false;
     }
+    auto preadExact = [](int fd, uint8_t* out, size_t count, uint64_t offset) -> bool {
+        size_t done = 0U;
+        while (done < count) {
+            const ssize_t n = ::pread(fd, out + done, count - done, static_cast<off_t>(offset + done));
+            if (n > 0) {
+                done += static_cast<size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    };
+
     size_t pos = 0U;
     while (pos < len) {
         const uint64_t cur = byteOffset + pos;
@@ -1824,8 +1909,7 @@ bool D10ApMachine::diskReadBytes(uint64_t byteOffset, uint8_t* dst, size_t len) 
         if (it != cowBlocks_.end()) {
             std::memcpy(dst + pos, it->second.data() + blkOff, chunk);
         } else if (rootfsFd_ >= 0 && cur + chunk <= rootfsBytes_) {
-            const ssize_t n = ::pread(rootfsFd_, dst + pos, chunk, static_cast<off_t>(cur));
-            if (n != static_cast<ssize_t>(chunk)) return false;
+            if (!preadExact(rootfsFd_, dst + pos, chunk, cur)) return false;
         } else if (!virtualDiskCache_.empty() && cur + chunk <= virtualDiskCache_.size()) {
             std::memcpy(dst + pos, virtualDiskCache_.data() + cur, chunk);
         } else {
@@ -1837,9 +1921,10 @@ bool D10ApMachine::diskReadBytes(uint64_t byteOffset, uint8_t* dst, size_t len) 
 }
 
 bool D10ApMachine::diskWriteBytes(uint64_t byteOffset, const uint8_t* src, size_t len) {
+    static_assert(sizeof(off_t) == 8, "64-bit off_t required for >2GiB RootFS images");
     if (src == nullptr || len == 0U) return false;
     const uint64_t total = diskBackingBytes();
-    if (total == 0ULL || byteOffset + len > total) {
+    if (total == 0ULL || byteOffset > total || len > total - byteOffset) {
         return false;
     }
     size_t pos = 0U;
@@ -1857,7 +1942,19 @@ bool D10ApMachine::diskWriteBytes(uint64_t byteOffset, const uint8_t* src, size_
                 : 0U;
             if (validAvail > 0U) {
                 if (rootfsFd_ >= 0 && blkBase + validAvail <= rootfsBytes_) {
-                    (void)::pread(rootfsFd_, base.data(), validAvail, static_cast<off_t>(blkBase));
+                    size_t done = 0U;
+                    while (done < validAvail) {
+                        const ssize_t n = ::pread(
+                            rootfsFd_, base.data() + done, validAvail - done,
+                            static_cast<off_t>(blkBase + done));
+                        if (n > 0) {
+                            done += static_cast<size_t>(n);
+                        } else if (n < 0 && errno == EINTR) {
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
                 } else if (!virtualDiskCache_.empty() && blkBase + validAvail <= virtualDiskCache_.size()) {
                     std::memcpy(base.data(), virtualDiskCache_.data() + blkBase, validAvail);
                 }
@@ -3018,6 +3115,29 @@ void D10ApMachine::writeNvmeBar0Mmio(uint64_t offset, uint64_t value, uint8_t si
         if (sizeBytes == 8U) {
             writeDword(aligned, static_cast<uint32_t>(value & 0xFFFFFFFFULL));
             writeDword(aligned + 4ULL, static_cast<uint32_t>((value >> 32) & 0xFFFFFFFFULL));
+        } else if (sizeBytes < 4U) {
+            const uint32_t shift = static_cast<uint32_t>((offset & 3ULL) * 8ULL);
+            const uint32_t mask = ((sizeBytes == 1U) ? 0xFFU : 0xFFFFU) << shift;
+            const uint32_t laneVal = (static_cast<uint32_t>(value) << shift) & mask;
+            if (aligned == 0x000CULL || aligned == 0x0010ULL) {
+                writeDword(aligned, laneVal);
+            } else {
+                uint32_t cur = 0U;
+                switch (aligned) {
+                    case 0x0014ULL: cur = ep.cc; break;
+                    case 0x0024ULL: cur = ep.aqa; break;
+                    case 0x0028ULL: cur = static_cast<uint32_t>(ep.asq & 0xFFFFFFFFULL); break;
+                    case 0x002CULL: cur = static_cast<uint32_t>((ep.asq >> 32) & 0xFFFFFFFFULL); break;
+                    case 0x0030ULL: cur = static_cast<uint32_t>(ep.acq & 0xFFFFFFFFULL); break;
+                    case 0x0034ULL: cur = static_cast<uint32_t>((ep.acq >> 32) & 0xFFFFFFFFULL); break;
+                    default: {
+                        auto it = ep.vendorRegs.find(aligned);
+                        if (it != ep.vendorRegs.end()) cur = it->second;
+                        break;
+                    }
+                }
+                writeDword(aligned, (cur & ~mask) | laneVal);
+            }
         } else {
             writeDword(aligned, static_cast<uint32_t>(value & 0xFFFFFFFFULL));
         }

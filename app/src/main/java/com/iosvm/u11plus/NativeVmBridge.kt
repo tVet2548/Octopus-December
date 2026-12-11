@@ -59,6 +59,7 @@ object NativeVmBridge {
     // Phase 2 + 3: D10AP QEMU-iOS MTTCG + XNU Loader + libslirp + Metal2GLES
     external fun nativeStartD10ApVm(
         sandboxRoot: String,
+        rootfsPath: String,
         verboseBoot: Boolean,
         hostWifiSlirp: Boolean,
         dummyStubs: Boolean,
@@ -97,6 +98,7 @@ object NativeVmBridge {
     external fun nativeLoadSnapshot(
         snapshotPath: String,
         sandboxRoot: String,
+        rootfsPath: String,
         verboseBoot: Boolean,
         hostWifiSlirp: Boolean,
         dummyStubs: Boolean,

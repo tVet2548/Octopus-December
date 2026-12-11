@@ -67,7 +67,14 @@ object SandboxArchiveImporter {
             rel = rel.removePrefix("ios11_sandbox/")
         }
         // Unwrap single outer container folder when known sandbox roots sit one level deep
-        for (marker in listOf("/firmware/", "/rootfs/", "/ios11_rootfs.img", "/sandbox_manifest.json")) {
+        for (marker in listOf(
+            "/firmware/",
+            "/rootfs/",
+            "/ios11_rootfs.img",
+            "/rootfs.img",
+            "/disk0.img",
+            "/sandbox_manifest.json"
+        )) {
             val idx = rel.indexOf(marker)
             if (idx > 0) {
                 rel = rel.substring(idx + 1)
@@ -787,6 +794,20 @@ object SandboxArchiveImporter {
         return File(canonicalRoot, normalizedRel).canonicalFile
     }
 
+    fun findRootfsFile(sandboxRoot: File): File? {
+        val dirs = listOf(sandboxRoot, File(sandboxRoot, "firmware"), File(sandboxRoot, "rootfs"))
+        val names = listOf("ios11_rootfs.img", "rootfs.img", "disk0.img")
+        for (dir in dirs) {
+            for (name in names) {
+                val cand = File(dir, name)
+                if (cand.isFile && cand.length() >= 1024L) {
+                    return cand
+                }
+            }
+        }
+        return null
+    }
+
     private fun resolveDirectSandboxTarget(canonicalRoot: File, fileName: String): File? {
         val lower = fileName.lowercase(Locale.US)
         return when {
@@ -794,7 +815,9 @@ object SandboxArchiveImporter {
                 lower.startsWith("devicetree") ||
                 lower.startsWith("ramdisk") ||
                 lower.endsWith(".im4p") -> File(canonicalRoot, "firmware/$fileName")
-            lower == "ios11_rootfs.img" || lower.endsWith(".dmg") ->
+            lower == "ios11_rootfs.img" || lower == "rootfs.img" || lower == "disk0.img" ->
+                File(canonicalRoot, lower)
+            lower.endsWith(".dmg") ->
                 File(canonicalRoot, "ios11_rootfs.img")
             lower == "sandbox_manifest.json" -> File(canonicalRoot, fileName)
             else -> null

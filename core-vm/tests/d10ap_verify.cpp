@@ -204,12 +204,19 @@ int32_t sandbox_init(const char* sandbox_root) {
 int32_t sandbox_resolve_path(const char* guest_path, char* out_buf, size_t out_cap) {
     if (!guest_path || !out_buf || out_cap == 0 || gSandboxRoot.empty()) return -1;
     std::string rel(guest_path);
-    std::string full;
-    if (rel.rfind("/../", 0) == 0) {
-        full = gSandboxRoot + "/" + rel.substr(4);
-    } else {
-        full = gSandboxRoot + "/rootfs" + rel;
+    if (rel.empty() || rel.front() != '/' || rel.find('\\') != std::string::npos) return -1;
+    // Match Rust core-sandbox/src/vfs.rs: strictly reject any ".." traversal component (-6)
+    size_t pos = 0U;
+    while (pos < rel.size()) {
+        const size_t next = rel.find('/', pos);
+        const std::string seg = (next == std::string::npos)
+            ? rel.substr(pos)
+            : rel.substr(pos, next - pos);
+        if (seg == "..") return -6;
+        if (next == std::string::npos) break;
+        pos = next + 1U;
     }
+    const std::string full = gSandboxRoot + "/rootfs" + rel;
     if (full.size() + 1 > out_cap) return -1;
     std::memcpy(out_buf, full.c_str(), full.size() + 1);
     return static_cast<int32_t>(full.size());
@@ -4265,7 +4272,197 @@ int main() {
         std::cout << "Part S AppleT700XTempSensor MMIO (PMGR override + enabled/valid + ~32C nominal ADC) OK\n";
     }
 
+    // Part T: Strict Rust VFS mock + RootFS multi-name/subfolder discovery + UDIF koly DMG rejection + 4K GPT + apcie ranges
+    {
+        char escBuf[256]{};
+        assert(sandbox_resolve_path("/../ios11_rootfs.img", escBuf, sizeof(escBuf)) == -6);
+
+        // 1) UDIF "koly" DMG at ios11_rootfs.img alone must be rejected (diskBytes=0), never mounted as raw NVMe
+        const fs::path dmgPath = tempRoot / "ios11_rootfs.img";
+        {
+            std::vector<uint8_t> dmg(8192U, 0U);
+            std::memcpy(dmg.data() + dmg.size() - 512U, "koly", 4U);
+            std::ofstream dOut(dmgPath, std::ios::binary | std::ios::trunc);
+            dOut.write(reinterpret_cast<const char*>(dmg.data()), static_cast<std::streamsize>(dmg.size()));
+        }
+        const auto inspDmg = inspectIosSandboxArtifacts(tempRoot.string());
+        assert(inspDmg.rootfsPresent);
+        assert(!inspDmg.rootfsRawReady);
+        assert(inspDmg.rootfsFile == "ios11_rootfs.img");
+        assert(inspDmg.rootfsFormat == "udif-koly-dmg");
+        assert(!inspDmg.readyToBoot);
+
+        // Write DT without apcie ranges (to test empty-ranges fallback + multi-layout parseApcieRangesProp)
+        DtNode s3eT;
+        s3eT.props = {{"name", makeBytes("s3e")}, {"compatible", makeBytes("pci106b,2003\0nvme")}, {"class-code", makeU32(0x010802U)}};
+        DtNode bridge0T;
+        bridge0T.props = {{"name", makeBytes("pci-bridge0")}, {"reg", std::vector<uint8_t>(16U, 0U)}};
+        bridge0T.children = {s3eT};
+        DtNode apcieEmptyRanges;
+        apcieEmptyRanges.props = {
+            {"name", makeBytes("apcie")},
+            {"compatible", makeBytes("apcie,t8010")},
+            {"reg", makeU64Pair(0x610000000ULL, 0x01000000ULL)},
+            {"interrupts", makeU32(90U)}
+        };
+        apcieEmptyRanges.children = {bridge0T};
+        DtNode armIoT;
+        armIoT.props = {{"name", makeBytes("arm-io")}, {"ranges", makeRangesEntry(0ULL, 0x200000000ULL, 0x20000000ULL)}};
+        armIoT.children = {apcieEmptyRanges};
+        DtNode rootT;
+        rootT.props = root.props;
+        rootT.children = {cpus, chosen, armIoT};
+        std::vector<uint8_t> dtBlobT;
+        serializeDt(rootT, dtBlobT);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobT.data()), static_cast<std::streamsize>(dtBlobT.size()));
+        }
+
+        // Minimal ARM64 kernel that prints "T0\n" and WFI
+        std::vector<uint32_t> tCode;
+        emitMov64H(tCode, 19U, 0x20A0C0020ULL);
+        tCode.push_back(0xD2800A8AU); // 'T'
+        tCode.push_back(emitStrWH(10U, 19U, 0U));
+        tCode.push_back(0xD280060AU); // '0'
+        tCode.push_back(emitStrWH(10U, 19U, 0U));
+        tCode.push_back(0xD280014AU); // '\n'
+        tCode.push_back(emitStrWH(10U, 19U, 0U));
+        const size_t tWfi = tCode.size();
+        tCode.push_back(0xD503207FU);
+        tCode.push_back(emitBH(tCode.size(), tWfi));
+        const auto tMachO = buildMiniArm64MachO(tCode);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(tMachO.data()), static_cast<std::streamsize>(tMachO.size()));
+        }
+
+        // Start VM with only UDIF DMG present -> must reject DMG & log diskBytes=0
+        assert(vm.start(cfg));
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        vm.stop();
+        {
+            const auto logs = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            bool sawRejectedDmg = false;
+            bool sawDiskZero = false;
+            for (const auto& l : logs) {
+                if (l.find("[D10AP_STORAGE] Rejected RootFS") != std::string::npos &&
+                    l.find("udif-koly-dmg") != std::string::npos) {
+                    sawRejectedDmg = true;
+                }
+                if (l.find("[D10AP_HW_INIT]") != std::string::npos &&
+                    l.find("diskBytes=0 ") != std::string::npos) {
+                    sawDiskZero = true;
+                }
+            }
+            assert(sawRejectedDmg && sawDiskZero);
+        }
+
+        // 2) Add raw GPT rootfs.img inside firmware/ while UDIF DMG remains at ios11_rootfs.img:
+        //    discovery must prefer valid raw firmware/rootfs.img and mount diskBytes=65536 lbaSize=512!
+        const fs::path fwRootfs = tempRoot / "firmware" / "rootfs.img";
+        {
+            std::vector<uint8_t> raw512(64U * 1024U, 0U);
+            std::memcpy(raw512.data() + 512U, "EFI PART", 8U);
+            std::memcpy(raw512.data() + 1024U, "H+", 2U);
+            std::ofstream rOut(fwRootfs, std::ios::binary | std::ios::trunc);
+            rOut.write(reinterpret_cast<const char*>(raw512.data()), static_cast<std::streamsize>(raw512.size()));
+        }
+        const auto inspFw = inspectIosSandboxArtifacts(tempRoot.string());
+        assert(inspFw.rootfsPresent && inspFw.rootfsRawReady);
+        assert(inspFw.rootfsFile == "rootfs.img");
+        assert(inspFw.rootfsFormat == "gpt-raw");
+        assert(inspFw.rootfsBytes == 65536ULL);
+        assert(inspFw.toJson().find("\"rootfsFile\":\"rootfs.img\"") != std::string::npos);
+
+        assert(vm.start(cfg));
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        vm.stop();
+        {
+            const auto logs = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            bool sawAttached512 = false;
+            bool sawDisk64K = false;
+            for (const auto& l : logs) {
+                if (l.find("[D10AP_STORAGE] RootFS attached:") != std::string::npos &&
+                    l.find("rootfs.img") != std::string::npos &&
+                    l.find("bytes=65536") != std::string::npos &&
+                    l.find("lbaSize=512") != std::string::npos) {
+                    sawAttached512 = true;
+                }
+                if (l.find("[D10AP_HW_INIT]") != std::string::npos &&
+                    l.find("diskBytes=65536 lbaSize=512") != std::string::npos) {
+                    sawDisk64K = true;
+                }
+            }
+            assert(sawAttached512 && sawDisk64K);
+        }
+
+        // 3) Explicit rootfsPath pointing to 4K-GPT disk0.img -> diskBytes=131072 lbaSize=4096
+        const fs::path disk04k = tempRoot / "rootfs" / "disk0.img";
+        fs::create_directories(disk04k.parent_path(), ec);
+        {
+            std::vector<uint8_t> raw4k(128U * 1024U, 0U);
+            std::memcpy(raw4k.data() + 4096U, "EFI PART", 8U);
+            std::ofstream d4Out(disk04k, std::ios::binary | std::ios::trunc);
+            d4Out.write(reinterpret_cast<const char*>(raw4k.data()), static_cast<std::streamsize>(raw4k.size()));
+        }
+        VmBootConfig cfg4k = cfg;
+        cfg4k.rootfsPath = disk04k.string();
+        assert(vm.start(cfg4k));
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        vm.stop();
+        {
+            const auto logs = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            bool saw4k = false;
+            for (const auto& l : logs) {
+                if (l.find("[D10AP_HW_INIT]") != std::string::npos &&
+                    l.find("diskBytes=131072 lbaSize=4096") != std::string::npos) {
+                    saw4k = true;
+                }
+            }
+            assert(saw4k);
+        }
+
+        // 4) parseApcieRangesProp with padded zero/IO entries alongside valid MMIO range
+        {
+            std::vector<uint8_t> paddedRanges;
+            // Entry 0: PCI IO space (0x01000000) -> skipped cleanly without discarding entry 1
+            appendLe32(paddedRanges, 0x01000000U);
+            appendLe32(paddedRanges, 0U);
+            appendLe32(paddedRanges, 0x1000U);
+            appendLe64(paddedRanges, 0ULL);
+            appendLe64(paddedRanges, 0x1000ULL);
+            // Entry 1: PCI 32-bit MMIO 0x80000000 -> CPU 0x600000000 (size 0x10000000)
+            appendLe32(paddedRanges, 0x02000000U);
+            appendLe32(paddedRanges, 0U);
+            appendLe32(paddedRanges, 0x80000000U);
+            appendLe64(paddedRanges, 0x600000000ULL);
+            appendLe64(paddedRanges, 0x10000000ULL);
+            apcieEmptyRanges.props.push_back({"ranges", paddedRanges});
+            armIoT.children = {apcieEmptyRanges};
+            rootT.children = {cpus, chosen, armIoT};
+            std::vector<uint8_t> dtPadded;
+            serializeDt(rootT, dtPadded);
+            {
+                std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+                dtOut.write(reinterpret_cast<const char*>(dtPadded.data()), static_cast<std::streamsize>(dtPadded.size()));
+            }
+            const LoadedXnuImage imgRanges = loadXnuKernelIntoGuestRam(
+                tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+            assert(imgRanges.ok && imgRanges.hasApcieNode);
+            assert(imgRanges.apcieRanges.size() == 1U);
+            assert(imgRanges.apcieRanges[0].pciBase == 0x80000000ULL);
+            assert(imgRanges.apcieRanges[0].cpuBase == 0x600000000ULL);
+        }
+
+        fs::remove(dmgPath, ec);
+        fs::remove(fwRootfs, ec);
+        fs::remove(disk04k, ec);
+        std::cout << "Part T RootFS Multi-Name/Subfolder + 4K GPT + UDIF koly DMG Rejection + Strict VFS + apcie Ranges OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK, ScalarFpCompareSelect OK, AppleEmbeddedPcieNvmeDartCow OK, IoMobileFramebufferDisp0 OK, AppleT700XTempSensor OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK, ScalarFpCompareSelect OK, AppleEmbeddedPcieNvmeDartCow OK, IoMobileFramebufferDisp0 OK, AppleT700XTempSensor OK, RootfsDiscoveryAndStorage OK\n";
     return 0;
 }

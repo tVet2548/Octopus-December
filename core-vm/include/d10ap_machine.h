@@ -20,6 +20,7 @@ namespace iosvm {
 
 struct VmBootConfig {
     std::string sandboxRoot;
+    std::string rootfsPath;
     bool verboseBoot = false;
     bool hostWifiSlirp = true;
     bool dummyStubsEnabled = true;
@@ -475,6 +476,7 @@ private:
     uint64_t readDisp0Mmio(size_t regionIdx, uint64_t offset, uint8_t sizeBytes);
     void writeDisp0Mmio(size_t regionIdx, uint64_t offset, uint64_t value, uint8_t sizeBytes);
     void maybeDetectDisp0SurfaceLocked(Disp0RegionState& reg, uint64_t offAligned, uint64_t rawVal, uint8_t sizeBytes);
+    bool resolveHostPathInSandbox(const std::string& relPath, std::string& outHostPath) const;
     uint64_t readTempSensorMmio(size_t regionIdx, uint64_t offset, uint8_t sizeBytes);
     void writeTempSensorMmio(size_t regionIdx, uint64_t offset, uint64_t value, uint8_t sizeBytes);
 

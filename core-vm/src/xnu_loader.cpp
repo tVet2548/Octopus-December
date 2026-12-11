@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -700,63 +701,108 @@ std::vector<DtApcieRangeWindow> parseApcieRangesProp(const DtNode& armIoNode, co
     const size_t n = prop->value.size();
 
     auto isSaneWindow = [](uint64_t cpu, uint64_t sz) {
-        return sz >= 0x1000ULL && sz <= 0x80000000ULL &&
-               cpu >= kD10ApSocMmioBase && cpu < kGuestDramBase;
+        return sz >= 0x1000ULL && sz <= 0x200000000ULL &&
+               cpu >= kD10ApSocMmioBase && cpu < kGuestDramBase &&
+               cpu + sz <= kGuestDramBase;
+    };
+
+    auto mapCpu = [&](uint64_t rawCpu) -> uint64_t {
+        return (rawCpu != 0ULL && rawCpu < kD10ApSocMmioBase)
+            ? translateArmIoAddress(armIoNode, rawCpu)
+            : rawCpu;
+    };
+
+    auto tryStride = [&](size_t stride, auto&& decoder) -> std::vector<DtApcieRangeWindow> {
+        std::vector<DtApcieRangeWindow> cand;
+        if (n == 0U || (n % stride) != 0U) return cand;
+        for (size_t off = 0U; off + stride <= n; off += stride) {
+            uint32_t flags = 0x02000000U;
+            uint64_t pciAddr = 0ULL;
+            uint64_t rawCpu = 0ULL;
+            uint64_t sz = 0ULL;
+            decoder(prop->value.data() + off, flags, pciAddr, rawCpu, sz);
+            if (sz == 0ULL && rawCpu == 0ULL && pciAddr == 0ULL) {
+                continue; // empty padding entry
+            }
+            if ((flags & 0x03000000U) == 0x01000000U) {
+                continue; // PCI I/O space (not MMIO aperture)
+            }
+            const uint64_t cpu = mapCpu(rawCpu);
+            if (isSaneWindow(cpu, sz)) {
+                cand.push_back(DtApcieRangeWindow{flags, pciAddr, cpu, sz});
+            } else if (sz != 0ULL) {
+                // Likely misaligned stride if a non-zero entry fails sanity bounds
+                cand.clear();
+                return cand;
+            }
+        }
+        return cand;
     };
 
     if ((n % 28U) == 0U) {
-        std::vector<DtApcieRangeWindow> cand;
-        bool allValid = true;
-        for (size_t off = 0U; off + 28U <= n; off += 28U) {
-            const uint32_t flags = readLe32(prop->value.data() + off);
-            const uint32_t pciMid = readLe32(prop->value.data() + off + 4U);
-            const uint32_t pciLo = readLe32(prop->value.data() + off + 8U);
-            const uint64_t pciAddr = (static_cast<uint64_t>(pciMid) << 32) | pciLo;
-            const uint64_t rawCpu = readLe64(prop->value.data() + off + 12U);
-            const uint64_t sz = readLe64(prop->value.data() + off + 20U);
-            const uint64_t cpu = (rawCpu < kD10ApSocMmioBase) ? translateArmIoAddress(armIoNode, rawCpu) : rawCpu;
-            if (!isSaneWindow(cpu, sz)) {
-                allValid = false;
-                break;
-            }
-            cand.push_back(DtApcieRangeWindow{flags, pciAddr, cpu, sz});
-        }
-        if (allValid && !cand.empty()) return cand;
-    }
+        // IEEE1275 3-cell PCI + 2-cell CPU + 2-cell size (7 x 4 = 28 bytes)
+        auto cand = tryStride(28U, [](const uint8_t* p, uint32_t& flags, uint64_t& pci, uint64_t& cpu, uint64_t& sz) {
+            flags = readLe32(p);
+            const uint32_t pciMid = readLe32(p + 4U);
+            const uint32_t pciLo = readLe32(p + 8U);
+            pci = (static_cast<uint64_t>(pciMid) << 32) | pciLo;
+            cpu = readLe64(p + 12U);
+            sz = readLe64(p + 20U);
+        });
+        if (!cand.empty()) return cand;
 
-    if ((n % 24U) == 0U) {
-        std::vector<DtApcieRangeWindow> cand;
-        bool allValid = true;
-        for (size_t off = 0U; off + 24U <= n; off += 24U) {
-            const uint64_t pciAddr = readLe64(prop->value.data() + off);
-            const uint64_t rawCpu = readLe64(prop->value.data() + off + 8U);
-            const uint64_t sz = readLe64(prop->value.data() + off + 16U);
-            const uint64_t cpu = (rawCpu < kD10ApSocMmioBase) ? translateArmIoAddress(armIoNode, rawCpu) : rawCpu;
-            if (!isSaneWindow(cpu, sz)) {
-                allValid = false;
-                break;
-            }
-            cand.push_back(DtApcieRangeWindow{0x02000000U, pciAddr, cpu, sz});
-        }
-        if (allValid && !cand.empty()) return cand;
+        // Alternate 28-byte: 3-cell PCI stored low-first in (mid, lo)
+        cand = tryStride(28U, [](const uint8_t* p, uint32_t& flags, uint64_t& pci, uint64_t& cpu, uint64_t& sz) {
+            flags = readLe32(p);
+            pci = readLe64(p + 4U);
+            cpu = readLe64(p + 12U);
+            sz = readLe64(p + 20U);
+        });
+        if (!cand.empty()) return cand;
     }
 
     if ((n % 32U) == 0U) {
-        std::vector<DtApcieRangeWindow> cand;
-        bool allValid = true;
-        for (size_t off = 0U; off + 32U <= n; off += 32U) {
-            const uint32_t flags = readLe32(prop->value.data() + off);
-            const uint64_t pciAddr = readLe64(prop->value.data() + off + 8U);
-            const uint64_t rawCpu = readLe64(prop->value.data() + off + 16U);
-            const uint64_t sz = readLe64(prop->value.data() + off + 24U);
-            const uint64_t cpu = (rawCpu < kD10ApSocMmioBase) ? translateArmIoAddress(armIoNode, rawCpu) : rawCpu;
-            if (!isSaneWindow(cpu, sz)) {
-                allValid = false;
-                break;
-            }
-            cand.push_back(DtApcieRangeWindow{flags, pciAddr, cpu, sz});
-        }
-        if (allValid && !cand.empty()) return cand;
+        auto cand = tryStride(32U, [](const uint8_t* p, uint32_t& flags, uint64_t& pci, uint64_t& cpu, uint64_t& sz) {
+            flags = readLe32(p);
+            pci = readLe64(p + 8U);
+            cpu = readLe64(p + 16U);
+            sz = readLe64(p + 24U);
+        });
+        if (!cand.empty()) return cand;
+    }
+
+    if ((n % 24U) == 0U) {
+        // 3 x 64-bit: (pci64, cpu64, sz64)
+        auto cand = tryStride(24U, [](const uint8_t* p, uint32_t& flags, uint64_t& pci, uint64_t& cpu, uint64_t& sz) {
+            flags = 0x02000000U;
+            pci = readLe64(p);
+            cpu = readLe64(p + 8U);
+            sz = readLe64(p + 16U);
+        });
+        if (!cand.empty()) return cand;
+
+        // 3-cell PCI + 1-cell CPU + 2-cell size (6 x 4 = 24 bytes)
+        cand = tryStride(24U, [](const uint8_t* p, uint32_t& flags, uint64_t& pci, uint64_t& cpu, uint64_t& sz) {
+            flags = readLe32(p);
+            const uint32_t pciMid = readLe32(p + 4U);
+            const uint32_t pciLo = readLe32(p + 8U);
+            pci = (static_cast<uint64_t>(pciMid) << 32) | pciLo;
+            cpu = static_cast<uint64_t>(readLe32(p + 12U));
+            sz = readLe64(p + 16U);
+        });
+        if (!cand.empty()) return cand;
+    }
+
+    if ((n % 36U) == 0U) {
+        auto cand = tryStride(36U, [](const uint8_t* p, uint32_t& flags, uint64_t& pci, uint64_t& cpu, uint64_t& sz) {
+            flags = readLe32(p);
+            const uint32_t pciMid = readLe32(p + 4U);
+            const uint32_t pciLo = readLe32(p + 8U);
+            pci = (static_cast<uint64_t>(pciMid) << 32) | pciLo;
+            cpu = readLe64(p + 12U);
+            sz = readLe64(p + 20U);
+        });
+        if (!cand.empty()) return cand;
     }
 
     return out;
@@ -2008,16 +2054,18 @@ void inspectRootfsFile(const fs::path& rootfsPath,
                        bool& outPresent,
                        bool& outRawReady,
                        std::string& outFormat,
-                       uint64_t& outSize) {
+                       uint64_t& outSize,
+                       uint32_t& outLbaSize) {
     outPresent = false;
     outRawReady = false;
     outFormat = "missing";
     outSize = 0;
+    outLbaSize = 512U;
 
     std::error_code ec;
     if (!fs::is_regular_file(rootfsPath, ec)) return;
     outSize = fs::file_size(rootfsPath, ec);
-    if (ec || outSize < 1024) {
+    if (ec || outSize < 1024ULL) {
         outPresent = true;
         outFormat = "invalid";
         return;
@@ -2030,34 +2078,47 @@ void inspectRootfsFile(const fs::path& rootfsPath,
         return;
     }
 
-    uint8_t head[2048]{};
-    in.read(reinterpret_cast<char*>(head), sizeof(head));
+    std::array<uint8_t, 8192> head{};
+    in.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
+    const size_t headRead = static_cast<size_t>(std::max<std::streamsize>(0, in.gcount()));
 
     uint8_t tail[512]{};
-    if (outSize >= 512) {
+    size_t tailRead = 0U;
+    if (outSize >= 512ULL) {
         in.clear();
-        in.seekg(static_cast<std::streamoff>(outSize - 512), std::ios::beg);
+        in.seekg(static_cast<std::streamoff>(outSize - 512ULL), std::ios::beg);
         in.read(reinterpret_cast<char*>(tail), sizeof(tail));
+        tailRead = static_cast<size_t>(std::max<std::streamsize>(0, in.gcount()));
     }
 
-    if (std::memcmp(tail, "koly", 4) == 0) {
+    if (tailRead >= 4U && std::memcmp(tail, "koly", 4) == 0) {
         outFormat = "udif-koly-dmg";
         outRawReady = false;
         return;
     }
-    if (std::memcmp(head + 512, "EFI PART", 8) == 0) {
+    if (headRead >= 520U && std::memcmp(head.data() + 512U, "EFI PART", 8) == 0) {
         outFormat = "gpt-raw";
         outRawReady = true;
+        outLbaSize = 512U;
         return;
     }
-    if (std::memcmp(head + 1024, "H+", 2) == 0 || std::memcmp(head + 1024, "HX", 2) == 0) {
+    if (headRead >= 4104U && std::memcmp(head.data() + 4096U, "EFI PART", 8) == 0) {
+        outFormat = "gpt-raw";
+        outRawReady = true;
+        outLbaSize = 4096U;
+        return;
+    }
+    if (headRead >= 1026U && (std::memcmp(head.data() + 1024U, "H+", 2) == 0 ||
+                              std::memcmp(head.data() + 1024U, "HX", 2) == 0)) {
         outFormat = "hfsplus-raw";
         outRawReady = true;
+        outLbaSize = 512U;
         return;
     }
-    if (std::memcmp(head + 32, "NXSB", 4) == 0) {
+    if (headRead >= 36U && std::memcmp(head.data() + 32U, "NXSB", 4) == 0) {
         outFormat = "apfs-raw";
         outRawReady = true;
+        outLbaSize = 512U;
         return;
     }
     outFormat = "unknown";
@@ -2119,6 +2180,80 @@ bool seedSetupBypassPlists(const fs::path& sandboxDir) {
 
 } // namespace
 
+RootfsCandidateInfo discoverBestRootfsCandidate(
+    const std::string& sandboxRoot,
+    const std::string& preferredPath) {
+    RootfsCandidateInfo bestInvalid;
+    bestInvalid.format = "missing";
+
+    std::vector<fs::path> candidates;
+    auto pushUniquePath = [&](const fs::path& p) {
+        std::error_code ec;
+        const fs::path canon = fs::weakly_canonical(p, ec);
+        const fs::path norm = ec ? p.lexically_normal() : canon;
+        for (const auto& existing : candidates) {
+            if (existing == norm) return;
+        }
+        candidates.push_back(norm);
+    };
+
+    if (!preferredPath.empty()) {
+        bool hasTraversal = false;
+        const fs::path p(preferredPath);
+        for (const auto& part : p) {
+            if (part == "..") {
+                hasTraversal = true;
+                break;
+            }
+        }
+        if (!hasTraversal) {
+            pushUniquePath(p);
+        }
+    }
+
+    if (!sandboxRoot.empty()) {
+        std::error_code ec;
+        const fs::path rootCanon = fs::weakly_canonical(fs::path(sandboxRoot), ec);
+        const fs::path rootBase = ec ? fs::path(sandboxRoot).lexically_normal() : rootCanon;
+        const std::array<fs::path, 3> dirs = {
+            rootBase,
+            rootBase / "firmware",
+            rootBase / "rootfs"
+        };
+        const std::array<const char*, 3> names = {
+            "ios11_rootfs.img",
+            "rootfs.img",
+            "disk0.img"
+        };
+        for (const auto& d : dirs) {
+            for (const char* name : names) {
+                pushUniquePath(d / name);
+            }
+        }
+    }
+
+    for (const auto& candPath : candidates) {
+        RootfsCandidateInfo info;
+        inspectRootfsFile(
+            candPath,
+            info.present,
+            info.rawReady,
+            info.format,
+            info.sizeBytes,
+            info.lbaSize);
+        if (!info.present) continue;
+        info.path = candPath.string();
+        info.fileName = candPath.filename().string();
+        if (info.rawReady) {
+            return info;
+        }
+        if (!bestInvalid.present) {
+            bestInvalid = std::move(info);
+        }
+    }
+    return bestInvalid;
+}
+
 std::string IosSandboxInspection::toJson() const {
     std::ostringstream js;
     char entryBuf[32];
@@ -2142,6 +2277,7 @@ std::string IosSandboxInspection::toJson() const {
        << "\"deviceTreeCpu0Valid\":" << (deviceTreeCpu0Valid ? "true" : "false") << ","
        << "\"rootfsPresent\":" << (rootfsPresent ? "true" : "false") << ","
        << "\"rootfsRawReady\":" << (rootfsRawReady ? "true" : "false") << ","
+       << "\"rootfsFile\":\"" << jsonEscape(rootfsFile) << "\","
        << "\"rootfsFormat\":\"" << jsonEscape(rootfsFormat) << "\","
        << "\"rootfsBytes\":" << rootfsBytes << ","
        << "\"setupBypassReady\":" << (setupBypassReady ? "true" : "false") << ","
@@ -2428,9 +2564,12 @@ IosSandboxInspection inspectIosSandboxArtifacts(const std::string& sandboxRoot) 
         }
     }
 
-    inspectRootfsFile(root / "ios11_rootfs.img",
-                      res.rootfsPresent, res.rootfsRawReady,
-                      res.rootfsFormat, res.rootfsBytes);
+    const RootfsCandidateInfo rootfsCand = discoverBestRootfsCandidate(sandboxRoot);
+    res.rootfsPresent = rootfsCand.present;
+    res.rootfsRawReady = rootfsCand.rawReady;
+    res.rootfsFile = rootfsCand.fileName;
+    res.rootfsFormat = rootfsCand.format;
+    res.rootfsBytes = rootfsCand.sizeBytes;
 
     std::error_code ec;
     res.setupBypassReady = fs::is_regular_file(
@@ -2446,7 +2585,8 @@ IosSandboxInspection inspectIosSandboxArtifacts(const std::string& sandboxRoot) 
     } else if (!res.kernelRealMacho) {
         res.summaryVi = "Kernel chưa hợp lệ: " + res.kernelDetail;
     } else if (res.rootfsPresent && !res.rootfsRawReady) {
-        res.summaryVi = "Đã có Mach-O kernelcache, nhưng ios11_rootfs.img vẫn là UDIF DMG (" +
+        const std::string rootName = res.rootfsFile.empty() ? "ios11_rootfs.img" : res.rootfsFile;
+        res.summaryVi = "Đã có Mach-O kernelcache, nhưng " + rootName + " vẫn là UDIF DMG (" +
                         res.rootfsFormat + ") chưa xả raw (GPT/HFS+/APFS).";
     } else {
         const uint64_t rootMb = res.rootfsBytes / (1024ULL * 1024ULL);

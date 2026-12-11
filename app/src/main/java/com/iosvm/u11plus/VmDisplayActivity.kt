@@ -298,9 +298,11 @@ class VmDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback, Choreogra
             val s = settingsStore.load()
             binding.btnGtLoadSnapshot.isEnabled = false
             lifecycleScope.launch(Dispatchers.IO) {
+                val rootfsFilePath = SandboxArchiveImporter.findRootfsFile(sandboxRoot)?.absolutePath.orEmpty()
                 val res = NativeVmBridge.nativeLoadSnapshot(
                     snapshotPath = snapFile.absolutePath,
                     sandboxRoot = sandboxRoot.absolutePath,
+                    rootfsPath = rootfsFilePath,
                     verboseBoot = s.verboseBoot,
                     hostWifiSlirp = s.hostWifiSlirp,
                     dummyStubs = s.dummyStubsEnabled,

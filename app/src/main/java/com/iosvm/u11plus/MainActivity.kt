@@ -181,6 +181,7 @@ class MainActivity : AppCompatActivity() {
             val dtFmt = obj.optString("deviceTreeFormat")
             val rootfsPresent = obj.optBoolean("rootfsPresent")
             val rootfsRaw = obj.optBoolean("rootfsRawReady")
+            val rootfsFile = obj.optString("rootfsFile").ifBlank { "ios11_rootfs.img" }
             val rootfsFmt = obj.optString("rootfsFormat")
             val rootfsMiB = obj.optLong("rootfsBytes") / (1024L * 1024L)
             val setupBypass = obj.optBoolean("setupBypassReady")
@@ -197,9 +198,9 @@ class MainActivity : AppCompatActivity() {
                 )
                 appendLine(
                     when {
-                        !rootfsPresent -> "• RootFS: Chưa có ios11_rootfs.img"
-                        rootfsRaw -> "• RootFS: $rootfsFmt ($rootfsMiB MiB)"
-                        else -> "• RootFS: $rootfsFmt ($rootfsMiB MiB — cần xả DMG sang GPT/HFS+/APFS)"
+                        !rootfsPresent -> "• RootFS: Chưa có ios11_rootfs.img / rootfs.img / disk0.img"
+                        rootfsRaw -> "• RootFS ($rootfsFile): $rootfsFmt ($rootfsMiB MiB)"
+                        else -> "• RootFS ($rootfsFile): $rootfsFmt ($rootfsMiB MiB — cần xả DMG sang GPT/HFS+/APFS)"
                     }
                 )
                 append(
@@ -330,8 +331,10 @@ class MainActivity : AppCompatActivity() {
             binding.tvSelfTestReport.text = "Đang nạp ARM64 Mach-O XNU kernelcache thật (1.5GB mmap, AIC, UART0, libslirp)..."
 
             lifecycleScope.launch(Dispatchers.Default) {
+                val rootfsFilePath = SandboxArchiveImporter.findRootfsFile(sandboxRoot)?.absolutePath.orEmpty()
                 val started = NativeVmBridge.nativeStartD10ApVm(
                     sandboxRoot = sandboxRoot.absolutePath,
+                    rootfsPath = rootfsFilePath,
                     verboseBoot = s.verboseBoot,
                     hostWifiSlirp = s.hostWifiSlirp,
                     dummyStubs = s.dummyStubsEnabled,
@@ -434,9 +437,11 @@ class MainActivity : AppCompatActivity() {
             binding.btnLoadSnapshot.isEnabled = false
             binding.tvSelfTestReport.text = "Đang khôi phục tức thì snapshot.vm vào iOS 11..."
             lifecycleScope.launch(Dispatchers.IO) {
+                val rootfsFilePath = SandboxArchiveImporter.findRootfsFile(sandboxRoot)?.absolutePath.orEmpty()
                 val res = NativeVmBridge.nativeLoadSnapshot(
                     snapshotPath = snapFile.absolutePath,
                     sandboxRoot = sandboxRoot.absolutePath,
+                    rootfsPath = rootfsFilePath,
                     verboseBoot = s.verboseBoot,
                     hostWifiSlirp = s.hostWifiSlirp,
                     dummyStubs = s.dummyStubsEnabled,

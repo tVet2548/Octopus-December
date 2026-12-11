@@ -175,6 +175,7 @@ struct IosSandboxInspection {
 
     bool rootfsPresent = false;
     bool rootfsRawReady = false;
+    std::string rootfsFile;
     std::string rootfsFormat; // "gpt-raw", "hfsplus-raw", "apfs-raw", "udif-koly-dmg", "unknown", "missing"
     uint64_t rootfsBytes = 0;
 
@@ -185,6 +186,22 @@ struct IosSandboxInspection {
 
     std::string toJson() const;
 };
+
+struct RootfsCandidateInfo {
+    bool present = false;
+    bool rawReady = false;
+    std::string path;
+    std::string fileName;
+    std::string format; // "gpt-raw", "hfsplus-raw", "apfs-raw", "udif-koly-dmg", "unknown", "invalid", "unreadable", "missing"
+    uint64_t sizeBytes = 0;
+    uint32_t lbaSize = 512U;
+};
+
+/// Discovers and validates the best raw RootFS image (ios11_rootfs.img / rootfs.img / disk0.img)
+/// in `sandboxRoot`, `sandboxRoot/firmware/`, `sandboxRoot/rootfs/`, or an explicit preferred path.
+RootfsCandidateInfo discoverBestRootfsCandidate(
+    const std::string& sandboxRoot,
+    const std::string& preferredPath = "");
 
 /// Unwraps ASN.1 DER IMG4/IM4P container if present.
 /// Sets outEncrypted=true if a KBAG / encrypted keybag header is detected alongside non-MachO ciphertext.

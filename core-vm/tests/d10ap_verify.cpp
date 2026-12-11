@@ -1359,7 +1359,245 @@ int main() {
         std::cout << "Part F ARMv8 Crypto KAT (AES-128 FIPS-197 Enc/Dec, SHA-1, Multi-Block SHA-256, LD3R/LD4R, ID_AA64ISAR0_EL1) OK\n";
     }
 
+    // Part G: Apple Interrupt Controller (AIC) Regression Test for Null BLR X8 on early MSR DAIFClr, #3
+    //         1) Verify AIC boots with all 256 IRQs masked (irqMask = 0xFFFFFFFF) & targetCpu = 1
+    //         2) Fire touch (IRQ 40) + volume key (IRQ 24) + AIC_SW_SET while masked -> MSR DAIFClr, #3 must NOT enter IRQ vector
+    //         3) Unmask IRQ 40 via AIC_MASK_CLR, wait in WFI -> fire touch -> IRQ vector pops 0x10028, re-masks IRQ 40, ERETs -> prints "IC"
+    {
+        auto emitMov64 = [](std::vector<uint32_t>& out, uint32_t rd, uint64_t val) {
+            out.push_back(0xD2800000U | ((val & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2A00000U | (((val >> 16) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2C00000U | (((val >> 32) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2E00000U | (((val >> 48) & 0xFFFFU) << 5) | rd);
+        };
+        auto emitB = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x14000000U | (static_cast<uint32_t>(disp) & 0x03FFFFFFU);
+        };
+        auto emitBCond = [](size_t fromIdx, size_t toIdx, uint32_t cond) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x54000000U | ((static_cast<uint32_t>(disp) & 0x7FFFFU) << 5) | (cond & 0xFU);
+        };
+        auto emitLdrW = [](uint32_t rt, uint32_t rn, uint32_t byteOff) {
+            return 0xB9400000U | (((byteOff / 4U) & 0xFFFU) << 10) | (rn << 5) | rt;
+        };
+        auto emitStrW = [](uint32_t rt, uint32_t rn, uint32_t byteOff) {
+            return 0xB9000000U | (((byteOff / 4U) & 0xFFFU) << 10) | (rn << 5) | rt;
+        };
+        auto emitPrint2 = [&](std::vector<uint32_t>& out, char c0, char c1) {
+            out.push_back(0xD280000AU | (static_cast<uint32_t>(c0) << 5)); // MOVZ X10, #c0
+            out.push_back(emitStrW(10U, 19U, 0U));
+            out.push_back(0xD280000AU | (static_cast<uint32_t>(c1) << 5)); // MOVZ X10, #c1
+            out.push_back(emitStrW(10U, 19U, 0U));
+            out.push_back(0xD280014AU); // MOVZ X10, #'\n'
+            out.push_back(emitStrW(10U, 19U, 0U));
+        };
+
+        std::vector<uint32_t> code;
+        std::vector<size_t> failSites;
+
+        // 1) Install VBAR_EL1 = 0x805008800 (2 KiB aligned, right after main code)
+        emitMov64(code, 0U, 0x805008800ULL);
+        code.push_back(0xD518C000U); // MSR VBAR_EL1, X0
+        code.push_back(0xD5033FDFU); // ISB
+
+        emitMov64(code, 19U, 0x20A0C0020ULL); // UART0 TX
+        code.push_back(0xD2800014U);          // MOV X20, #0 (IRQ handled flag)
+        code.push_back(0xD2800015U);          // MOV X21, #0 (0 = masked phase, 1 = IRQ expected)
+        emitMov64(code, 22U, 0x20E000000ULL); // AIC base
+        emitMov64(code, 23U, 0x20E004000ULL); // AIC pending/mask bank
+        emitMov64(code, 24U, 0x20E003000ULL); // AIC targetCpu bank
+
+        // Check AIC reset mask == 0xFFFFFFFF for banks 0 & 1, and targetCpu[40] == 1
+        code.push_back(0x12800001U);          // MOVN W1, #0 (0xFFFFFFFF)
+        code.push_back(emitLdrW(0U, 23U, 0x100U)); // AIC_MASK_SET[0]
+        code.push_back(0x6B01001FU);          // CMP W0, W1
+        failSites.push_back(code.size());
+        code.push_back(0U);
+        code.push_back(emitLdrW(0U, 23U, 0x104U)); // AIC_MASK_SET[1]
+        code.push_back(0x6B01001FU);          // CMP W0, W1
+        failSites.push_back(code.size());
+        code.push_back(0U);
+        code.push_back(emitLdrW(0U, 24U, 40U * 4U)); // AIC_TARGET_CPU[40]
+        code.push_back(0x7100041FU);          // CMP W0, #1
+        failSites.push_back(code.size());
+        code.push_back(0U);
+
+        // Emit "M0\n" so host fires touch + key while all IRQs are masked, wait ~250ms (6,000,000 ticks @ 24MHz)
+        emitPrint2(code, 'M', '0');
+        code.push_back(0xD53BE022U);          // MRS X2, CNTPCT_EL0 (start)
+        emitMov64(code, 3U, 6000000ULL);      // 250ms @ 24MHz
+        const size_t waitLoopIdx = code.size();
+        code.push_back(0xD53BE024U);          // MRS X4, CNTPCT_EL0
+        code.push_back(0xCB020084U);          // SUB X4, X4, X2
+        code.push_back(0xEB03009FU);          // CMP X4, X3
+        code.push_back(emitBCond(code.size(), waitLoopIdx, 3U)); // B.CC waitLoopIdx
+
+        // Force SW_SET bit for IRQ 40 while STILL masked (must stay suppressed)
+        code.push_back(0xD2802005U);          // MOVZ X5, #0x100 (bit 8 = IRQ 40)
+        code.push_back(emitStrW(5U, 23U, 0x004U)); // AIC_SW_SET[1] = 0x100
+
+        // Unmask DAIF I+F just like XNU does at 0xfffffff00712afec (MSR DAIFClr, #3)
+        code.push_back(0xD50343FFU);          // MSR DAIFClr, #3
+
+        // Run >256 iterations (well past runCpuLoop's 64-insn IRQ poll) while IRQ 40 is masked
+        code.push_back(0xD2802006U);          // MOV X6, #256
+        const size_t pollWaitIdx = code.size();
+        code.push_back(0xF10004C6U);          // SUBS X6, X6, #1
+        code.push_back(emitBCond(code.size(), pollWaitIdx, 1U)); // B.NE pollWaitIdx
+
+        // Verify ISR_EL1 bit 7 is 0 and X20 == 0
+        code.push_back(0xD538C100U);          // MRS X0, ISR_EL1
+        code.push_back(0xD2801001U);          // MOV X1, #0x80
+        code.push_back(0xEA01001FU);          // TST X0, X1
+        failSites.push_back(code.size());
+        code.push_back(0U);
+        code.push_back(0xEB1F029FU);          // CMP X20, XZR
+        failSites.push_back(code.size());
+        code.push_back(0U);
+
+        // Clear the synthetic SW_SET bit before unmasking so only host touch IRQ 40 triggers
+        code.push_back(emitStrW(5U, 23U, 0x084U)); // AIC_SW_CLR[1] = 0x100
+
+        // Now unmask IRQ 40 via AIC_MASK_CLR[1] and verify readback == 0xFFFFFEFF
+        code.push_back(0xD2800035U);          // MOV X21, #1 (IRQ expected)
+        code.push_back(emitStrW(5U, 23U, 0x184U)); // AIC_MASK_CLR[1] = 0x100
+        code.push_back(emitLdrW(0U, 23U, 0x104U)); // AIC_MASK_SET[1]
+        emitMov64(code, 1U, 0xFFFFFEFFULL);
+        code.push_back(0x6B01001FU);          // CMP W0, W1
+        failSites.push_back(code.size());
+        code.push_back(0U);
+
+        // Print "U1\n" and enter WFI waiting for host touch IRQ 40
+        emitPrint2(code, 'U', '1');
+        const size_t waitIrqIdx = code.size();
+        code.push_back(0xD503207FU);          // WFI
+        code.push_back(0xD2995FC1U);          // MOVZ X1, #0xCAFE
+        code.push_back(0xEB01029FU);          // CMP X20, X1
+        code.push_back(emitBCond(code.size(), waitIrqIdx, 1U)); // B.NE waitIrqIdx
+
+        // Verify IRQ handler re-masked IRQ 40 cleanly
+        code.push_back(emitLdrW(0U, 23U, 0x104U)); // AIC_MASK_SET[1]
+        code.push_back(0x12800001U);          // MOVN W1, #0 (0xFFFFFFFF)
+        code.push_back(0x6B01001FU);          // CMP W0, W1
+        failSites.push_back(code.size());
+        code.push_back(0U);
+
+        emitPrint2(code, 'I', 'C');
+        const size_t doneWfiIdx = code.size();
+        code.push_back(0xD503207FU);          // WFI
+        code.push_back(emitB(code.size(), doneWfiIdx));
+
+        // Pad to VBAR_EL1 at byte offset 0x800 (word index 512)
+        assert(code.size() <= 512U);
+        while (code.size() < 512U) code.push_back(0xD503201FU); // NOP
+
+        // Vector table spans 0x800..0xFFF (word indices 512..1023)
+        // Handlers start at word index 768 (VBAR + 0x400)
+        constexpr size_t kVbarBaseIdx = 512U;
+        constexpr size_t kIrqHandlerIdx = 768U;
+        for (size_t i = 0; i < 256U; ++i) code.push_back(0xD503201FU); // reserve 512..767
+
+        const size_t irqHandlerStart = code.size();
+        assert(irqHandlerStart == kIrqHandlerIdx);
+        // Fail if IRQ entered while X21 == 0
+        code.push_back(0xEB1F02BFU);          // CMP X21, XZR
+        failSites.push_back(code.size());     // patched below as B.EQ fail
+        code.push_back(0U);
+        const size_t irqExpectedCheckIdx = failSites.back();
+        failSites.pop_back();                 // use B.EQ (cond=0) instead of B.NE
+
+        // Pop AIC_IACK (0x20E002004): expect (1 << 16) | 40 = 0x10028, second read == 0
+        code.push_back(emitLdrW(0U, 22U, 0x2004U));
+        emitMov64(code, 1U, 0x00010028ULL);
+        code.push_back(0x6B01001FU);          // CMP W0, W1
+        failSites.push_back(code.size());
+        code.push_back(0U);
+        code.push_back(emitLdrW(0U, 22U, 0x2004U));
+        code.push_back(0x6B1F001FU);          // CMP W0, WZR
+        failSites.push_back(code.size());
+        code.push_back(0U);
+
+        // Re-mask IRQ 40 via AIC_MASK_SET[1]
+        code.push_back(0xD2802005U);          // MOVZ X5, #0x100
+        code.push_back(emitStrW(5U, 23U, 0x104U)); // AIC_MASK_SET[1] = 0x100
+        code.push_back(0xD2995FD4U);          // MOVZ X20, #0xCAFE
+        code.push_back(0xD69F03E0U);          // ERET
+
+        const size_t failIdx = code.size();
+        code[irqExpectedCheckIdx] = emitBCond(irqExpectedCheckIdx, failIdx, 0U); // B.EQ fail
+        for (size_t site : failSites) {
+            code[site] = emitBCond(site, failIdx, 1U); // B.NE fail
+        }
+        code.push_back(0xD28008CAU);          // MOVZ X10, #'F'
+        code.push_back(emitStrW(10U, 19U, 0U));
+        code.push_back(0xD280014AU);          // MOVZ X10, #'\n'
+        code.push_back(emitStrW(10U, 19U, 0U));
+        const size_t failWaitIdx = code.size();
+        code.push_back(0xD503207FU);          // WFI
+        code.push_back(emitB(code.size(), failWaitIdx));
+
+        // Patch VBAR slots (0x000..0x380 in steps of 0x80 = 32 words)
+        for (size_t offWords = 0; offWords < 256U; offWords += 32U) {
+            const size_t slotIdx = kVbarBaseIdx + offWords;
+            const bool isIrqSlot = (offWords == (0x080U / 4U)) || (offWords == (0x280U / 4U));
+            code[slotIdx] = emitB(slotIdx, isIrqSlot ? irqHandlerStart : failIdx);
+        }
+
+        const auto aicMachO = buildMiniArm64MachO(code);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(aicMachO.data()), static_cast<std::streamsize>(aicMachO.size()));
+        }
+        assert(vm.start(cfg));
+
+        const std::vector<MappedTouchPoint> testTouch{
+            MappedTouchPoint{0, 375.0f, 667.0f, 0.5f, true, false}
+        };
+        bool sawM0 = false;
+        bool sentMaskedEvents = false;
+        bool sentUnmaskedTouch = false;
+        bool sawIc = false;
+        for (int i = 0; i < 160; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] F")) {
+                    std::cerr << "ARM64 Part G AIC regression hit FAIL branch: " << l << "\n";
+                    return 1;
+                }
+                if (!sentMaskedEvents && endsWith(l, "] M0")) {
+                    sawM0 = true;
+                    sentMaskedEvents = true;
+                    vm.dispatchGuestTouches(testTouch);
+                    vm.sendVirtualKey("VOLUME_UP");
+                }
+                if (!sentUnmaskedTouch && endsWith(l, "] U1")) {
+                    sentUnmaskedTouch = true;
+                    vm.dispatchGuestTouches(testTouch);
+                }
+                if (endsWith(l, "] IC")) {
+                    sawIc = true;
+                    break;
+                }
+            }
+            if (sawIc) break;
+        }
+        if (!sawIc) {
+            const auto stErr = vm.status();
+            std::cerr << "Part G sawM0=" << sawM0
+                      << " sentUnmaskedTouch=" << sentUnmaskedTouch
+                      << " sawIc=false insns=" << stErr.instructionsExecuted
+                      << " pc=0x" << std::hex << stErr.guestPc << std::dec
+                      << " halt=" << stErr.haltReason << "\n";
+        }
+        assert(sawM0 && sentUnmaskedTouch && sawIc);
+        vm.stop();
+        std::cout << "Part G AIC Regression (Masked Reset 0xFFFFFFFF, Pre-Driver Touch/Key Suppression on DAIFClr #3, AIC_MASK_CLR/SET, AIC_IACK IRQ40) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK\n";
     return 0;
 }

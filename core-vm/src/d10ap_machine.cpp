@@ -963,6 +963,7 @@ SnapshotResult D10ApMachine::loadSnapshot(const std::string& snapshotPath, const
         vcpu0Snapshot_.vbarEl1 = hdr.cpuVbar;
         std::memcpy(aic_.irqPending.data(), hdr.aicPending, sizeof(hdr.aicPending));
         std::memcpy(aic_.irqMask.data(), hdr.aicMask, sizeof(hdr.aicMask));
+        aic_.targetCpu.fill(1U);
         aicHasPending_.store(recomputeAicPendingLocked(), std::memory_order_release);
     }
 
@@ -1621,6 +1622,19 @@ uint64_t D10ApMachine::readPhysicalAtPa(uint64_t paddr, uint8_t sizeBytes, const
         if (off == 0x0004) return 256ULL;
         if (off == 0x0010 || off == 0x2000) return cpu ? cpu->cpuId : 0ULL;
         if (off == 0x2004) return popAicIrq();
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (off >= 0x3000 && off < 0x3400) {
+            return aic_.targetCpu[static_cast<size_t>((off - 0x3000) / 4)];
+        }
+        if ((off >= 0x4000 && off < 0x4020) || (off >= 0x4080 && off < 0x40A0) ||
+            (off >= 0x4200 && off < 0x4220)) {
+            const size_t w = static_cast<size_t>((off & 0x1FULL) / 4);
+            return aic_.irqPending[w];
+        }
+        if ((off >= 0x4100 && off < 0x4120) || (off >= 0x4180 && off < 0x41A0)) {
+            const size_t w = static_cast<size_t>((off & 0x1FULL) / 4);
+            return aic_.irqMask[w];
+        }
         return 0;
     }
 
@@ -1695,7 +1709,10 @@ void D10ApMachine::writePhysicalAtPa(uint64_t paddr, uint64_t value, uint8_t siz
     if (paddr >= kD10ApAicBase && paddr < kD10ApAicBase + kD10ApAicSize) {
         const uint64_t off = paddr - kD10ApAicBase;
         std::lock_guard<std::mutex> lock(stateMutex_);
-        if (off >= 0x4100 && off < 0x4120) {
+        if (off >= 0x3000 && off < 0x3400) {
+            const size_t idx = static_cast<size_t>((off - 0x3000) / 4);
+            aic_.targetCpu[idx] = static_cast<uint32_t>(value);
+        } else if (off >= 0x4100 && off < 0x4120) {
             const size_t w = static_cast<size_t>((off - 0x4100) / 4);
             aic_.irqMask[w] |= static_cast<uint32_t>(value);
         } else if (off >= 0x4180 && off < 0x41A0) {
@@ -2418,7 +2435,17 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
             case encodeSysReg(3, 0, 10, 2, 0): val = cpu.mairEl1; break;           // MAIR_EL1
             case encodeSysReg(3, 0, 10, 3, 0): val = cpu.amairEl1; break;          // AMAIR_EL1
             case encodeSysReg(3, 0, 12, 0, 0): val = cpu.vbarEl1; break;           // VBAR_EL1
-            case encodeSysReg(3, 0, 12, 1, 0): val = hasPendingAicIrq() ? (1ULL << 7) : 0ULL; break; // ISR_EL1
+            case encodeSysReg(3, 0, 12, 1, 0): { // ISR_EL1
+                uint64_t isr = hasPendingAicIrq() ? (1ULL << 7) : 0ULL;
+                const bool physArmed = (cpu.cntpCtlEl0 & 3ULL) == 1ULL;
+                const bool virtArmed = (cpu.cntvCtlEl0 & 3ULL) == 1ULL;
+                if ((physArmed && nowTicks >= cpu.cntpCvalEl0) ||
+                    (virtArmed && nowTicks >= cpu.cntvCvalEl0)) {
+                    isr |= (1ULL << 6);
+                }
+                val = isr;
+                break;
+            }
             case encodeSysReg(3, 0, 13, 0, 1): val = cpu.contextidrEl1; break;     // CONTEXTIDR_EL1
             case encodeSysReg(3, 0, 13, 0, 4): val = cpu.tpidrEl1; break;          // TPIDR_EL1
             case encodeSysReg(3, 0, 14, 1, 0): val = cpu.cntkctlEl1; break;        // CNTKCTL_EL1

@@ -177,6 +177,12 @@ private:
     struct AicState {
         std::array<uint32_t, 8> irqPending{};
         std::array<uint32_t, 8> irqMask{};
+        std::array<uint32_t, 256> targetCpu{};
+
+        AicState() {
+            irqMask.fill(0xFFFFFFFFU);
+            targetCpu.fill(1U);
+        }
     };
 
     struct NvmeMmioRegs {

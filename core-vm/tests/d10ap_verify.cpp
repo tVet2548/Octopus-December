@@ -3249,7 +3249,78 @@ int main() {
         assert(imgO2.pmgrPerfDomainsCount == 3U);
         assert(imgO2.pmgrVoltageStatesPatched == 0U);
 
-        std::cout << "Part O ApplePMGR (/arm-io/pmgr voltage-states* CPU/non-CPU perfStateCount patch + preservation) OK\n";
+        // Scenario O3: D10AP layout where perf-domains uses pd[0]=vsId (0 -> voltage-states0!),
+        // pd[2]=domType (1=CPU), pd[3]=domainID (2), with "function-mcc_ctrl" + "mcx-fast-cpu-frequency"=1800.
+        std::vector<uint8_t> perfDomainsD10(2U * 28U, 0U);
+        perfDomainsD10[0U * 28U + 0U] = 0U; // vsId = 0 -> voltage-states0!
+        perfDomainsD10[0U * 28U + 2U] = 1U; // CPU domainType
+        perfDomainsD10[0U * 28U + 3U] = 2U; // logical domainID = 2
+        perfDomainsD10[1U * 28U + 0U] = 1U; // vsId = 1 -> voltage-states1
+        perfDomainsD10[1U * 28U + 2U] = 0U; // non-CPU
+        perfDomainsD10[1U * 28U + 3U] = 3U; // logical domainID = 3
+
+        std::vector<uint8_t> pmgrDevicesD10(2U * 48U, 0U);
+        pmgrDevicesD10[0U * 48U + 0U] = 1U; // minPerfState = 1
+        pmgrDevicesD10[0U * 48U + 2U] = 2U; // logical domainID = 2
+        pmgrDevicesD10[0U * 48U + 3U] = 10U;
+        pmgrDevicesD10[1U * 48U + 0U] = 2U; // minPerfState = 2
+        pmgrDevicesD10[1U * 48U + 2U] = 3U; // logical domainID = 3
+        pmgrDevicesD10[1U * 48U + 3U] = 11U;
+
+        DtNode rootO3 = rootO1;
+        rootO3.children[1].children[0].props = {
+            {"name", makeBytes("pmgr")},
+            {"compatible", makeBytes("pmgr,t8010")},
+            {"#bridges", makeU32(2U)},
+            {"optional-bridge-mask", makeU32(0x3U)},
+            {"function-mcc_ctrl", makeU32(1U)},
+            {"mcx-fast-cpu-frequency", makeU32(1800U)},
+            {"perf-domains", perfDomainsD10},
+            {"devices", pmgrDevicesD10},
+            {"voltage-states0", std::vector<uint8_t>(6U * 8U, 0U)},
+        };
+        std::vector<uint8_t> dtBlobO3;
+        serializeDt(rootO3, dtBlobO3);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobO3.data()), static_cast<std::streamsize>(dtBlobO3.size()));
+        }
+        const LoadedXnuImage imgO3 = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgO3.ok);
+        assert(imgO3.pmgrPerfDomainsCount == 2U);
+        assert(imgO3.pmgrVoltageStatesPatched == 2U);
+        assert(imgO3.pmgrMcxFastCpuFreqMhz == 1800U);
+        assert(imgO3.pmgrMcxFastStateFound);
+
+        // Scenario O4: Pre-populated voltage-states0 with valid states [600, 1200] that lacks mcx-fast-cpu-frequency=1800
+        // -> must patch voltage-states0 to include exact 1800 MHz while preserving existing states.
+        DtNode rootO4 = rootO3;
+        std::vector<uint8_t> customVs0(2U * 8U, 0U);
+        const uint32_t f600w = 0x03E80000U / 600U;
+        const uint32_t f1200w = 0x03E80000U / 1200U;
+        const uint32_t v600 = 620U;
+        const uint32_t v1200 = 800U;
+        std::memcpy(customVs0.data() + 0U, &f600w, 4U);
+        std::memcpy(customVs0.data() + 4U, &v600, 4U);
+        std::memcpy(customVs0.data() + 8U, &f1200w, 4U);
+        std::memcpy(customVs0.data() + 12U, &v1200, 4U);
+        rootO4.children[1].children[0].props.back().val = customVs0;
+        rootO4.children[1].children[0].props.push_back({"voltage-states1", makeIndexedTable(3U)});
+        std::vector<uint8_t> dtBlobO4;
+        serializeDt(rootO4, dtBlobO4);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobO4.data()), static_cast<std::streamsize>(dtBlobO4.size()));
+        }
+        const LoadedXnuImage imgO4 = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgO4.ok);
+        assert(imgO4.pmgrVoltageStatesPatched == 1U);
+        assert(imgO4.pmgrMcxFastCpuFreqMhz == 1800U);
+        assert(imgO4.pmgrMcxFastStateFound);
+
+        std::cout << "Part O ApplePMGR (/arm-io/pmgr voltage-states0..8 CPU/non-CPU perfStateCount + mcx-fast-cpu-frequency match) OK\n";
     }
 
     fs::remove_all(tempRoot, ec);

@@ -288,6 +288,8 @@ struct DeviceTreeSummary {
     uint32_t pmgrPerfDomainsCount = 0;
     uint32_t pmgrVoltageStatesPatched = 0;
     std::string pmgrVoltageStatesDiag;
+    uint32_t pmgrMcxFastCpuFreqMhz = 0;
+    bool pmgrMcxFastStateFound = false;
     bool hasAicNode = false;
     uint64_t aicRegPhys = 0;
     uint64_t aicRegSize = 0;
@@ -719,14 +721,20 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
             out.pmgrOptionalBridgeMaskAfter = maskBefore;
         }
 
-        // ApplePMGR::initDriver() (ApplePMGR.cpp:860..1251):
-        //   - "perf-domains" has 28-byte (0x1c) entries: [0]=domainID (1..8), [2]=domainType (1=CPU, else non-CPU).
-        //   - "devices" has 48-byte (0x30) entries: [0]=minPerfState, [2]=perfDomainID (1..8 or 0xFF reserved), [3]=deviceID.
-        //   - "voltage-states<domainID>" has 8-byte (word0, word1) entries:
-        //       * domainType == 1 (CPU): perfStateCount = leading count with word0 != 0 (< 16), freqMHz = 0x03e80000 / word0.
+        // ApplePMGR::initDriver() & AppleT8010PMGR::initDriver():
+        //   - "perf-domains" has 28-byte (0x1c) entries:
+        //       [0] = voltage-states index (`vsId`, CAN be 0 -> "voltage-states0"!)
+        //       [2] = domainType (1 = CPU DVFM, != 1 = non-CPU)
+        //       [3] = domainID (1..8; fallback to [0] if [3] == 0 in legacy synthetic DTs)
+        //   - "devices" has 48-byte (0x30) entries: [0]=minPerfState, [2]=perfDomainID, [3]=deviceID.
+        //   - "voltage-states<vsId>" has 8-byte (word0, word1) entries:
+        //       * domainType == 1 (CPU): perfStateCount = leading count with word0 != 0 (< 16),
+        //         freqMHz = 0x03e80000 / word0.
         //       * domainType != 1 (non-CPU): perfStateCount = lastEntry.word0 + 1, and each k < perfStateCount
         //         requires some entry with word0 >= k.
-        //   - Line 1251 REQUIRE: device->minPerfState < perfDomain->perfStateCount.
+        //   - AppleT8010PMGR::initDriver() (AppleT8010PMGR.cpp:134):
+        //     if "function-mcc_ctrl" is present, reads "mcx-fast-cpu-frequency" (MHz) and calls
+        //     frequencyMHzToPerfState(domainID = 2, freqMHz), REQUIRING an exact match != kPerfStateNone (0xFF).
         uint32_t maxMinPerfStateByDomain[256]{};
         bool hasDeviceForDomain[256]{};
         if (const DtProperty* pDevices = findDtProp(node, "devices")) {
@@ -745,18 +753,50 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
             }
         }
 
+        auto encodeCpuFreqWord = [](uint32_t targetMhz, uint32_t& outActualMhz) -> uint32_t {
+            if (targetMhz == 0U) targetMhz = 600U;
+            uint32_t w = 0x03E80000U / targetMhz;
+            if (w == 0U) w = 1U;
+            if (0x03E80000U / w == targetMhz) {
+                outActualMhz = targetMhz;
+                return w;
+            }
+            if (0x03E80000U / (w + 1U) == targetMhz) {
+                outActualMhz = targetMhz;
+                return w + 1U;
+            }
+            if (w > 1U && 0x03E80000U / (w - 1U) == targetMhz) {
+                outActualMhz = targetMhz;
+                return w - 1U;
+            }
+            outActualMhz = 0x03E80000U / w;
+            return w;
+        };
+
+        const bool hasMccCtrl = (findDtProp(node, "function-mcc_ctrl") != nullptr);
+        const DtProperty* pMcxFastProp = findDtProp(node, "mcx-fast-cpu-frequency");
+        const bool hasMcxFastProp = (pMcxFastProp != nullptr && pMcxFastProp->value.size() >= 4U);
+        uint32_t mcxFastTargetMhz = hasMcxFastProp ? static_cast<uint32_t>(readDtUint(*pMcxFastProp)) : 0U;
+        uint32_t mcxFastExactMhz = mcxFastTargetMhz;
+        uint32_t mcxFastExactWord = 0U;
+        if (mcxFastTargetMhz > 0U) {
+            mcxFastExactWord = encodeCpuFreqWord(mcxFastTargetMhz, mcxFastExactMhz);
+        }
+
         if (const DtProperty* pPerfDomains = findDtProp(node, "perf-domains")) {
             const size_t pdCount = pPerfDomains->value.size() / 28U;
             out.pmgrPerfDomainsCount = static_cast<uint32_t>(pdCount);
             std::ostringstream vsDiag;
             for (size_t pi = 0U; pi < pdCount; ++pi) {
                 const uint8_t* pd = pPerfDomains->value.data() + pi * 28U;
-                const uint8_t domId = pd[0];
+                const uint8_t vsId = pd[0];
                 const uint8_t domType = pd[2];
+                const uint8_t rawDomId = pd[3];
+                const uint8_t domId = (rawDomId >= 1U && rawDomId <= 8U) ? rawDomId : vsId;
                 if (domId < 1U || domId > 8U) {
                     continue;
                 }
-                const std::string vsKey = "voltage-states" + std::to_string(static_cast<uint32_t>(domId));
+                const std::string vsKey = "voltage-states" + std::to_string(static_cast<uint32_t>(vsId));
                 DtProperty* pVs = findDtPropMut(node, vsKey.c_str());
 
                 const uint32_t minReqStates = hasDeviceForDomain[domId]
@@ -793,28 +833,126 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
                 };
 
                 const uint32_t curStates = computeCurPerfStateCount(pVs);
+                const bool needMcxMatch = (domId == 2U && domType == 1U && (hasMcxFastProp || hasMccCtrl));
+                bool hasExactMcxInCur = false;
+                bool hasOver756Mhz = false;
+                uint32_t maxCurFreqMhz = 0U;
+                if (domType == 1U && pVs && curStates > 0U) {
+                    for (uint32_t k = 0U; k < curStates; ++k) {
+                        const uint32_t w0 = readLe32(pVs->value.data() + static_cast<size_t>(k) * 8U);
+                        const uint32_t mhz = (w0 != 0U) ? (0x03E80000U / w0) : 0U;
+                        if (mhz > maxCurFreqMhz) maxCurFreqMhz = mhz;
+                        if (mhz > 756U) hasOver756Mhz = true;
+                        if (mcxFastExactMhz > 0U && mhz == mcxFastExactMhz) {
+                            hasExactMcxInCur = true;
+                        }
+                    }
+                }
+
+                const bool mcxMismatch = needMcxMatch &&
+                    ((mcxFastTargetMhz == 0U) || !hasExactMcxInCur || !hasOver756Mhz);
+
                 const bool needsPatch =
                     (pVs == nullptr) ||
                     (existingSlots == 0U) ||
                     (pVs->value.size() % 8U != 0U) ||
-                    (curStates < minReqStates);
+                    (curStates < minReqStates) ||
+                    mcxMismatch;
 
                 if (prepareForBoot && needsPatch) {
+                    if (needMcxMatch && mcxFastTargetMhz == 0U) {
+                        const uint32_t chosenMhz = (maxCurFreqMhz > 756U) ? maxCurFreqMhz : 2340U;
+                        mcxFastExactWord = encodeCpuFreqWord(chosenMhz, mcxFastExactMhz);
+                        setDtPropValue(node, "mcx-fast-cpu-frequency", encodeDtUintSized(mcxFastExactMhz, 4U));
+                        mcxFastTargetMhz = mcxFastExactMhz;
+                        modified = true;
+                        patchedNames.push_back(nodeName + ":mcx-fast-cpu-frequency");
+                    } else if (needMcxMatch && mcxFastExactMhz != mcxFastTargetMhz) {
+                        setDtPropValue(node, "mcx-fast-cpu-frequency", encodeDtUintSized(mcxFastExactMhz, 4U));
+                        mcxFastTargetMhz = mcxFastExactMhz;
+                        modified = true;
+                        patchedNames.push_back(nodeName + ":mcx-fast-cpu-frequency");
+                    }
+
                     uint32_t targetSlots = std::max<uint32_t>(
                         static_cast<uint32_t>(existingSlots), minReqStates);
                     if (domType == 1U) {
-                        // Keep active CPU DVFM count strictly < kCPUPerfStateMaxCount (16)
-                        const uint32_t activeCount = std::min<uint32_t>(
-                            15U, std::max<uint32_t>(minReqStates, std::min<uint32_t>(targetSlots, 7U)));
+                        struct CpuDvfmPair {
+                            uint32_t mhz;
+                            uint32_t word0;
+                            uint32_t voltMv;
+                        };
+                        std::vector<CpuDvfmPair> pairs;
+                        if (curStates >= minReqStates && curStates > 0U && pVs != nullptr) {
+                            // Preserve existing valid CPU table and inject any missing fast CPU state
+                            pairs.reserve(curStates + 2U);
+                            for (uint32_t k = 0U; k < curStates; ++k) {
+                                const uint32_t w0 = readLe32(pVs->value.data() + static_cast<size_t>(k) * 8U);
+                                const uint32_t w1 = readLe32(pVs->value.data() + static_cast<size_t>(k) * 8U + 4U);
+                                pairs.push_back({0x03E80000U / w0, w0, w1});
+                            }
+                        } else {
+                            const uint32_t baseCount = std::min<uint32_t>(
+                                14U, std::max<uint32_t>(minReqStates, std::min<uint32_t>(targetSlots, 7U)));
+                            pairs.reserve(baseCount + 2U);
+                            for (uint32_t k = 0U; k < baseCount; ++k) {
+                                const uint32_t nominalMhz = (baseCount > 1U)
+                                    ? (600U + (k * (2340U - 600U)) / (baseCount - 1U))
+                                    : 2340U;
+                                uint32_t actualMhz = 0U;
+                                const uint32_t w0 = encodeCpuFreqWord(nominalMhz, actualMhz);
+                                const uint32_t voltMv = 620U + k * 60U;
+                                pairs.push_back({actualMhz, w0, voltMv});
+                            }
+                        }
+
+                        if (needMcxMatch && mcxFastExactMhz > 0U) {
+                            bool foundExact = false;
+                            bool hasHigh = false;
+                            for (const auto& p : pairs) {
+                                if (p.mhz == mcxFastExactMhz) foundExact = true;
+                                if (p.mhz > 756U) hasHigh = true;
+                            }
+                            if (!foundExact) {
+                                const uint32_t estVolt = 880U;
+                                if (pairs.size() < 15U) {
+                                    pairs.push_back({mcxFastExactMhz, mcxFastExactWord, estVolt});
+                                } else {
+                                    size_t bestIdx = 0U;
+                                    uint32_t bestDiff = UINT32_MAX;
+                                    for (size_t i = 0U; i < pairs.size(); ++i) {
+                                        const uint32_t d = (pairs[i].mhz > mcxFastExactMhz)
+                                            ? (pairs[i].mhz - mcxFastExactMhz)
+                                            : (mcxFastExactMhz - pairs[i].mhz);
+                                        if (d < bestDiff) {
+                                            bestDiff = d;
+                                            bestIdx = i;
+                                        }
+                                    }
+                                    pairs[bestIdx] = {mcxFastExactMhz, mcxFastExactWord, pairs[bestIdx].voltMv};
+                                }
+                            }
+                            if (!hasHigh && mcxFastExactMhz <= 756U) {
+                                uint32_t hiMhz = 0U;
+                                const uint32_t hiWord = encodeCpuFreqWord(2340U, hiMhz);
+                                if (pairs.size() < 15U) {
+                                    pairs.push_back({hiMhz, hiWord, 1020U});
+                                } else {
+                                    pairs.back() = {hiMhz, hiWord, 1020U};
+                                }
+                            }
+                            std::sort(pairs.begin(), pairs.end(), [](const CpuDvfmPair& a, const CpuDvfmPair& b) {
+                                return a.mhz < b.mhz;
+                            });
+                        }
+
+                        const uint32_t activeCount = std::min<uint32_t>(15U, static_cast<uint32_t>(pairs.size()));
                         targetSlots = std::max<uint32_t>(targetSlots, activeCount);
                         std::vector<uint8_t> newBytes(static_cast<size_t>(targetSlots) * 8U, 0U);
                         for (uint32_t k = 0U; k < activeCount; ++k) {
-                            const uint32_t freqMhz = (activeCount > 1U)
-                                ? (600U + (k * (2340U - 600U)) / (activeCount - 1U))
-                                : 2340U;
-                            const uint32_t freqWord = 0x03E80000U / freqMhz; // 65,536,000 / MHz
-                            const uint32_t voltMv = 620U + k * 60U;
                             const size_t off = static_cast<size_t>(k) * 8U;
+                            const uint32_t freqWord = pairs[k].word0;
+                            const uint32_t voltMv = pairs[k].voltMv ? pairs[k].voltMv : (620U + k * 60U);
                             newBytes[off + 0U] = static_cast<uint8_t>(freqWord & 0xFFU);
                             newBytes[off + 1U] = static_cast<uint8_t>((freqWord >> 8) & 0xFFU);
                             newBytes[off + 2U] = static_cast<uint8_t>((freqWord >> 16) & 0xFFU);
@@ -826,8 +964,12 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
                         }
                         setDtPropValue(node, vsKey.c_str(), newBytes);
                         if (out.pmgrVoltageStatesPatched > 0U) vsDiag << ",";
-                        vsDiag << "vs" << static_cast<uint32_t>(domId)
-                               << "(cpu):" << curStates << "->" << activeCount;
+                        vsDiag << "vs" << static_cast<uint32_t>(vsId)
+                               << "(d" << static_cast<uint32_t>(domId) << ",cpu):"
+                               << curStates << "->" << activeCount;
+                        out.pmgrVoltageStatesPatched++;
+                        modified = true;
+                        patchedNames.push_back(nodeName + ":" + vsKey);
                     } else {
                         targetSlots = std::max<uint32_t>(targetSlots, 4U);
                         std::vector<uint8_t> newBytes(static_cast<size_t>(targetSlots) * 8U, 0U);
@@ -849,15 +991,42 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
                         }
                         setDtPropValue(node, vsKey.c_str(), newBytes);
                         if (out.pmgrVoltageStatesPatched > 0U) vsDiag << ",";
-                        vsDiag << "vs" << static_cast<uint32_t>(domId)
-                               << ":" << curStates << "->" << targetSlots;
+                        vsDiag << "vs" << static_cast<uint32_t>(vsId)
+                               << "(d" << static_cast<uint32_t>(domId) << "):"
+                               << curStates << "->" << targetSlots;
+                        out.pmgrVoltageStatesPatched++;
+                        modified = true;
+                        patchedNames.push_back(nodeName + ":" + vsKey);
                     }
-                    out.pmgrVoltageStatesPatched++;
-                    modified = true;
-                    patchedNames.push_back(nodeName + ":" + vsKey);
                 }
             }
             out.pmgrVoltageStatesDiag = vsDiag.str();
+
+            if (const DtProperty* pMcxAfter = findDtProp(node, "mcx-fast-cpu-frequency")) {
+                out.pmgrMcxFastCpuFreqMhz = static_cast<uint32_t>(readDtUint(*pMcxAfter));
+                if (out.pmgrMcxFastCpuFreqMhz > 0U) {
+                    for (size_t pi = 0U; pi < pdCount; ++pi) {
+                        const uint8_t* pd = pPerfDomains->value.data() + pi * 28U;
+                        const uint8_t vsId = pd[0];
+                        const uint8_t domType = pd[2];
+                        const uint8_t rawDomId = pd[3];
+                        const uint8_t domId = (rawDomId >= 1U && rawDomId <= 8U) ? rawDomId : vsId;
+                        if (domId != 2U || domType != 1U) continue;
+                        const std::string vsKey = "voltage-states" + std::to_string(static_cast<uint32_t>(vsId));
+                        if (const DtProperty* pVsAfter = findDtProp(node, vsKey.c_str())) {
+                            const size_t slots = pVsAfter->value.size() / 8U;
+                            for (size_t k = 0U; k < slots && k < 15U; ++k) {
+                                const uint32_t w0 = readLe32(pVsAfter->value.data() + k * 8U);
+                                if (w0 == 0U) break;
+                                if ((0x03E80000U / w0) == out.pmgrMcxFastCpuFreqMhz) {
+                                    out.pmgrMcxFastStateFound = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2338,6 +2507,8 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     result.pmgrPerfDomainsCount = dtSum.pmgrPerfDomainsCount;
                     result.pmgrVoltageStatesPatched = dtSum.pmgrVoltageStatesPatched;
                     result.pmgrVoltageStatesDiag = dtSum.pmgrVoltageStatesDiag;
+                    result.pmgrMcxFastCpuFreqMhz = dtSum.pmgrMcxFastCpuFreqMhz;
+                    result.pmgrMcxFastStateFound = dtSum.pmgrMcxFastStateFound;
                     result.hasAicNode = dtSum.hasAicNode;
                     result.aicRegPhys = dtSum.aicRegPhys;
                     result.aicRegSize = dtSum.aicRegSize;
@@ -2650,6 +2821,10 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                             << ",vsPatched=" << result.pmgrVoltageStatesPatched;
                         if (!result.pmgrVoltageStatesDiag.empty()) {
                             oss << "[" << result.pmgrVoltageStatesDiag << "]";
+                        }
+                        if (result.pmgrMcxFastCpuFreqMhz > 0U) {
+                            oss << ",mcxFastMHz=" << result.pmgrMcxFastCpuFreqMhz
+                                << "(state=" << (result.pmgrMcxFastStateFound ? "OK" : "MISSING") << ")";
                         }
                         oss << ")";
                     } else {

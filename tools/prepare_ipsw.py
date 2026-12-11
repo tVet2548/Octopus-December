@@ -718,6 +718,18 @@ def patch_apple_devicetree_clocks(
                             if opt_b is None or len(opt_b) < 4 or (cur_mask & missing_mask) != missing_mask:
                                 _set_ordered_prop(props, "optional-bridge-mask", struct.pack("<I", cur_mask | missing_mask))
                                 patched_count += 1
+                    def _encode_cpu_freq_word(target_mhz: int) -> Tuple[int, int]:
+                        if target_mhz <= 0:
+                            target_mhz = 600
+                        w = max(1, 0x03E80000 // target_mhz)
+                        if (0x03E80000 // w) == target_mhz:
+                            return w, target_mhz
+                        if (0x03E80000 // (w + 1)) == target_mhz:
+                            return w + 1, target_mhz
+                        if w > 1 and (0x03E80000 // (w - 1)) == target_mhz:
+                            return w - 1, target_mhz
+                        return w, (0x03E80000 // w)
+
                     devices_b = _find_ordered_prop(props, "devices")
                     max_min_ps_by_dom: Dict[int, int] = {}
                     if devices_b is not None:
@@ -730,16 +742,27 @@ def patch_apple_devicetree_clocks(
                             if dev_id != 0 and 1 <= dom_id <= 8:
                                 if dom_id not in max_min_ps_by_dom or min_ps > max_min_ps_by_dom[dom_id]:
                                     max_min_ps_by_dom[dom_id] = min_ps
+
+                    has_mcc_ctrl = _find_ordered_prop(props, "function-mcc_ctrl") is not None
+                    mcx_fast_b = _find_ordered_prop(props, "mcx-fast-cpu-frequency")
+                    has_mcx_fast_prop = mcx_fast_b is not None and len(mcx_fast_b) >= 4
+                    mcx_fast_target_mhz = _decode_dt_uint(mcx_fast_b) if has_mcx_fast_prop else 0
+                    mcx_fast_exact_word, mcx_fast_exact_mhz = (
+                        _encode_cpu_freq_word(mcx_fast_target_mhz) if mcx_fast_target_mhz > 0 else (0, 0)
+                    )
+
                     perf_domains_b = _find_ordered_prop(props, "perf-domains")
                     if perf_domains_b is not None:
                         pd_cnt = len(perf_domains_b) // 28
                         for pi in range(pd_cnt):
                             off = pi * 28
-                            dom_id = perf_domains_b[off]
+                            vs_id = perf_domains_b[off]
                             dom_type = perf_domains_b[off + 2]
+                            raw_dom_id = perf_domains_b[off + 3]
+                            dom_id = raw_dom_id if (1 <= raw_dom_id <= 8) else vs_id
                             if not (1 <= dom_id <= 8):
                                 continue
-                            vs_key = f"voltage-states{dom_id}"
+                            vs_key = f"voltage-states{vs_id}"
                             vs_b = _find_ordered_prop(props, vs_key)
                             min_req = min(15, max_min_ps_by_dom[dom_id] + 1) if dom_id in max_min_ps_by_dom else 1
                             existing_slots = (len(vs_b) // 8) if vs_b is not None else 0
@@ -761,23 +784,80 @@ def patch_apple_devicetree_clocks(
                                     if all(any(w0 >= k for w0 in all_w0) for k in range(ps_cnt)):
                                         cur_states = ps_cnt
 
+                            need_mcx_match = (dom_id == 2 and dom_type == 1 and (has_mcx_fast_prop or has_mcc_ctrl))
+                            has_exact_mcx = False
+                            has_over_756 = False
+                            max_cur_mhz = 0
+                            if dom_type == 1 and vs_b is not None and cur_states > 0:
+                                for k in range(cur_states):
+                                    w0 = struct.unpack_from("<I", vs_b, k * 8)[0]
+                                    mhz = (0x03E80000 // w0) if w0 != 0 else 0
+                                    if mhz > max_cur_mhz:
+                                        max_cur_mhz = mhz
+                                    if mhz > 756:
+                                        has_over_756 = True
+                                    if mcx_fast_exact_mhz > 0 and mhz == mcx_fast_exact_mhz:
+                                        has_exact_mcx = True
+
+                            mcx_mismatch = need_mcx_match and (
+                                mcx_fast_target_mhz == 0 or not has_exact_mcx or not has_over_756
+                            )
+
                             needs_patch = (
                                 vs_b is None
                                 or existing_slots == 0
                                 or (len(vs_b) % 8) != 0
                                 or cur_states < min_req
+                                or mcx_mismatch
                             )
                             if needs_patch:
+                                if need_mcx_match and mcx_fast_target_mhz == 0:
+                                    chosen_mhz = max_cur_mhz if max_cur_mhz > 756 else 2340
+                                    mcx_fast_exact_word, mcx_fast_exact_mhz = _encode_cpu_freq_word(chosen_mhz)
+                                    _set_ordered_prop(props, "mcx-fast-cpu-frequency", struct.pack("<I", mcx_fast_exact_mhz))
+                                    mcx_fast_target_mhz = mcx_fast_exact_mhz
+                                    patched_count += 1
+                                elif need_mcx_match and mcx_fast_exact_mhz != mcx_fast_target_mhz:
+                                    _set_ordered_prop(props, "mcx-fast-cpu-frequency", struct.pack("<I", mcx_fast_exact_mhz))
+                                    mcx_fast_target_mhz = mcx_fast_exact_mhz
+                                    patched_count += 1
+
                                 target_slots = max(existing_slots, min_req)
                                 if dom_type == 1:
-                                    active_cnt = min(15, max(min_req, min(target_slots, 7)))
+                                    pairs: List[Tuple[int, int, int]] = []
+                                    if cur_states >= min_req and cur_states > 0 and vs_b is not None:
+                                        for k in range(cur_states):
+                                            w0, w1 = struct.unpack_from("<II", vs_b, k * 8)
+                                            pairs.append((0x03E80000 // w0, w0, w1))
+                                    else:
+                                        base_cnt = min(14, max(min_req, min(target_slots, 7)))
+                                        for k in range(base_cnt):
+                                            nom_mhz = 2340 if base_cnt <= 1 else (600 + (k * (2340 - 600)) // (base_cnt - 1))
+                                            w0, act_mhz = _encode_cpu_freq_word(nom_mhz)
+                                            volt_mv = 620 + k * 60
+                                            pairs.append((act_mhz, w0, volt_mv))
+
+                                    if need_mcx_match and mcx_fast_exact_mhz > 0:
+                                        if not any(m == mcx_fast_exact_mhz for m, _, _ in pairs):
+                                            if len(pairs) < 15:
+                                                pairs.append((mcx_fast_exact_mhz, mcx_fast_exact_word, 880))
+                                            else:
+                                                best_idx = min(range(len(pairs)), key=lambda i: abs(pairs[i][0] - mcx_fast_exact_mhz))
+                                                pairs[best_idx] = (mcx_fast_exact_mhz, mcx_fast_exact_word, pairs[best_idx][2])
+                                        if not any(m > 756 for m, _, _ in pairs) and mcx_fast_exact_mhz <= 756:
+                                            hi_w, hi_m = _encode_cpu_freq_word(2340)
+                                            if len(pairs) < 15:
+                                                pairs.append((hi_m, hi_w, 1020))
+                                            else:
+                                                pairs[-1] = (hi_m, hi_w, 1020)
+                                        pairs.sort(key=lambda t: t[0])
+
+                                    active_cnt = min(15, len(pairs))
                                     target_slots = max(target_slots, active_cnt)
                                     buf = bytearray(target_slots * 8)
                                     for k in range(active_cnt):
-                                        freq_mhz = 2340 if active_cnt <= 1 else (600 + (k * (2340 - 600)) // (active_cnt - 1))
-                                        freq_word = 0x03E80000 // freq_mhz
-                                        volt_mv = 620 + k * 60
-                                        struct.pack_into("<II", buf, k * 8, freq_word, volt_mv)
+                                        _act_mhz, freq_word, volt_mv = pairs[k]
+                                        struct.pack_into("<II", buf, k * 8, freq_word, volt_mv or (620 + k * 60))
                                 else:
                                     target_slots = max(target_slots, 4)
                                     buf = bytearray(target_slots * 8)
@@ -1059,6 +1139,8 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
     pmgr_bridge_count = 0
     pmgr_optional_bridge_mask = 0
     pmgr_perf_domains_count = 0
+    pmgr_mcx_fast_cpu_mhz = 0
+    pmgr_mcx_fast_state_found = False
     aic_found = False
     aic_ipid_mask_len = 0
     arm_io_zero_clock_nodes: List[str] = []
@@ -1077,6 +1159,7 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
         def _inspect_arm_io(n: Dict[str, Any]) -> None:
             nonlocal arm_io_nodes_count, wdt_found, wdt_clock_hz, wdt_clock_ids
             nonlocal pmgr_found, pmgr_bridge_count, pmgr_optional_bridge_mask, pmgr_perf_domains_count
+            nonlocal pmgr_mcx_fast_cpu_mhz, pmgr_mcx_fast_state_found
             nonlocal aic_found, aic_ipid_mask_len
             arm_io_nodes_count += 1
             nprops = n["props"]
@@ -1097,7 +1180,27 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
                 pmgr_found = True
                 pmgr_bridge_count = _decode_dt_uint(nprops.get("#bridges", b""))
                 pmgr_optional_bridge_mask = _decode_dt_uint(nprops.get("optional-bridge-mask", b""))
-                pmgr_perf_domains_count = len(nprops.get("perf-domains", b"")) // 28
+                pd_b = nprops.get("perf-domains", b"")
+                pmgr_perf_domains_count = len(pd_b) // 28
+                pmgr_mcx_fast_cpu_mhz = _decode_dt_uint(nprops.get("mcx-fast-cpu-frequency", b""))
+                if pmgr_mcx_fast_cpu_mhz > 0:
+                    for pi in range(pmgr_perf_domains_count):
+                        off = pi * 28
+                        vs_id = pd_b[off]
+                        dom_type = pd_b[off + 2]
+                        raw_dom_id = pd_b[off + 3]
+                        dom_id = raw_dom_id if (1 <= raw_dom_id <= 8) else vs_id
+                        if dom_id != 2 or dom_type != 1:
+                            continue
+                        vs_b = nprops.get(f"voltage-states{vs_id}", b"")
+                        slots = len(vs_b) // 8
+                        for k in range(min(slots, 15)):
+                            w0 = struct.unpack_from("<I", vs_b, k * 8)[0]
+                            if w0 == 0:
+                                break
+                            if (0x03E80000 // w0) == pmgr_mcx_fast_cpu_mhz:
+                                pmgr_mcx_fast_state_found = True
+                                break
             if _is_aic_device_node(n_str, comp_str):
                 aic_found = True
                 aic_ipid_mask_len = len(nprops.get("ipid-mask", b""))
@@ -1153,6 +1256,8 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
         "pmgr_bridge_count": pmgr_bridge_count,
         "pmgr_optional_bridge_mask": pmgr_optional_bridge_mask,
         "pmgr_perf_domains_count": pmgr_perf_domains_count,
+        "pmgr_mcx_fast_cpu_mhz": pmgr_mcx_fast_cpu_mhz,
+        "pmgr_mcx_fast_state_found": pmgr_mcx_fast_state_found,
         "aic_found": aic_found,
         "aic_ipid_mask_len": aic_ipid_mask_len,
         "arm_io_zero_clock_nodes": arm_io_zero_clock_nodes,
@@ -1997,6 +2102,55 @@ def run_self_test() -> None:
         assert len(spi0_props["clock-frequency"]) == 8
         assert _decode_dt_uint(spi0_props["clock-frequency"]) == APPLE_A10_TIMEBASE_HZ
         assert _decode_dt_uint(i2c0_props["clock-frequency"]) == 48000000
+
+        # Verify D10AP perf-domains pd[0]=0 (voltage-states0), pd[3]=2, mcx-fast-cpu-frequency=1800
+        d10_pmgr_dt = _serialize_adt_node(
+            [("name", b"device-tree\x00"), ("model", b"iPhone9,1\x00")],
+            [
+                _serialize_adt_node(
+                    [("name", b"cpus\x00")],
+                    [
+                        _serialize_adt_node(
+                            [
+                                ("name", b"cpu0\x00"),
+                                ("device_type", b"cpu\x00"),
+                                ("timebase-frequency", struct.pack("<Q", APPLE_A10_TIMEBASE_HZ)),
+                                ("clock-frequency", struct.pack("<Q", APPLE_A10_CLOCK_HZ)),
+                                ("fixed-frequency", struct.pack("<Q", APPLE_A10_TIMEBASE_HZ)),
+                                ("peripheral-frequency", struct.pack("<Q", APPLE_A10_TIMEBASE_HZ)),
+                                ("bus-frequency", struct.pack("<Q", APPLE_A10_BUS_CLOCK_HZ)),
+                                ("memory-frequency", struct.pack("<Q", APPLE_A10_MEM_CLOCK_HZ)),
+                            ],
+                            [],
+                        )
+                    ],
+                ),
+                _serialize_adt_node(
+                    [("name", b"arm-io\x00")],
+                    [
+                        _serialize_adt_node(
+                            [
+                                ("name", b"pmgr\x00"),
+                                ("compatible", b"pmgr,t8010\x00"),
+                                ("#bridges", struct.pack("<I", 2)),
+                                ("optional-bridge-mask", struct.pack("<I", 0x3)),
+                                ("function-mcc_ctrl", struct.pack("<I", 1)),
+                                ("mcx-fast-cpu-frequency", struct.pack("<I", 1800)),
+                                ("perf-domains", bytes([0, 0, 1, 2]) + b"\x00" * 24 + bytes([1, 0, 0, 3]) + b"\x00" * 24),
+                                ("devices", bytes([1, 0, 2, 10]) + b"\x00" * 44),
+                                ("voltage-states0", b"\x00" * (8 * 6)),
+                            ],
+                            [],
+                        )
+                    ],
+                ),
+            ],
+        )
+        patched_d10_pmgr_dt, d10_pmgr_cnt = patch_apple_devicetree_clocks(d10_pmgr_dt)
+        assert d10_pmgr_cnt == 2  # voltage-states0 + voltage-states1
+        parsed_d10_pmgr = parse_apple_devicetree(patched_d10_pmgr_dt)
+        assert parsed_d10_pmgr["pmgr_mcx_fast_cpu_mhz"] == 1800
+        assert parsed_d10_pmgr["pmgr_mcx_fast_state_found"] is True
 
         assert result["rootfs_is_raw_block_device"] is True
         assert result["rootfs_image_format"] == "raw-gpt-disk"

@@ -92,6 +92,8 @@ struct LoadedXnuImage {
     uint32_t pmgrPerfDomainsCount = 0;
     uint32_t pmgrVoltageStatesPatched = 0;
     std::string pmgrVoltageStatesDiag;
+    uint32_t pmgrMcxFastCpuFreqMhz = 0;
+    bool pmgrMcxFastStateFound = false;
     bool hasAicNode = false;
     uint64_t aicRegPhys = 0;
     uint64_t aicRegSize = 0;

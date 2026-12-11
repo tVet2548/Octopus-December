@@ -53,6 +53,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         settingsStore = VmSettingsStore(this)
+        settingsStore.clearSafeModeIfApkUpdated()
         val baseDir = getExternalFilesDir(null) ?: filesDir
         sandboxRoot = File(baseDir, "ios11_sandbox").apply { mkdirs() }
         installCrashRecorder()

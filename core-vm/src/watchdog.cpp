@@ -38,6 +38,7 @@ void VmWatchdog::start(AbortCallback onAbort,
         lastGpuFrameMs_ = now;
         springBoardActive_ = false;
         progressExtendedLogged_ = false;
+        safeModeNextBoot_ = false;
         state_ = WatchdogState::BootMonitoring;
         statusMessageVi_ = "Đang giám sát nhịp tim nhân XNU (UART Watchdog)";
         lastUartLine_.clear();

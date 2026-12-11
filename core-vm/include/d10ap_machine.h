@@ -3,6 +3,7 @@
 #include "paravirt_stubs.h"
 #include "slirp_net.h"
 #include "touch_mapper.h"
+#include "vm_config.h"
 #include "watchdog.h"
 #include "xnu_loader.h"
 
@@ -238,6 +239,13 @@ private:
         std::vector<uint8_t> stagedRxFrame;
     };
 
+    struct WdtMmioRegs {
+        uint64_t basePhys = kD10ApWdtBase;
+        uint64_t sizeBytes = kD10ApWdtSize;
+        std::array<uint32_t, 128> regs{}; // 0x000..0x1FC (Chip WDT + Sys WDT)
+        bool initializedLogged = false;
+    };
+
     void startWatchdogMonitor(bool springBoardActive);
     void runCpuLoop(uint32_t cpuIdx);
     void runNetworkPollLoop();
@@ -293,6 +301,8 @@ private:
     void writeNvmeMmio(uint64_t offset, uint64_t value);
     uint64_t readSlirpNicMmio(uint64_t offset);
     void writeSlirpNicMmio(uint64_t offset, uint64_t value);
+    uint64_t readWdtMmio(uint64_t offset, uint8_t sizeBytes);
+    void writeWdtMmio(uint64_t offset, uint64_t value, uint8_t sizeBytes);
 
     static constexpr uint32_t kSnapshotBlockSize = 65536U; // 64 KiB sparse pages
 
@@ -314,6 +324,7 @@ private:
     uint64_t rootfsBytes_ = 0;
     NvmeMmioRegs nvmeRegs_{};
     SlirpNicMmioRegs slirpNicRegs_{};
+    WdtMmioRegs wdtRegs_{};
     Arm64VcpuState vcpu0Snapshot_{};
     std::array<uint32_t, 8> uartRegs_{};
 

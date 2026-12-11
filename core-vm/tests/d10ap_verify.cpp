@@ -283,7 +283,55 @@ int main() {
         {"unique-chip-id", std::vector<uint8_t>{}},
         {"system-trusted", std::vector<uint8_t>{}},
     };
-    root.children = {cpus, chosen};
+    auto makeU64Pair = [](uint64_t a, uint64_t b) {
+        std::vector<uint8_t> out = makeU64(a);
+        const auto tail = makeU64(b);
+        out.insert(out.end(), tail.begin(), tail.end());
+        return out;
+    };
+    auto makeRangesEntry = [](uint64_t child, uint64_t parent, uint64_t len) {
+        std::vector<uint8_t> out = makeU64(child);
+        const auto p = makeU64(parent);
+        const auto l = makeU64(len);
+        out.insert(out.end(), p.begin(), p.end());
+        out.insert(out.end(), l.begin(), l.end());
+        return out;
+    };
+    DtNode wdtNode;
+    wdtNode.props = {
+        {"name", makeBytes("wdt")},
+        {"compatible", makeBytes("wdt,t8010\0wdt,s5l8960x")},
+        {"reg", makeU64Pair(0x102B0000ULL, 0x4000ULL)},
+        {"clock-frequency", makeU32(0)},
+    };
+    DtNode uart0Node;
+    uart0Node.props = {
+        {"name", makeBytes("uart0")},
+        {"reg", makeU64Pair(0x0A0C0000ULL, 0x1000ULL)},
+        {"clock-frequency", makeU32(0)},
+    };
+    DtNode spi0Node;
+    spi0Node.props = {
+        {"name", makeBytes("spi0")},
+        {"clock-frequency", makeU64(0ULL)},
+    };
+    DtNode i2c0Node;
+    i2c0Node.props = {
+        {"name", makeBytes("i2c0")},
+        {"clock-frequency", makeU32(48000000U)},
+    };
+    DtNode pmgrNode;
+    pmgrNode.props = {
+        {"name", makeBytes("pmgr")},
+        {"clock-frequencies", makeU64Pair(24000000ULL, 200000000ULL)},
+    };
+    DtNode armIo;
+    armIo.props = {
+        {"name", makeBytes("arm-io")},
+        {"ranges", makeRangesEntry(0ULL, 0x200000000ULL, 0x20000000ULL)},
+    };
+    armIo.children = {wdtNode, uart0Node, spi0Node, i2c0Node, pmgrNode};
+    root.children = {cpus, chosen, armIo};
 
     std::vector<uint8_t> dtBlob;
     serializeDt(root, dtBlob);
@@ -370,6 +418,11 @@ int main() {
     assert(img.chosenNvramLen == 8192U);
     assert(img.chosenPatchedProps >= 6U);
     assert(img.chosenZeroLenProps == 0U);
+    assert(img.hasArmIoNode);
+    assert(img.hasWdtNode);
+    assert(img.wdtClockAfterHz == kGuestCntFrqHz);
+    assert(img.wdtRegPhys == kD10ApWdtBase);
+    assert(img.armIoClockPropsPatched == 3U); // wdt + uart0 + spi0 (i2c0=48MHz untouched)
 
     // Inspect materialized DeviceTree directly in Guest RAM
     const uint64_t dtOff = img.deviceTreePhys - kGuestDramBase;
@@ -380,6 +433,7 @@ int main() {
 
     const DtNode* ramCpus = nullptr;
     const DtNode* ramChosen = nullptr;
+    const DtNode* ramArmIo = nullptr;
     for (const auto& c : ramDt.children) {
         const auto* nm = findProp(c, "name");
         if (!nm) continue;
@@ -388,8 +442,21 @@ int main() {
             ramCpus = &c;
         } else if (nameStr == "chosen") {
             ramChosen = &c;
+        } else if (nameStr == "arm-io") {
+            ramArmIo = &c;
         }
     }
+    assert(ramArmIo != nullptr && ramArmIo->children.size() == 5U);
+    const auto* ramWdtClk = findProp(ramArmIo->children[0], "clock-frequency");
+    const auto* ramUartClk = findProp(ramArmIo->children[1], "clock-frequency");
+    const auto* ramSpiClk = findProp(ramArmIo->children[2], "clock-frequency");
+    const auto* ramI2cClk = findProp(ramArmIo->children[3], "clock-frequency");
+    const auto* ramPmgrClks = findProp(ramArmIo->children[4], "clock-frequencies");
+    assert(ramWdtClk && ramWdtClk->val.size() == 4 && readLe32(ramWdtClk->val.data()) == 24000000U);
+    assert(ramUartClk && ramUartClk->val.size() == 4 && readLe32(ramUartClk->val.data()) == 24000000U);
+    assert(ramSpiClk && ramSpiClk->val.size() == 8 && readLe64(ramSpiClk->val.data()) == 24000000ULL);
+    assert(ramI2cClk && ramI2cClk->val.size() == 4 && readLe32(ramI2cClk->val.data()) == 48000000U);
+    assert(ramPmgrClks && ramPmgrClks->val.size() == 16);
     assert(ramCpus != nullptr);
     assert(ramCpus->children.size() == 2U);
     const auto* ramCpusTb = findProp(*ramCpus, "timebase-frequency");
@@ -2017,7 +2084,112 @@ int main() {
                   << cacheMips << " MIPS) OK\n";
     }
 
+    // Part J: AppleS5L8960XWatchDogTimer MMIO (0x2102B0000) read/write + SafeMode reboot-reset verification
+    {
+        // 1) Verify VmWatchdog clears safeModeNextBoot_ upon fresh boot start()
+        VmWatchdog wdSafe;
+        wdSafe.start([](WatchdogState, const std::string&) {}, 5000ULL, 10000ULL, 10000ULL);
+        wdSafe.onUartLine("panic(cpu 0 caller 0x1234): test panic");
+        assert(wdSafe.snapshot().safeModeNextBoot == true);
+        wdSafe.start([](WatchdogState, const std::string&) {}, 5000ULL, 10000ULL, 10000ULL);
+        assert(wdSafe.snapshot().safeModeNextBoot == false);
+        wdSafe.stop();
+
+        // 2) Verify guest ARM64 MMIO read/write on kD10ApWdtBase (0x2102B0000)
+        auto emitMov64 = [](std::vector<uint32_t>& out, uint32_t rd, uint64_t val) {
+            out.push_back(0xD2800000U | ((val & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2A00000U | (((val >> 16) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2C00000U | (((val >> 32) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2E00000U | (((val >> 48) & 0xFFFFU) << 5) | rd);
+        };
+        auto emitB = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x14000000U | (static_cast<uint32_t>(disp) & 0x03FFFFFFU);
+        };
+        auto emitBne = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x54000001U | ((static_cast<uint32_t>(disp) & 0x7FFFFU) << 5);
+        };
+
+        std::vector<uint32_t> code;
+        std::vector<size_t> failSites;
+        emitMov64(code, 0U, kD10ApWdtBase); // X0 = 0x2102B0000
+        // Write SYS_WDT_RST (+0x14) = 0x016E3600 (1 sec @ 24MHz) and verify readback
+        emitMov64(code, 1U, 0x016E3600ULL);
+        code.push_back(0xB9001401U); // STR W1, [X0, #0x14]
+        code.push_back(0xB9401402U); // LDR W2, [X0, #0x14]
+        code.push_back(0x6B01005FU); // CMP W2, W1
+        failSites.push_back(code.size());
+        code.push_back(0U);          // B.NE fail
+
+        // Write SYS_WDT_CTL (+0x1C) = 0xF (enable + W1C status bits 1|3) -> expect 0x5 back!
+        code.push_back(0x528001E3U); // MOV W3, #0xF
+        code.push_back(0xB9001C03U); // STR W3, [X0, #0x1C]
+        code.push_back(0xB9401C04U); // LDR W4, [X0, #0x1C]
+        code.push_back(0x528000A5U); // MOV W5, #0x5
+        code.push_back(0x6B05009FU); // CMP W4, W5
+        failSites.push_back(code.size());
+        code.push_back(0U);          // B.NE fail
+
+        // Reset SYS_WDT_TMR (+0x10) = 0 cleanly
+        code.push_back(0xB900101FU); // STR WZR, [X0, #0x10]
+        code.push_back(0xB9401006U); // LDR W6, [X0, #0x10]
+        code.push_back(0x710000DFU); // CMP W6, #0
+        failSites.push_back(code.size());
+        code.push_back(0U);          // B.NE fail
+
+        // Print "WD\n"
+        emitMov64(code, 9U, 0x20A0C0020ULL);
+        code.push_back(0xD2800AEAU); // 'W'
+        code.push_back(0xB900012AU);
+        code.push_back(0xD280088AU); // 'D'
+        code.push_back(0xB900012AU);
+        code.push_back(0xD280014AU); // '\n'
+        code.push_back(0xB900012AU);
+        const size_t okWaitIdx = code.size();
+        code.push_back(0xD503207FU); // WFI
+        code.push_back(emitB(code.size(), okWaitIdx));
+
+        const size_t failIdx = code.size();
+        for (size_t s : failSites) code[s] = emitBne(s, failIdx);
+        emitMov64(code, 9U, 0x20A0C0020ULL);
+        code.push_back(0xD28008CAU); // 'F'
+        code.push_back(0xB900012AU);
+        code.push_back(0xD280014AU); // '\n'
+        code.push_back(0xB900012AU);
+        const size_t failWaitIdx = code.size();
+        code.push_back(0xD503207FU);
+        code.push_back(emitB(code.size(), failWaitIdx));
+
+        const auto wdtMachO = buildMiniArm64MachO(code);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(wdtMachO.data()), static_cast<std::streamsize>(wdtMachO.size()));
+        }
+        assert(vm.start(cfg));
+        bool sawWd = false;
+        for (int i = 0; i < 60; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] WD")) {
+                    sawWd = true;
+                    break;
+                }
+                if (endsWith(l, "F")) {
+                    std::cerr << "ARM64 Part J WDT MMIO regression hit FAIL branch: " << l << "\n";
+                    return 1;
+                }
+            }
+            if (sawWd) break;
+        }
+        assert(sawWd);
+        vm.stop();
+        std::cout << "Part J WDT (/arm-io/wdt 24MHz DT patch + 0x2102B0000 MMIO + SafeMode Reset) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK\n";
     return 0;
 }

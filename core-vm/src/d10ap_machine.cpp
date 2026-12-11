@@ -544,6 +544,14 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
         if (loadedKernel_.bootArgsPhys >= kGuestDramBase) {
             markRamDirty(loadedKernel_.bootArgsPhys - kGuestDramBase, 0x4000U);
         }
+        wdtRegs_.regs.fill(0U);
+        wdtRegs_.initializedLogged = false;
+        wdtRegs_.basePhys = (loadedKernel_.hasWdtNode && loadedKernel_.wdtRegPhys != 0ULL)
+            ? loadedKernel_.wdtRegPhys
+            : kD10ApWdtBase;
+        wdtRegs_.sizeBytes = (loadedKernel_.hasWdtNode && loadedKernel_.wdtRegSize > 0ULL)
+            ? std::max<uint64_t>(loadedKernel_.wdtRegSize, 0x4000ULL)
+            : kD10ApWdtSize;
     }
 
     // Bind lazy POSIX pread() NVMe backing to ios11_rootfs.img (0 extra RAM)
@@ -1031,6 +1039,10 @@ SnapshotResult D10ApMachine::loadSnapshot(const std::string& snapshotPath, const
         std::memcpy(aic_.irqMask.data(), hdr.aicMask, sizeof(hdr.aicMask));
         aic_.targetCpu.fill(1U);
         aicHasPending_.store(recomputeAicPendingLocked(), std::memory_order_release);
+        wdtRegs_.regs.fill(0U);
+        wdtRegs_.initializedLogged = false;
+        wdtRegs_.basePhys = kD10ApWdtBase;
+        wdtRegs_.sizeBytes = kD10ApWdtSize;
     }
 
     paravirtStubs_.reset(cfg.dummyStubsEnabled, cfg.hostWifiSlirp);
@@ -1599,6 +1611,69 @@ void D10ApMachine::writeSlirpNicMmio(uint64_t offset, uint64_t value) {
     }
 }
 
+uint64_t D10ApMachine::readWdtMmio(uint64_t offset, uint8_t sizeBytes) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    const size_t wordIdx = static_cast<size_t>((offset >> 2) & 0x7FU);
+    if (offset >= wdtRegs_.regs.size() * sizeof(uint32_t)) {
+        return 0ULL;
+    }
+    const uint32_t lo = wdtRegs_.regs[wordIdx];
+    if (sizeBytes == 8U && (wordIdx + 1U) < wdtRegs_.regs.size()) {
+        const uint32_t hi = wdtRegs_.regs[wordIdx + 1U];
+        return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+    }
+    if (sizeBytes < 4U) {
+        const uint32_t shift = static_cast<uint32_t>((offset & 3ULL) * 8ULL);
+        const uint32_t mask = (sizeBytes == 1U) ? 0xFFU : 0xFFFFU;
+        return (lo >> shift) & mask;
+    }
+    return lo;
+}
+
+void D10ApMachine::writeWdtMmio(uint64_t offset, uint64_t value, uint8_t sizeBytes) {
+    bool shouldLogInit = false;
+    uint64_t wdtBaseSnapshot = 0ULL;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        wdtBaseSnapshot = wdtRegs_.basePhys;
+        if (!wdtRegs_.initializedLogged) {
+            wdtRegs_.initializedLogged = true;
+            shouldLogInit = true;
+        }
+        if (offset < wdtRegs_.regs.size() * sizeof(uint32_t)) {
+            const size_t wordIdx = static_cast<size_t>((offset >> 2) & 0x7FU);
+            if (sizeBytes == 8U) {
+                wdtRegs_.regs[wordIdx] = static_cast<uint32_t>(value & 0xFFFFFFFFULL);
+                if (wordIdx + 1U < wdtRegs_.regs.size()) {
+                    wdtRegs_.regs[wordIdx + 1U] = static_cast<uint32_t>((value >> 32) & 0xFFFFFFFFULL);
+                }
+            } else {
+                uint32_t nextWord = static_cast<uint32_t>(value & 0xFFFFFFFFULL);
+                if (sizeBytes < 4U) {
+                    const uint32_t shift = static_cast<uint32_t>((offset & 3ULL) * 8ULL);
+                    const uint32_t mask = ((sizeBytes == 1U) ? 0xFFU : 0xFFFFU) << shift;
+                    nextWord = (wdtRegs_.regs[wordIdx] & ~mask) | ((nextWord << shift) & mask);
+                }
+                // Clear W1C status bits in WDT_CTL registers (+0x0C Chip, +0x1C Sys) without triggering reset
+                if (offset == 0x000CUL || offset == 0x001CUL) {
+                    const uint32_t clearBits = nextWord & 0x0000000AU; // bit1 INT_STATUS, bit3 RST_STATUS
+                    nextWord = (nextWord & ~0x0000000AU) | (wdtRegs_.regs[wordIdx] & 0x0000000AU & ~clearBits);
+                }
+                wdtRegs_.regs[wordIdx] = nextWord;
+            }
+        }
+    }
+    if (shouldLogInit) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "[WDT_MMIO] AppleS5L8960XWatchDogTimer MMIO write @ +0x%llx (base=0x%llx val=0x%llx)",
+                      static_cast<unsigned long long>(offset),
+                      static_cast<unsigned long long>(wdtBaseSnapshot),
+                      static_cast<unsigned long long>(value));
+        DualLogger::instance().log(LogStream::UartKernel, buf);
+    }
+}
+
 void D10ApMachine::flushUartChar(char ch) {
     if (ch == '\r') return;
     if (ch == '\n') {
@@ -1684,6 +1759,10 @@ uint64_t D10ApMachine::readPhysicalAtPa(uint64_t paddr, uint8_t sizeBytes, const
         return ticks;
     }
 
+    if (paddr >= wdtRegs_.basePhys && paddr < wdtRegs_.basePhys + wdtRegs_.sizeBytes) {
+        return readWdtMmio(paddr - wdtRegs_.basePhys, sizeBytes);
+    }
+
     if ((paddr >= kD10ApPmgrBase && paddr < kD10ApPmgrBase + kD10ApPmgrSize) ||
         (paddr >= kD10ApPmuGpioBase && paddr < kD10ApPmuGpioBase + kD10ApPmuGpioSize) ||
         (paddr >= kD10ApParavirtBase && paddr < kD10ApParavirtBase + kD10ApParavirtSize) ||
@@ -1763,6 +1842,11 @@ void D10ApMachine::writePhysicalAtPa(uint64_t paddr, uint64_t value, uint8_t siz
             aic_.irqPending[w] &= ~static_cast<uint32_t>(value);
         }
         aicHasPending_.store(recomputeAicPendingLocked(), std::memory_order_release);
+        return;
+    }
+
+    if (paddr >= wdtRegs_.basePhys && paddr < wdtRegs_.basePhys + wdtRegs_.sizeBytes) {
+        writeWdtMmio(paddr - wdtRegs_.basePhys, value, sizeBytes);
         return;
     }
 

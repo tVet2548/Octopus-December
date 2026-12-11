@@ -261,6 +261,16 @@ struct DeviceTreeSummary {
     uint32_t chosenZeroLenProps = 0;
     std::string chosenFirmwareVersion;
     std::string chosenBootArgs;
+    bool hasArmIoNode = false;
+    uint32_t armIoNodesScanned = 0;
+    uint32_t armIoClockPropsPatched = 0;
+    bool hasWdtNode = false;
+    std::string wdtCompatible;
+    uint64_t wdtClockBeforeHz = 0;
+    uint64_t wdtClockAfterHz = 0;
+    uint64_t wdtRegPhys = 0;
+    uint64_t wdtRegSize = 0;
+    std::string armIoPatchedNodesList;
 };
 
 constexpr size_t kChosenRandomSeedBytes = 64U;
@@ -416,6 +426,9 @@ std::vector<uint8_t> encodeDtUintSized(uint64_t v, size_t widthBytes) {
 
 bool patchDtUintProp(DtNode& node, const char* key, uint64_t targetVal, bool onlyIfZero, bool createIfMissing) {
     if (DtProperty* existing = findDtPropMut(node, key)) {
+        if (existing->value.size() > 8U) {
+            return false; // Preserve array/vector clock properties (only patch scalar <= 8-byte props)
+        }
         const uint64_t curVal = readDtUint(*existing);
         const size_t width = (existing->value.size() >= 8U) ? 8U : 4U;
         const bool needsWidthFix = (existing->value.size() < 4U);
@@ -432,6 +445,160 @@ bool patchDtUintProp(DtNode& node, const char* key, uint64_t targetVal, bool onl
         return true;
     }
     return false;
+}
+
+std::string readDtCompatList(const DtProperty* prop) {
+    if (!prop || prop->value.empty()) return {};
+    const char* s = reinterpret_cast<const char*>(prop->value.data());
+    std::string out;
+    size_t k = 0;
+    while (k < prop->value.size()) {
+        const size_t sl = ::strnlen(s + k, prop->value.size() - k);
+        if (sl > 0) {
+            if (!out.empty()) out += ",";
+            out.append(s + k, sl);
+        }
+        k += sl + 1;
+    }
+    return out;
+}
+
+bool isWdtDeviceNode(const std::string& nodeName, const std::string& compatList) {
+    if (nodeName == "wdt" || nodeName.rfind("wdt@", 0) == 0 || nodeName == "watchdog") {
+        return true;
+    }
+    return compatList.find("wdt,") != std::string::npos ||
+           compatList.find("s5l8960x-wdt") != std::string::npos ||
+           compatList.find("wdt-t8010") != std::string::npos;
+}
+
+void resolveArmIoRegRegion(const DtNode& armIoNode, const DtNode& devNode,
+                           uint64_t& outPhysBase, uint64_t& outSize) {
+    outPhysBase = 0ULL;
+    outSize = 0ULL;
+    const DtProperty* pReg = findDtProp(devNode, "reg");
+    if (!pReg) return;
+
+    uint64_t childAddr = 0ULL;
+    uint64_t regSz = 0ULL;
+    if (pReg->value.size() >= 16U) {
+        childAddr = readLe64(pReg->value.data());
+        regSz = readLe64(pReg->value.data() + 8U);
+    } else if (pReg->value.size() == 12U) {
+        childAddr = readLe64(pReg->value.data());
+        regSz = readLe32(pReg->value.data() + 8U);
+    } else if (pReg->value.size() >= 8U) {
+        childAddr = readLe32(pReg->value.data());
+        regSz = readLe32(pReg->value.data() + 4U);
+    } else if (pReg->value.size() >= 4U) {
+        childAddr = readLe32(pReg->value.data());
+        regSz = 0x4000ULL;
+    } else {
+        return;
+    }
+
+    uint64_t translated = childAddr;
+    if (const DtProperty* pRanges = findDtProp(armIoNode, "ranges")) {
+        const size_t n = pRanges->value.size();
+        bool matched = false;
+        if (n >= 24U && (n % 24U) == 0U) {
+            for (size_t off = 0; off + 24U <= n; off += 24U) {
+                const uint64_t rChild = readLe64(pRanges->value.data() + off);
+                const uint64_t rParent = readLe64(pRanges->value.data() + off + 8U);
+                const uint64_t rLen = readLe64(pRanges->value.data() + off + 16U);
+                if (childAddr >= rChild && childAddr < rChild + rLen) {
+                    translated = rParent + (childAddr - rChild);
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched && n >= 16U && (n % 16U) == 0U) {
+            for (size_t off = 0; off + 16U <= n; off += 16U) {
+                const uint64_t rChild = readLe32(pRanges->value.data() + off);
+                const uint64_t rParent = readLe64(pRanges->value.data() + off + 4U);
+                const uint64_t rLen = readLe32(pRanges->value.data() + off + 12U);
+                if (childAddr >= rChild && childAddr < rChild + rLen) {
+                    translated = rParent + (childAddr - rChild);
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched && childAddr < kD10ApSocMmioBase) {
+            translated = kD10ApSocMmioBase + childAddr;
+        }
+    } else if (childAddr < kD10ApSocMmioBase) {
+        translated = kD10ApSocMmioBase + childAddr;
+    }
+
+    outPhysBase = translated;
+    outSize = regSz;
+}
+
+void patchArmIoClocksRec(const DtNode& armIoRoot,
+                         DtNode& node,
+                         bool prepareForBoot,
+                         DeviceTreeSummary& out,
+                         std::vector<std::string>& patchedNames,
+                         bool& modified) {
+    out.armIoNodesScanned++;
+    const DtProperty* pName = findDtProp(node, "name");
+    const std::string nodeName = pName ? readDtCString(pName->value) : std::string("<unnamed>");
+    const std::string compatList = readDtCompatList(findDtProp(node, "compatible"));
+    const bool isWdt = isWdtDeviceNode(nodeName, compatList);
+
+    if (isWdt) {
+        out.hasWdtNode = true;
+        out.wdtCompatible = compatList;
+        resolveArmIoRegRegion(armIoRoot, node, out.wdtRegPhys, out.wdtRegSize);
+        if (const DtProperty* pClkBefore = findDtProp(node, "clock-frequency")) {
+            out.wdtClockBeforeHz = readDtUint(*pClkBefore);
+        }
+        if (prepareForBoot) {
+            // AppleS5L8960XWatchDogTimer compares `clock-frequency` against `timebase_frequency_hz` (24 MHz).
+            bool nodePatched = false;
+            if (patchDtUintProp(node, "clock-frequency", kGuestCntFrqHz, false, true)) {
+                out.armIoClockPropsPatched++;
+                out.patchedClockProps++;
+                modified = true;
+                nodePatched = true;
+            }
+            if (patchDtUintProp(node, "timebase-frequency", kGuestCntFrqHz, true, false)) {
+                out.armIoClockPropsPatched++;
+                out.patchedClockProps++;
+                modified = true;
+                nodePatched = true;
+            }
+            if (nodePatched) {
+                patchedNames.push_back(nodeName);
+            }
+        }
+        if (const DtProperty* pClkAfter = findDtProp(node, "clock-frequency")) {
+            out.wdtClockAfterHz = readDtUint(*pClkAfter);
+        }
+    } else if (prepareForBoot) {
+        bool nodePatched = false;
+        if (patchDtUintProp(node, "clock-frequency", kGuestCntFrqHz, true, false)) {
+            out.armIoClockPropsPatched++;
+            out.patchedClockProps++;
+            modified = true;
+            nodePatched = true;
+        }
+        if (patchDtUintProp(node, "timebase-frequency", kGuestCntFrqHz, true, false)) {
+            out.armIoClockPropsPatched++;
+            out.patchedClockProps++;
+            modified = true;
+            nodePatched = true;
+        }
+        if (nodePatched) {
+            patchedNames.push_back(nodeName);
+        }
+    }
+
+    for (auto& ch : node.children) {
+        patchArmIoClocksRec(armIoRoot, ch, prepareForBoot, out, patchedNames, modified);
+    }
 }
 
 bool parseAppleDtNodeRec(const uint8_t* data, size_t len, size_t& pos, uint32_t depth, DtNode& outNode) {
@@ -784,6 +951,24 @@ DeviceTreeSummary inspectAndPrepareAppleDeviceTree(
                 out.chosenZeroLenProps++;
             }
         }
+    }
+
+    // Locate `/arm-io` subtree: patch `wdt` (`wdt,s5l8960x` / `wdt,t8010`) `clock-frequency` -> 24 MHz
+    // matching `gPEClockFrequencyInfo.timebase_frequency_hz`, plus any zero scalar `clock-frequency`
+    // placeholders on `/arm-io` peripherals (`uart0`, `aic`, `pmgr`, `timer`, `spi*`, `i2c*`, `gpio`, `usb*`).
+    for (auto& child : root.children) {
+        const DtProperty* pName = findDtProp(child, "name");
+        if (!pName || readDtCString(pName->value) != "arm-io") {
+            continue;
+        }
+        out.hasArmIoNode = true;
+        std::vector<std::string> patchedNames;
+        patchArmIoClocksRec(child, child, prepareForBoot, out, patchedNames, modified);
+        for (size_t i = 0; i < patchedNames.size(); ++i) {
+            if (i > 0U) out.armIoPatchedNodesList += ",";
+            out.armIoPatchedNodesList += patchedNames[i];
+        }
+        break;
     }
 
     if (prepareForBoot && modified) {
@@ -1720,6 +1905,15 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     result.chosenPatchedProps = dtSum.chosenPatchedProps;
                     result.chosenNvramLen = dtSum.chosenNvramLen;
                     result.chosenZeroLenProps = dtSum.chosenZeroLenProps;
+                    result.hasArmIoNode = dtSum.hasArmIoNode;
+                    result.armIoNodesScanned = dtSum.armIoNodesScanned;
+                    result.armIoClockPropsPatched = dtSum.armIoClockPropsPatched;
+                    result.hasWdtNode = dtSum.hasWdtNode;
+                    result.wdtClockBeforeHz = dtSum.wdtClockBeforeHz;
+                    result.wdtClockAfterHz = dtSum.wdtClockAfterHz;
+                    result.wdtRegPhys = dtSum.wdtRegPhys;
+                    result.wdtRegSize = dtSum.wdtRegSize;
+                    result.armIoPatchedNodesList = dtSum.armIoPatchedNodesList;
                 } else if (!dtSum.valid) {
                     DualLogger::instance().log(
                         LogStream::UartKernel,
@@ -1918,6 +2112,57 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                 if (!foundChosen) {
                     oss << " /chosen=NOT_FOUND";
                 }
+
+                bool foundArmIo = false;
+                for (const auto& child : ramRoot.children) {
+                    const DtProperty* pName = findDtProp(child, "name");
+                    if (!pName || readDtCString(pName->value) != "arm-io") continue;
+                    foundArmIo = true;
+                    const DtNode* wdtPtr = nullptr;
+                    uint32_t armIoTotal = 0U;
+                    uint32_t armIoStillZero = 0U;
+                    auto scanArmIoRam = [&](auto& self, const DtNode& n) -> void {
+                        armIoTotal++;
+                        const DtProperty* nm = findDtProp(n, "name");
+                        const std::string nStr = nm ? readDtCString(nm->value) : std::string();
+                        const std::string cStr = readDtCompatList(findDtProp(n, "compatible"));
+                        if (wdtPtr == nullptr && isWdtDeviceNode(nStr, cStr)) {
+                            wdtPtr = &n;
+                        }
+                        if (const DtProperty* pClk = findDtProp(n, "clock-frequency")) {
+                            if (pClk->value.size() <= 8U && readDtUint(*pClk) == 0ULL) {
+                                armIoStillZero++;
+                            }
+                        }
+                        for (const auto& ch : n.children) {
+                            self(self, ch);
+                        }
+                    };
+                    scanArmIoRam(scanArmIoRam, child);
+                    oss << " /arm-io(nodes=" << armIoTotal
+                        << ",patchedClocks=" << result.armIoClockPropsPatched;
+                    if (!result.armIoPatchedNodesList.empty()) {
+                        oss << "[" << result.armIoPatchedNodesList << "]";
+                    }
+                    oss << ",zeroClocksLeft=" << armIoStillZero;
+                    if (wdtPtr != nullptr) {
+                        uint64_t rbWdtPhys = 0ULL, rbWdtSize = 0ULL;
+                        resolveArmIoRegRegion(child, *wdtPtr, rbWdtPhys, rbWdtSize);
+                        const DtProperty* rbClk = findDtProp(*wdtPtr, "clock-frequency");
+                        const uint64_t rbClkHz = rbClk ? readDtUint(*rbClk) : 0ULL;
+                        oss << ",wdt=OK(reg=0x" << std::hex << rbWdtPhys
+                            << "+0x" << rbWdtSize << std::dec
+                            << ",clk=" << rbClkHz
+                            << ",comp=\"" << readDtCompatList(findDtProp(*wdtPtr, "compatible")) << "\")";
+                    } else {
+                        oss << ",wdt=MISSING";
+                    }
+                    oss << ")";
+                    break;
+                }
+                if (!foundArmIo) {
+                    oss << " /arm-io=NOT_FOUND";
+                }
                 dtReadbackDiag = oss.str();
             } else {
                 dtReadbackDiag = "ramParse=FAILED (header/node invalid at rbDtPhys)";
@@ -1925,12 +2170,12 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
         }
     }
 
-    char dtLogBuf[512];
+    char dtLogBuf[1024];
     if (result.hasDeviceTree) {
         std::snprintf(dtLogBuf, sizeof(dtLogBuf),
                       "DT=%s VA=0x%llx PA=0x%llx len=%u extFlagsCleared=%u clockPropsPatched=%u "
                       "cpus=%u cpu0=%s reg=0x%llx id=%u tb=%llu state=\"%s\"%s "
-                      "chosenPatched=%u randomSeedLen=%u nvramLen=%u",
+                      "chosenPatched=%u randomSeedLen=%u nvramLen=%u armIoNodes=%u armIoClocksPatched=%u wdt=%s(clk=%llu)",
                       result.deviceTreeModel.c_str(),
                       static_cast<unsigned long long>(argsReadBack.deviceTreeP),
                       static_cast<unsigned long long>(dtPhys),
@@ -1946,7 +2191,11 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                       result.cpu0StatePatched ? "(patched->running)" : "",
                       result.chosenPatchedProps,
                       result.chosenRandomSeedLen,
-                      result.chosenNvramLen);
+                      result.chosenNvramLen,
+                      result.armIoNodesScanned,
+                      result.armIoClockPropsPatched,
+                      result.hasWdtNode ? "OK" : "MISSING",
+                      static_cast<unsigned long long>(result.wdtClockAfterHz));
     } else {
         std::snprintf(dtLogBuf, sizeof(dtLogBuf), "no DT");
     }

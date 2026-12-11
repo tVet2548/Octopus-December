@@ -67,6 +67,15 @@ struct LoadedXnuImage {
     uint32_t chosenPatchedProps = 0;
     uint32_t chosenNvramLen = 0;
     uint32_t chosenZeroLenProps = 0;
+    bool hasArmIoNode = false;
+    uint32_t armIoNodesScanned = 0;
+    uint32_t armIoClockPropsPatched = 0;
+    bool hasWdtNode = false;
+    uint64_t wdtClockBeforeHz = 0;
+    uint64_t wdtClockAfterHz = 0;
+    uint64_t wdtRegPhys = 0;
+    uint64_t wdtRegSize = 0;
+    std::string armIoPatchedNodesList;
     std::string errorMessage;
 };
 

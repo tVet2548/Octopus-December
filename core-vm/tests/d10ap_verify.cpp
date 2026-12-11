@@ -2867,7 +2867,231 @@ int main() {
         std::cout << "Part M ApplePMGR (/arm-io/pmgr optional-bridge-mask + PMGR PS/PLL + T8010 ACC DVFM MMIO) OK\n";
     }
 
+    // Part N: AppleInterruptController /arm-io/aic `ipid-mask` 40->44 expansion + dynamic AIC MMIO binding
+    {
+        auto makeU64PairN = [](uint64_t a, uint64_t b) {
+            std::vector<uint8_t> out = makeU64(a);
+            const auto tail = makeU64(b);
+            out.insert(out.end(), tail.begin(), tail.end());
+            return out;
+        };
+        auto makeRangesN = [](uint64_t child, uint64_t parent, uint64_t len) {
+            std::vector<uint8_t> out = makeU64(child);
+            const auto p = makeU64(parent);
+            const auto l = makeU64(len);
+            out.insert(out.end(), p.begin(), p.end());
+            out.insert(out.end(), l.begin(), l.end());
+            return out;
+        };
+
+        std::vector<uint8_t> mask40;
+        for (uint32_t i = 0; i < 10U; ++i) {
+            appendLe32(mask40, 0xA5A50000U | i);
+        }
+        assert(mask40.size() == 40U);
+
+        DtNode rootN1;
+        rootN1.props = {
+            {"name", makeBytes("device-tree")},
+            {"model", makeBytes("iPhone9,1")},
+            {"compatible", makeBytes("iPhone9,1\0D10AP\0AppleARM")},
+        };
+        DtNode cpu0N1;
+        cpu0N1.props = {
+            {"name", makeBytes("cpu0")},
+            {"device_type", makeBytes("cpu")},
+            {"reg", makeU32(0)},
+            {"cpu-id", makeU32(0)},
+            {"state", makeBytes("running")},
+            {"timebase-frequency", makeU32(24000000U)},
+            {"clock-frequency", makeU32(2340000000U)},
+        };
+        DtNode cpusN1;
+        cpusN1.props = {{"name", makeBytes("cpus")}};
+        cpusN1.children = {cpu0N1};
+
+        DtNode aicN1;
+        aicN1.props = {
+            {"name", makeBytes("aic")},
+            {"compatible", makeBytes("aic,1")},
+            {"reg", makeU64PairN(0x0E100000ULL, 0x10000ULL)}, // maps to 0x20E100000 (collides with kD10ApTimerBase if static!)
+            {"aic-version", makeU32(2U)},
+            {"ipid-mask", mask40, true}, // external flag bit also set -> must be cleared
+        };
+        DtNode armIoN1;
+        armIoN1.props = {
+            {"name", makeBytes("arm-io")},
+            {"ranges", makeRangesN(0ULL, 0x200000000ULL, 0x20000000ULL)},
+        };
+        armIoN1.children = {aicN1};
+        rootN1.children = {cpusN1, armIoN1};
+
+        std::vector<uint8_t> dtBlobN1;
+        serializeDt(rootN1, dtBlobN1);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobN1.data()), static_cast<std::streamsize>(dtBlobN1.size()));
+        }
+
+        const LoadedXnuImage imgN1 = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgN1.ok);
+        assert(imgN1.hasAicNode);
+        assert(imgN1.aicRegPhys == 0x20E100000ULL);
+        assert(imgN1.aicRegSize == 0x10000ULL);
+        assert(imgN1.aicIpidMaskLenBefore == 40U);
+        assert(imgN1.aicIpidMaskLenAfter == 44U);
+
+        DtNode ramDtN1;
+        size_t posN1 = 0U;
+        assert(parseDt(ram.data() + (imgN1.deviceTreePhys - kGuestDramBase), imgN1.deviceTreeBytes, posN1, ramDtN1));
+        assert(posN1 == imgN1.deviceTreeBytes);
+        const DtNode* ramArmIoN1 = nullptr;
+        for (const auto& c : ramDtN1.children) {
+            const auto* nm = findProp(c, "name");
+            if (nm && std::string(reinterpret_cast<const char*>(nm->val.data())) == "arm-io") {
+                ramArmIoN1 = &c;
+                break;
+            }
+        }
+        assert(ramArmIoN1 && ramArmIoN1->children.size() == 1U);
+        const DtNode& ramAicN1 = ramArmIoN1->children[0];
+        const auto* rbIpidN1 = findProp(ramAicN1, "ipid-mask");
+        assert(rbIpidN1 && !rbIpidN1->externalFlag);
+        assert(rbIpidN1->val.size() == 44U);
+        assert(std::memcmp(rbIpidN1->val.data(), mask40.data(), 40U) == 0);
+        assert(readLe32(rbIpidN1->val.data() + 40U) == 0U);
+
+        {
+            std::ifstream logIn(tempRoot / "logs" / "uart_kernel.log");
+            std::string allLogs((std::istreambuf_iterator<char>(logIn)), std::istreambuf_iterator<char>());
+            assert(allLogs.find("aic=OK(reg=0x20e100000+0x10000,ipidMask=40->44)") != std::string::npos);
+        }
+
+        // Scenario N2: 48-byte ipid-mask is preserved intact without truncation
+        DtNode rootN2 = rootN1;
+        std::vector<uint8_t> mask48 = mask40;
+        appendLe32(mask48, 0x11223344U);
+        appendLe32(mask48, 0x55667788U);
+        rootN2.children[1].children[0].props[4].val = mask48;
+        rootN2.children[1].children[0].props[4].externalFlag = false;
+        std::vector<uint8_t> dtBlobN2;
+        serializeDt(rootN2, dtBlobN2);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobN2.data()), static_cast<std::streamsize>(dtBlobN2.size()));
+        }
+        const LoadedXnuImage imgN2 = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgN2.ok);
+        assert(imgN2.aicIpidMaskLenBefore == 48U);
+        assert(imgN2.aicIpidMaskLenAfter == 48U);
+
+        // Scenario N3: Restore 40-byte DT and boot ARM64 mini-Mach-O verifying AIC at 0x20E100000
+        // reports numExtInts=352 ((352+31)>>5 * 4 == 44) and handles IRQ bank 10 (IRQs 320..351).
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobN1.data()), static_cast<std::streamsize>(dtBlobN1.size()));
+        }
+        auto emitMov64 = [](std::vector<uint32_t>& out, uint32_t rd, uint64_t val) {
+            out.push_back(0xD2800000U | ((val & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2A00000U | (((val >> 16) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2C00000U | (((val >> 32) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2E00000U | (((val >> 48) & 0xFFFFU) << 5) | rd);
+        };
+        auto emitB = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x14000000U | (static_cast<uint32_t>(disp) & 0x03FFFFFFU);
+        };
+        auto emitBne = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x54000000U | ((static_cast<uint32_t>(disp) & 0x7FFFFU) << 5) | 1U;
+        };
+
+        std::vector<uint32_t> code;
+        std::vector<size_t> failSites;
+        auto pushFailBne = [&]() {
+            failSites.push_back(code.size());
+            code.push_back(0U);
+        };
+
+        // 1. Read AIC_CAP0 (0x20E100004): expect (w0 & 0x3FF) == 352 and ((352+31)>>5)*4 == 44
+        emitMov64(code, 0U, 0x20E100004ULL);
+        code.push_back(0xB9400008U); // LDR W8, [X0]
+        code.push_back(0x12002508U); // AND W8, W8, #0x3FF
+        emitMov64(code, 9U, 352ULL);
+        code.push_back(0x6B09011FU); // CMP W8, W9
+        pushFailBne();
+
+        // 2. Write & read bank-10 mask clear/set (0x20E1041A8 = 0x4180 + 10*4) and targetCpu[325] (0x20E103514)
+        emitMov64(code, 0U, 0x20E1041A8ULL);
+        emitMov64(code, 1U, 0x00000020ULL); // unmask bit 5 of bank 10 (IRQ 325)
+        code.push_back(0xB9000001U); // STR W1, [X0]
+        emitMov64(code, 0U, 0x20E104128ULL); // 0x4100 + 10*4
+        code.push_back(0xB9400008U); // LDR W8, [X0]
+        emitMov64(code, 9U, 0xFFFFFFDFULL);
+        code.push_back(0x6B09011FU); // CMP W8, W9
+        pushFailBne();
+
+        emitMov64(code, 0U, 0x20E103514ULL); // 0x3000 + 325*4
+        emitMov64(code, 1U, 0x00000003ULL);
+        code.push_back(0xB9000001U); // STR W1, [X0]
+        code.push_back(0xB9400008U); // LDR W8, [X0]
+        code.push_back(0x6B01011FU); // CMP W8, W1
+        pushFailBne();
+
+        // Print "AI\n"
+        emitMov64(code, 19U, 0x20A0C0020ULL);
+        code.push_back(0xD280082AU); // 'A'
+        code.push_back(0xB900026AU);
+        code.push_back(0xD280092AU); // 'I'
+        code.push_back(0xB900026AU);
+        code.push_back(0xD280014AU); // '\n'
+        code.push_back(0xB900026AU);
+        const size_t okWaitIdx = code.size();
+        code.push_back(0xD503207FU); // WFI
+        code.push_back(emitB(code.size(), okWaitIdx));
+
+        const size_t failIdx = code.size();
+        for (size_t s : failSites) code[s] = emitBne(s, failIdx);
+        emitMov64(code, 19U, 0x20A0C0020ULL);
+        code.push_back(0xD28008CAU); // 'F'
+        code.push_back(0xB900026AU);
+        code.push_back(0xD280014AU); // '\n'
+        code.push_back(0xB900026AU);
+        const size_t failWaitIdx = code.size();
+        code.push_back(0xD503207FU);
+        code.push_back(emitB(code.size(), failWaitIdx));
+
+        const auto aicN3MachO = buildMiniArm64MachO(code);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(aicN3MachO.data()), static_cast<std::streamsize>(aicN3MachO.size()));
+        }
+        assert(vm.start(cfg));
+        bool sawAi = false;
+        for (int i = 0; i < 60; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] AI")) {
+                    sawAi = true;
+                    break;
+                }
+                if (endsWith(l, "] F")) {
+                    std::cerr << "ARM64 Part N AIC MMIO regression hit FAIL branch: " << l << "\n";
+                    return 1;
+                }
+            }
+            if (sawAi) break;
+        }
+        assert(sawAi);
+        vm.stop();
+        std::cout << "Part N AppleInterruptController (/arm-io/aic ipid-mask 40->44 + dynamic AIC MMIO) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK\n";
     return 0;
 }

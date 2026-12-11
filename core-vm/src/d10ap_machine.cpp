@@ -552,6 +552,15 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
         wdtRegs_.sizeBytes = (loadedKernel_.hasWdtNode && loadedKernel_.wdtRegSize > 0ULL)
             ? std::max<uint64_t>(loadedKernel_.wdtRegSize, 0x4000ULL)
             : kD10ApWdtSize;
+        aicRegs_.basePhys = (loadedKernel_.hasAicNode && loadedKernel_.aicRegPhys != 0ULL)
+            ? loadedKernel_.aicRegPhys
+            : kD10ApAicBase;
+        aicRegs_.sizeBytes = (loadedKernel_.hasAicNode && loadedKernel_.aicRegSize > 0ULL)
+            ? std::max<uint64_t>(loadedKernel_.aicRegSize, kD10ApAicSize)
+            : kD10ApAicSize;
+        aic_.numExtInts = (loadedKernel_.hasAicNode && loadedKernel_.aicIpidMaskLenAfter >= 4U)
+            ? std::min<uint32_t>(512U, (loadedKernel_.aicIpidMaskLenAfter / 4U) * 32U)
+            : 256U;
     }
 
     // Bind lazy POSIX pread() NVMe backing to ios11_rootfs.img (0 extra RAM)
@@ -1038,14 +1047,19 @@ SnapshotResult D10ApMachine::loadSnapshot(const std::string& snapshotPath, const
         vcpu0Snapshot_.mairEl1 = hdr.cpuMair;
         vcpu0Snapshot_.sctlrEl1 = hdr.cpuSctlr;
         vcpu0Snapshot_.vbarEl1 = hdr.cpuVbar;
+        aic_.irqPending.fill(0U);
+        aic_.irqMask.fill(0xFFFFFFFFU);
         std::memcpy(aic_.irqPending.data(), hdr.aicPending, sizeof(hdr.aicPending));
         std::memcpy(aic_.irqMask.data(), hdr.aicMask, sizeof(hdr.aicMask));
         aic_.targetCpu.fill(1U);
+        aic_.numExtInts = 256U;
         aicHasPending_.store(recomputeAicPendingLocked(), std::memory_order_release);
         wdtRegs_.regs.fill(0U);
         wdtRegs_.initializedLogged = false;
         wdtRegs_.basePhys = kD10ApWdtBase;
         wdtRegs_.sizeBytes = kD10ApWdtSize;
+        aicRegs_.basePhys = kD10ApAicBase;
+        aicRegs_.sizeBytes = kD10ApAicSize;
     }
 
     paravirtStubs_.reset(cfg.dummyStubsEnabled, cfg.hostWifiSlirp);
@@ -1478,7 +1492,7 @@ bool D10ApMachine::translateWithTlb(uint64_t addr, Arm64VcpuState& cpu,
 }
 
 bool D10ApMachine::recomputeAicPendingLocked() const {
-    for (uint32_t w = 0; w < 8; ++w) {
+    for (uint32_t w = 0; w < aic_.irqPending.size(); ++w) {
         if ((aic_.irqPending[w] & ~aic_.irqMask[w]) != 0U) {
             return true;
         }
@@ -1487,7 +1501,7 @@ bool D10ApMachine::recomputeAicPendingLocked() const {
 }
 
 void D10ApMachine::raiseAicIrq(uint32_t irqNum) {
-    if (irqNum >= 256) return;
+    if (irqNum >= aic_.numExtInts || irqNum >= aic_.irqPending.size() * 32U) return;
     std::lock_guard<std::mutex> lock(stateMutex_);
     const uint32_t word = irqNum / 32U;
     const uint32_t bit = irqNum % 32U;
@@ -1503,7 +1517,7 @@ bool D10ApMachine::hasPendingAicIrq() const {
 
 uint32_t D10ApMachine::popAicIrq() {
     std::lock_guard<std::mutex> lock(stateMutex_);
-    for (uint32_t w = 0; w < 8; ++w) {
+    for (uint32_t w = 0; w < aic_.irqPending.size(); ++w) {
         const uint32_t active = aic_.irqPending[w] & ~aic_.irqMask[w];
         if (active != 0) {
             const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(active));
@@ -1787,23 +1801,23 @@ uint64_t D10ApMachine::readPhysicalAtPa(uint64_t paddr, uint8_t sizeBytes, const
         return readSlirpNicMmio(paddr - kD10ApSlirpNicBase);
     }
 
-    if (paddr >= kD10ApAicBase && paddr < kD10ApAicBase + kD10ApAicSize) {
-        const uint64_t off = paddr - kD10ApAicBase;
-        if (off == 0x0000) return (1ULL << 16) | 256ULL;
-        if (off == 0x0004) return 256ULL;
+    if (paddr >= aicRegs_.basePhys && paddr < aicRegs_.basePhys + aicRegs_.sizeBytes) {
+        const uint64_t off = paddr - aicRegs_.basePhys;
+        if (off == 0x0000) return (1ULL << 16) | static_cast<uint64_t>(aic_.numExtInts);
+        if (off == 0x0004) return (1ULL << 16) | static_cast<uint64_t>(aic_.numExtInts);
         if (off == 0x0010 || off == 0x2000) return cpu ? cpu->cpuId : 0ULL;
         if (off == 0x2004) return popAicIrq();
         std::lock_guard<std::mutex> lock(stateMutex_);
-        if (off >= 0x3000 && off < 0x3400) {
+        if (off >= 0x3000 && off < 0x3800) {
             return aic_.targetCpu[static_cast<size_t>((off - 0x3000) / 4)];
         }
-        if ((off >= 0x4000 && off < 0x4020) || (off >= 0x4080 && off < 0x40A0) ||
-            (off >= 0x4200 && off < 0x4220)) {
-            const size_t w = static_cast<size_t>((off & 0x1FULL) / 4);
+        if ((off >= 0x4000 && off < 0x4040) || (off >= 0x4080 && off < 0x40C0) ||
+            (off >= 0x4200 && off < 0x4240)) {
+            const size_t w = static_cast<size_t>((off & 0x3FULL) / 4);
             return aic_.irqPending[w];
         }
-        if ((off >= 0x4100 && off < 0x4120) || (off >= 0x4180 && off < 0x41A0)) {
-            const size_t w = static_cast<size_t>((off & 0x1FULL) / 4);
+        if ((off >= 0x4100 && off < 0x4140) || (off >= 0x4180 && off < 0x41C0)) {
+            const size_t w = static_cast<size_t>((off & 0x3FULL) / 4);
             return aic_.irqMask[w];
         }
         return 0;
@@ -1882,22 +1896,22 @@ void D10ApMachine::writePhysicalAtPa(uint64_t paddr, uint64_t value, uint8_t siz
         return;
     }
 
-    if (paddr >= kD10ApAicBase && paddr < kD10ApAicBase + kD10ApAicSize) {
-        const uint64_t off = paddr - kD10ApAicBase;
+    if (paddr >= aicRegs_.basePhys && paddr < aicRegs_.basePhys + aicRegs_.sizeBytes) {
+        const uint64_t off = paddr - aicRegs_.basePhys;
         std::lock_guard<std::mutex> lock(stateMutex_);
-        if (off >= 0x3000 && off < 0x3400) {
+        if (off >= 0x3000 && off < 0x3800) {
             const size_t idx = static_cast<size_t>((off - 0x3000) / 4);
             aic_.targetCpu[idx] = static_cast<uint32_t>(value);
-        } else if (off >= 0x4100 && off < 0x4120) {
+        } else if (off >= 0x4100 && off < 0x4140) {
             const size_t w = static_cast<size_t>((off - 0x4100) / 4);
             aic_.irqMask[w] |= static_cast<uint32_t>(value);
-        } else if (off >= 0x4180 && off < 0x41A0) {
+        } else if (off >= 0x4180 && off < 0x41C0) {
             const size_t w = static_cast<size_t>((off - 0x4180) / 4);
             aic_.irqMask[w] &= ~static_cast<uint32_t>(value);
-        } else if (off >= 0x4000 && off < 0x4020) {
+        } else if (off >= 0x4000 && off < 0x4040) {
             const size_t w = static_cast<size_t>((off - 0x4000) / 4);
             aic_.irqPending[w] |= static_cast<uint32_t>(value);
-        } else if (off >= 0x4080 && off < 0x40A0) {
+        } else if (off >= 0x4080 && off < 0x40C0) {
             const size_t w = static_cast<size_t>((off - 0x4080) / 4);
             aic_.irqPending[w] &= ~static_cast<uint32_t>(value);
         }

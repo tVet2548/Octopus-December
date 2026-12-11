@@ -599,6 +599,16 @@ def _is_pmgr_device_node(node_name: str, compat_csv: str) -> bool:
     )
 
 
+def _is_aic_device_node(node_name: str, compat_csv: str) -> bool:
+    if node_name == "aic" or node_name.startswith("aic@"):
+        return True
+    return (
+        "aic," in compat_csv
+        or "aic-t8010" in compat_csv
+        or "aic-s5l" in compat_csv
+    )
+
+
 def patch_apple_devicetree_clocks(
     blob: bytes,
     timebase_hz: int = APPLE_A10_TIMEBASE_HZ,
@@ -708,6 +718,14 @@ def patch_apple_devicetree_clocks(
                             if opt_b is None or len(opt_b) < 4 or (cur_mask & missing_mask) != missing_mask:
                                 _set_ordered_prop(props, "optional-bridge-mask", struct.pack("<I", cur_mask | missing_mask))
                                 patched_count += 1
+                if _is_aic_device_node(node_name, compat_csv):
+                    ipid_b = _find_ordered_prop(props, "ipid-mask")
+                    if ipid_b is None:
+                        _set_ordered_prop(props, "ipid-mask", b"\x00" * 44)
+                        patched_count += 1
+                    elif len(ipid_b) < 44:
+                        _set_ordered_prop(props, "ipid-mask", ipid_b + b"\x00" * (44 - len(ipid_b)))
+                        patched_count += 1
                 for ch in node["children"]:
                     _walk_arm_io(ch)
 
@@ -968,6 +986,8 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
     pmgr_found = False
     pmgr_bridge_count = 0
     pmgr_optional_bridge_mask = 0
+    aic_found = False
+    aic_ipid_mask_len = 0
     arm_io_zero_clock_nodes: List[str] = []
 
     for child in root["children"]:
@@ -984,6 +1004,7 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
         def _inspect_arm_io(n: Dict[str, Any]) -> None:
             nonlocal arm_io_nodes_count, wdt_found, wdt_clock_hz, wdt_clock_ids
             nonlocal pmgr_found, pmgr_bridge_count, pmgr_optional_bridge_mask
+            nonlocal aic_found, aic_ipid_mask_len
             arm_io_nodes_count += 1
             nprops = n["props"]
             n_str = nprops.get("name", b"").split(b"\x00", 1)[0].decode("ascii", errors="replace")
@@ -1003,6 +1024,9 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
                 pmgr_found = True
                 pmgr_bridge_count = _decode_dt_uint(nprops.get("#bridges", b""))
                 pmgr_optional_bridge_mask = _decode_dt_uint(nprops.get("optional-bridge-mask", b""))
+            if _is_aic_device_node(n_str, comp_str):
+                aic_found = True
+                aic_ipid_mask_len = len(nprops.get("ipid-mask", b""))
             for ch in n["children"]:
                 _inspect_arm_io(ch)
 
@@ -1054,6 +1078,8 @@ def parse_apple_devicetree(blob: bytes) -> Dict[str, Any]:
         "pmgr_found": pmgr_found,
         "pmgr_bridge_count": pmgr_bridge_count,
         "pmgr_optional_bridge_mask": pmgr_optional_bridge_mask,
+        "aic_found": aic_found,
+        "aic_ipid_mask_len": aic_ipid_mask_len,
         "arm_io_zero_clock_nodes": arm_io_zero_clock_nodes,
     }
 
@@ -1831,6 +1857,14 @@ def run_self_test() -> None:
                     ],
                     [],
                 ),
+                _serialize_adt_node(
+                    [
+                        ("name", b"aic\x00"),
+                        ("compatible", b"aic,1\x00"),
+                        ("ipid-mask", struct.pack("<10I", *([0xAAAAAAAA] * 10))),
+                    ],
+                    [],
+                ),
             ],
         )
         zero_dt = _serialize_adt_node(
@@ -1838,8 +1872,8 @@ def run_self_test() -> None:
             [_serialize_adt_node([("name", b"cpus\x00")], [cpu0_zero, cpu1_zero64]), arm_io_zero],
         )
         patched_zero_dt, patched_cnt = patch_apple_devicetree_clocks(zero_dt)
-        # cpu0(2 updated + 4 created=6) + cpu1(2 updated + 4 created=6) + wdt(clock-frequency created=1) + spi0(1) + pmgr(optional-bridge-mask=1) + clock-frequencies(66) = 81
-        assert patched_cnt == 81
+        # cpu0(2 updated + 4 created=6) + cpu1(2 updated + 4 created=6) + wdt(clock-frequency created=1) + spi0(1) + pmgr(optional-bridge-mask=1) + aic(ipid-mask=1) + clock-frequencies(66) = 82
+        assert patched_cnt == 82
         patched_zero_dt, patched_chosen_cnt = patch_apple_devicetree_chosen(patched_zero_dt)
         assert patched_chosen_cnt >= 7  # created /chosen + 6 core properties
         parsed_zero_dt = parse_apple_devicetree(patched_zero_dt)
@@ -1856,10 +1890,16 @@ def run_self_test() -> None:
         assert parsed_zero_dt["pmgr_found"] is True
         assert parsed_zero_dt["pmgr_bridge_count"] == 4
         assert parsed_zero_dt["pmgr_optional_bridge_mask"] == 0xE
+        assert parsed_zero_dt["aic_found"] is True
+        assert parsed_zero_dt["aic_ipid_mask_len"] == 44
         assert parsed_zero_dt["arm_io_zero_clock_nodes"] == []
         assert parsed_zero_dt["chosen_found"] is True
         assert parsed_zero_dt["chosen_random_seed_len"] == CHOSEN_RANDOM_SEED_BYTES
         assert parsed_zero_dt["chosen_random_seed_nonzero"] is True
+        aic_props = dict(_parse_adt_node_ordered(patched_zero_dt, 0, 0)[0]["children"][1]["children"][4]["props"])
+        assert len(aic_props["ipid-mask"]) == 44
+        assert aic_props["ipid-mask"][:40] == struct.pack("<10I", *([0xAAAAAAAA] * 10))
+        assert aic_props["ipid-mask"][40:44] == b"\x00\x00\x00\x00"
         # Verify 64-bit property length preserved on cpu1 & created 8B on cpu0 fixed-frequency, 64-bit on spi0, and i2c0 preserved
         ordered_root, _ = _parse_adt_node_ordered(patched_zero_dt, 0, 0)
         cpu0_props = dict(ordered_root["children"][0]["children"][0]["props"])

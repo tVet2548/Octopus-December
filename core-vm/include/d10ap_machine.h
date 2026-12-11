@@ -216,14 +216,20 @@ private:
     };
 
     struct AicState {
-        std::array<uint32_t, 8> irqPending{};
-        std::array<uint32_t, 8> irqMask{};
-        std::array<uint32_t, 256> targetCpu{};
+        std::array<uint32_t, 16> irqPending{};
+        std::array<uint32_t, 16> irqMask{};
+        std::array<uint32_t, 512> targetCpu{};
+        uint32_t numExtInts = 256U;
 
         AicState() {
             irqMask.fill(0xFFFFFFFFU);
             targetCpu.fill(1U);
         }
+    };
+
+    struct AicMmioRegs {
+        uint64_t basePhys = kD10ApAicBase;
+        uint64_t sizeBytes = kD10ApAicSize;
     };
 
     struct NvmeMmioRegs {
@@ -328,6 +334,7 @@ private:
     NvmeMmioRegs nvmeRegs_{};
     SlirpNicMmioRegs slirpNicRegs_{};
     WdtMmioRegs wdtRegs_{};
+    AicMmioRegs aicRegs_{};
     Arm64VcpuState vcpu0Snapshot_{};
     std::array<uint32_t, 8> uartRegs_{};
 

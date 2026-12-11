@@ -89,6 +89,11 @@ struct LoadedXnuImage {
     uint32_t pmgrBridgeCount = 0;
     uint32_t pmgrOptionalBridgeMaskBefore = 0;
     uint32_t pmgrOptionalBridgeMaskAfter = 0;
+    bool hasAicNode = false;
+    uint64_t aicRegPhys = 0;
+    uint64_t aicRegSize = 0;
+    uint32_t aicIpidMaskLenBefore = 0;
+    uint32_t aicIpidMaskLenAfter = 0;
     std::string armIoPatchedNodesList;
     std::string errorMessage;
 };

@@ -285,6 +285,11 @@ struct DeviceTreeSummary {
     uint32_t pmgrOptionalBridgeMaskBefore = 0;
     uint32_t pmgrOptionalBridgeMaskAfter = 0;
     bool pmgrHasBridgeSettings = false;
+    bool hasAicNode = false;
+    uint64_t aicRegPhys = 0;
+    uint64_t aicRegSize = 0;
+    uint32_t aicIpidMaskLenBefore = 0;
+    uint32_t aicIpidMaskLenAfter = 0;
     std::string armIoPatchedNodesList;
 };
 
@@ -522,6 +527,15 @@ bool isPmgrDeviceNode(const std::string& nodeName, const std::string& compatList
            compatList.find("pmgr-s5l") != std::string::npos;
 }
 
+bool isAicDeviceNode(const std::string& nodeName, const std::string& compatList) {
+    if (nodeName == "aic" || nodeName.rfind("aic@", 0) == 0) {
+        return true;
+    }
+    return compatList.find("aic,") != std::string::npos ||
+           compatList.find("aic-t8010") != std::string::npos ||
+           compatList.find("aic-s5l") != std::string::npos;
+}
+
 void resolveArmIoRegRegion(const DtNode& armIoNode, const DtNode& devNode,
                            uint64_t& outPhysBase, uint64_t& outSize) {
     outPhysBase = 0ULL;
@@ -700,6 +714,32 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
             out.pmgrOptionalBridgeMaskAfter = static_cast<uint32_t>(readDtUint(*pOptAfter));
         } else {
             out.pmgrOptionalBridgeMaskAfter = maskBefore;
+        }
+    }
+
+    if (isAicDeviceNode(nodeName, compatList)) {
+        out.hasAicNode = true;
+        resolveArmIoRegRegion(armIoRoot, node, out.aicRegPhys, out.aicRegSize);
+        DtProperty* pIpidMask = findDtPropMut(node, "ipid-mask");
+        if (pIpidMask) {
+            out.aicIpidMaskLenBefore = static_cast<uint32_t>(pIpidMask->value.size());
+            // AppleInterruptController::start() (AppleInterruptController.cpp:126) checks
+            // ipid-mask byte length == ((numExtInts + 31) >> 5) * 4.
+            // Expand undersized < 44-byte masks (e.g. 40 bytes on D10AP) to 44 bytes while
+            // preserving existing mask words verbatim.
+            if (prepareForBoot && pIpidMask->value.size() < 44U) {
+                pIpidMask->value.resize(44U, 0U);
+                pIpidMask->rawLengthFlags = static_cast<uint32_t>(pIpidMask->value.size() & 0x7FFFFFFFU);
+                modified = true;
+                patchedNames.push_back(nodeName + ":ipid-mask");
+            }
+            out.aicIpidMaskLenAfter = static_cast<uint32_t>(pIpidMask->value.size());
+        } else if (prepareForBoot) {
+            setDtPropValue(node, "ipid-mask", std::vector<uint8_t>(44U, 0U));
+            out.aicIpidMaskLenBefore = 0U;
+            out.aicIpidMaskLenAfter = 44U;
+            modified = true;
+            patchedNames.push_back(nodeName + ":ipid-mask");
         }
     }
 
@@ -2151,6 +2191,11 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     result.pmgrBridgeCount = dtSum.pmgrBridgeCount;
                     result.pmgrOptionalBridgeMaskBefore = dtSum.pmgrOptionalBridgeMaskBefore;
                     result.pmgrOptionalBridgeMaskAfter = dtSum.pmgrOptionalBridgeMaskAfter;
+                    result.hasAicNode = dtSum.hasAicNode;
+                    result.aicRegPhys = dtSum.aicRegPhys;
+                    result.aicRegSize = dtSum.aicRegSize;
+                    result.aicIpidMaskLenBefore = dtSum.aicIpidMaskLenBefore;
+                    result.aicIpidMaskLenAfter = dtSum.aicIpidMaskLenAfter;
                     result.armIoPatchedNodesList = dtSum.armIoPatchedNodesList;
                 } else if (!dtSum.valid) {
                     DualLogger::instance().log(
@@ -2370,6 +2415,7 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     foundArmIo = true;
                     const DtNode* wdtPtr = nullptr;
                     const DtNode* pmgrPtr = nullptr;
+                    const DtNode* aicPtr = nullptr;
                     uint32_t armIoTotal = 0U;
                     uint32_t armIoStillZero = 0U;
                     auto scanArmIoRam = [&](auto& self, const DtNode& n) -> void {
@@ -2382,6 +2428,9 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                         }
                         if (pmgrPtr == nullptr && isPmgrDeviceNode(nStr, cStr)) {
                             pmgrPtr = &n;
+                        }
+                        if (aicPtr == nullptr && isAicDeviceNode(nStr, cStr)) {
+                            aicPtr = &n;
                         }
                         if (const DtProperty* pClk = findDtProp(n, "clock-frequency")) {
                             if (pClk->value.size() <= 8U && readDtUint(*pClk) == 0ULL) {
@@ -2452,6 +2501,18 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                             << ",bridgeSettings=" << (rbSingleBs ? "single" : "per-bridge") << ")";
                     } else {
                         oss << ",pmgr=MISSING";
+                    }
+                    if (aicPtr != nullptr) {
+                        uint64_t rbAicPhys = 0ULL, rbAicSize = 0ULL;
+                        resolveArmIoRegRegion(child, *aicPtr, rbAicPhys, rbAicSize);
+                        const DtProperty* rbIpid = findDtProp(*aicPtr, "ipid-mask");
+                        const size_t rbIpidLen = rbIpid ? rbIpid->value.size() : 0U;
+                        oss << ",aic=OK(reg=0x" << std::hex << rbAicPhys
+                            << "+0x" << rbAicSize << std::dec
+                            << ",ipidMask=" << result.aicIpidMaskLenBefore
+                            << "->" << rbIpidLen << ")";
+                    } else {
+                        oss << ",aic=MISSING";
                     }
                     oss << ")";
                     break;

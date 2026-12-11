@@ -97,6 +97,22 @@ private:
 
     static constexpr size_t kTraceRingCapacity = 256U;
 
+    struct SwTlbEntry {
+        uint64_t vaPage = ~0ULL;
+        uint64_t epoch = 0ULL;
+        uint64_t paPage = 0ULL;
+        uint8_t* hostPtr = nullptr;
+    };
+
+    struct SwTlbCache {
+        static constexpr size_t kEntries = 1024U;
+        std::array<SwTlbEntry, kEntries> entries{};
+        uint64_t ifetchVaPage = ~0ULL;
+        uint64_t ifetchEpoch = 0ULL;
+        uint64_t ifetchDramOffPage = ~0ULL;
+        const uint8_t* ifetchHostPage = nullptr;
+    };
+
     struct Arm64VcpuState {
         uint32_t cpuId = 0;
         uint64_t mpidrEl1 = 0x80000000ULL;
@@ -154,6 +170,8 @@ private:
         std::string lastTrapPanic;
         bool wfiWaiting = false;
         bool halted = false;
+        uint64_t tlbEpoch = 1ULL;
+        SwTlbCache* tlb = nullptr; // non-owning per-thread cache bound in runCpuLoop()
     };
 
     struct AicState {
@@ -179,10 +197,14 @@ private:
     void runNetworkPollLoop();
     bool stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop);
     void raiseSynchronousException(Arm64VcpuState& cpu, uint32_t ec, uint32_t iss, uint64_t trapPc, uint64_t farAddr);
+    void raiseAsynchronousException(Arm64VcpuState& cpu, bool isFiq);
+    void invalidateTlb(Arm64VcpuState& cpu);
     std::string readGuestCString(uint64_t va, const Arm64VcpuState& cpu, size_t maxLen = 192) const;
     void recordTraceEntry(Arm64VcpuState& cpu, uint64_t pc, uint32_t insn);
     void dumpLastTraceToLogger(const char* reasonTag, const Arm64VcpuState& cpu);
 
+    uint64_t readPhysicalAtPa(uint64_t paddr, uint8_t sizeBytes, const Arm64VcpuState* cpu);
+    void writePhysicalAtPa(uint64_t paddr, uint64_t value, uint8_t sizeBytes, Arm64VcpuState* cpu);
     uint64_t readPhysical(uint64_t addr, uint8_t sizeBytes, const Arm64VcpuState* cpu = nullptr);
     void writePhysical(uint64_t addr, uint64_t value, uint8_t sizeBytes, const Arm64VcpuState* cpu = nullptr);
     void readPhysical128(uint64_t addr, uint64_t& outLo, uint64_t& outHi, const Arm64VcpuState* cpu = nullptr);
@@ -201,6 +223,8 @@ private:
 
     uint64_t translateGuestAddress(uint64_t addr, const Arm64VcpuState* cpu = nullptr,
                                    bool* outFault = nullptr, uint32_t* outFsc = nullptr) const;
+    bool translateWithTlb(uint64_t addr, Arm64VcpuState& cpu,
+                          uint64_t& outPa, uint8_t*& outHostPtr, uint32_t& outFsc) const;
     bool walkPageTablesEx(uint64_t va, uint64_t ttbr, uint64_t tsz, uint32_t tgCode,
                           bool isHighVa, bool epd, bool tbi,
                           uint64_t& outPa, uint32_t& outFsc) const;
@@ -210,6 +234,7 @@ private:
     void flushUartChar(char ch);
     void raiseAicIrq(uint32_t irqNum);
     bool hasPendingAicIrq() const;
+    bool recomputeAicPendingLocked() const;
     uint32_t popAicIrq();
     void markRamDirty(uint64_t offsetBytes, size_t lenBytes);
     uint64_t readNvmeMmio(uint64_t offset);
@@ -241,6 +266,7 @@ private:
     std::array<uint32_t, 8> uartRegs_{};
 
     AicState aic_{};
+    std::atomic<bool> aicHasPending_{false};
     std::string uartLineBuf_;
     std::string guestClipboardCache_;
     uint64_t uartLinesCount_ = 0;

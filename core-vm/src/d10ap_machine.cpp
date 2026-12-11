@@ -322,6 +322,7 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
         lastTouchLogMs_ = 0;
         restoredUptimeOffsetMs_ = 0;
         aic_ = AicState{};
+        aicHasPending_.store(false, std::memory_order_relaxed);
         nvmeRegs_ = NvmeMmioRegs{};
         slirpNicRegs_ = SlirpNicMmioRegs{};
         vcpu0Snapshot_ = Arm64VcpuState{};
@@ -892,6 +893,7 @@ SnapshotResult D10ApMachine::loadSnapshot(const std::string& snapshotPath, const
         vcpu0Snapshot_.vbarEl1 = hdr.cpuVbar;
         std::memcpy(aic_.irqPending.data(), hdr.aicPending, sizeof(hdr.aicPending));
         std::memcpy(aic_.irqMask.data(), hdr.aicMask, sizeof(hdr.aicMask));
+        aicHasPending_.store(recomputeAicPendingLocked(), std::memory_order_release);
     }
 
     paravirtStubs_.reset(cfg.dummyStubsEnabled, cfg.hostWifiSlirp);
@@ -1203,6 +1205,110 @@ uint64_t D10ApMachine::translateGuestAddress(uint64_t addr, const Arm64VcpuState
     return addr;
 }
 
+void D10ApMachine::invalidateTlb(Arm64VcpuState& cpu) {
+    cpu.tlbEpoch++;
+    if (cpu.tlbEpoch == 0ULL) {
+        if (cpu.tlb != nullptr) {
+            for (auto& e : cpu.tlb->entries) {
+                e.epoch = 0ULL;
+            }
+        }
+        cpu.tlbEpoch = 1ULL;
+    }
+    if (cpu.tlb != nullptr) {
+        cpu.tlb->ifetchVaPage = ~0ULL;
+        cpu.tlb->ifetchEpoch = 0ULL;
+        cpu.tlb->ifetchDramOffPage = ~0ULL;
+        cpu.tlb->ifetchHostPage = nullptr;
+    }
+}
+
+bool D10ApMachine::translateWithTlb(uint64_t addr, Arm64VcpuState& cpu,
+                                    uint64_t& outPa, uint8_t*& outHostPtr, uint32_t& outFsc) const {
+    outFsc = 0U;
+    if ((cpu.sctlrEl1 & 1ULL) == 0ULL) {
+        uint64_t pa = addr;
+        if (loadedKernel_.kernelVirtBase != 0 && addr >= loadedKernel_.kernelVirtBase) {
+            const uint64_t delta = addr - loadedKernel_.kernelVirtBase;
+            if (delta < guestRamSize_) {
+                pa = loadedKernel_.kernelPhysBase + delta;
+            }
+        }
+        outPa = pa;
+        const uint64_t paPage = pa & ~0xFFFULL;
+        if (guestRam_ != nullptr && paPage >= kGuestDramBase &&
+            (paPage - kGuestDramBase) + 0x1000ULL <= guestRamSize_) {
+            outHostPtr = guestRam_ + (pa - kGuestDramBase);
+        } else {
+            outHostPtr = nullptr;
+        }
+        return true;
+    }
+
+    const uint64_t vaPage = addr >> 12;
+    if (cpu.tlb != nullptr) {
+        SwTlbEntry& e = cpu.tlb->entries[vaPage & (SwTlbCache::kEntries - 1U)];
+        if (e.epoch == cpu.tlbEpoch && e.vaPage == vaPage) {
+            const uint64_t pageOff = addr & 0xFFFULL;
+            outPa = e.paPage | pageOff;
+            outHostPtr = (e.hostPtr != nullptr) ? (e.hostPtr + pageOff) : nullptr;
+            return true;
+        }
+    }
+
+    const bool highVa = ((addr >> 55) & 1ULL) != 0ULL;
+    const uint64_t ttbr = highVa ? cpu.ttbr1El1 : cpu.ttbr0El1;
+    const uint64_t tsz = highVa ? ((cpu.tcrEl1 >> 16) & 0x3FULL) : (cpu.tcrEl1 & 0x3FULL);
+    const uint32_t tgCode = highVa
+        ? static_cast<uint32_t>((cpu.tcrEl1 >> 30) & 3ULL)
+        : static_cast<uint32_t>((cpu.tcrEl1 >> 14) & 3ULL);
+    const bool epd = highVa
+        ? (((cpu.tcrEl1 >> 23) & 1ULL) != 0ULL)
+        : (((cpu.tcrEl1 >> 7) & 1ULL) != 0ULL);
+    const bool tbi = highVa
+        ? (((cpu.tcrEl1 >> 38) & 1ULL) != 0ULL)
+        : (((cpu.tcrEl1 >> 37) & 1ULL) != 0ULL);
+
+    uint64_t walkedPa = 0ULL;
+    uint32_t fsc = 0x04U;
+    if (!walkPageTablesEx(addr, ttbr, tsz, tgCode, highVa, epd, tbi, walkedPa, fsc)) {
+        outFsc = fsc;
+        outPa = 0ULL;
+        outHostPtr = nullptr;
+        return false;
+    }
+
+    const uint64_t paPage = walkedPa & ~0xFFFULL;
+    uint8_t* pageHostPtr = nullptr;
+    if (guestRam_ != nullptr && paPage >= kGuestDramBase &&
+        (paPage - kGuestDramBase) + 0x1000ULL <= guestRamSize_) {
+        pageHostPtr = guestRam_ + (paPage - kGuestDramBase);
+    }
+
+    if (cpu.tlb != nullptr) {
+        cpu.tlb->entries[vaPage & (SwTlbCache::kEntries - 1U)] = SwTlbEntry{
+            vaPage,
+            cpu.tlbEpoch,
+            paPage,
+            pageHostPtr
+        };
+    }
+
+    const uint64_t pageOff = addr & 0xFFFULL;
+    outPa = paPage | pageOff;
+    outHostPtr = (pageHostPtr != nullptr) ? (pageHostPtr + pageOff) : nullptr;
+    return true;
+}
+
+bool D10ApMachine::recomputeAicPendingLocked() const {
+    for (uint32_t w = 0; w < 8; ++w) {
+        if ((aic_.irqPending[w] & ~aic_.irqMask[w]) != 0U) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void D10ApMachine::raiseAicIrq(uint32_t irqNum) {
     if (irqNum >= 256) return;
     std::lock_guard<std::mutex> lock(stateMutex_);
@@ -1210,17 +1316,12 @@ void D10ApMachine::raiseAicIrq(uint32_t irqNum) {
     const uint32_t bit = irqNum % 32U;
     if ((aic_.irqMask[word] & (1U << bit)) == 0U) {
         aic_.irqPending[word] |= (1U << bit);
+        aicHasPending_.store(true, std::memory_order_release);
     }
 }
 
 bool D10ApMachine::hasPendingAicIrq() const {
-    std::lock_guard<std::mutex> lock(stateMutex_);
-    for (uint32_t w = 0; w < 8; ++w) {
-        if ((aic_.irqPending[w] & ~aic_.irqMask[w]) != 0U) {
-            return true;
-        }
-    }
-    return false;
+    return aicHasPending_.load(std::memory_order_acquire);
 }
 
 uint32_t D10ApMachine::popAicIrq() {
@@ -1230,9 +1331,11 @@ uint32_t D10ApMachine::popAicIrq() {
         if (active != 0) {
             const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(active));
             aic_.irqPending[w] &= ~(1U << bit);
+            aicHasPending_.store(recomputeAicPendingLocked(), std::memory_order_release);
             return (1U << 16) | (w * 32U + bit);
         }
     }
+    aicHasPending_.store(false, std::memory_order_release);
     return 0;
 }
 
@@ -1415,17 +1518,7 @@ void D10ApMachine::handleUartWrite(uint64_t offset, uint32_t value) {
     }
 }
 
-uint64_t D10ApMachine::readPhysical(uint64_t addr, uint8_t sizeBytes, const Arm64VcpuState* cpu) {
-    if (sizeBytes > 1U && cpu && ((cpu->sctlrEl1 & 1ULL) != 0ULL) &&
-        ((addr & 0xFFFULL) + sizeBytes > 0x1000ULL)) {
-        uint64_t val = 0ULL;
-        for (uint8_t i = 0; i < sizeBytes; ++i) {
-            val |= (readPhysical(addr + i, 1U, cpu) & 0xFFULL) << (i * 8U);
-        }
-        return val;
-    }
-    const uint64_t paddr = translateGuestAddress(addr, cpu);
-
+uint64_t D10ApMachine::readPhysicalAtPa(uint64_t paddr, uint8_t sizeBytes, const Arm64VcpuState* cpu) {
     if (paddr >= kGuestDramBase && paddr + sizeBytes <= kGuestDramBase + guestRamSize_) {
         const uint64_t off = paddr - kGuestDramBase;
         uint64_t val = 0;
@@ -1481,23 +1574,27 @@ uint64_t D10ApMachine::readPhysical(uint64_t addr, uint8_t sizeBytes, const Arm6
     return 0;
 }
 
-void D10ApMachine::writePhysical(uint64_t addr, uint64_t value, uint8_t sizeBytes, const Arm64VcpuState* cpu) {
-    if (sizeBytes > 1U && cpu && ((cpu->sctlrEl1 & 1ULL) != 0ULL) &&
-        ((addr & 0xFFFULL) + sizeBytes > 0x1000ULL)) {
-        for (uint8_t i = 0; i < sizeBytes; ++i) {
-            writePhysical(addr + i, (value >> (i * 8U)) & 0xFFULL, 1U, cpu);
-        }
-        return;
-    }
-    const uint64_t paddr = translateGuestAddress(addr, cpu);
-
+void D10ApMachine::writePhysicalAtPa(uint64_t paddr, uint64_t value, uint8_t sizeBytes, Arm64VcpuState* cpu) {
     if (paddr >= kGuestDramBase && paddr + sizeBytes <= kGuestDramBase + guestRamSize_) {
         const uint64_t off = paddr - kGuestDramBase;
         std::memcpy(guestRam_ + off, &value, sizeBytes);
-        markRamDirty(off, sizeBytes);
+        if (!dirtyBlocks_.empty()) {
+            const size_t firstBlk = static_cast<size_t>(off >> 16);
+            const size_t lastBlk = static_cast<size_t>((off + sizeBytes - 1ULL) >> 16);
+            if (firstBlk == lastBlk && firstBlk < dirtyBlocks_.size()) {
+                if (dirtyBlocks_[firstBlk] == 0U) dirtyBlocks_[firstBlk] = 1U;
+            } else {
+                markRamDirty(off, sizeBytes);
+            }
+        }
+        if (cpu != nullptr && cpu->tlb != nullptr &&
+            (off & ~0xFFFULL) == cpu->tlb->ifetchDramOffPage) {
+            cpu->tlb->ifetchVaPage = ~0ULL;
+            cpu->tlb->ifetchHostPage = nullptr;
+        }
 
         const size_t fbBytes = static_cast<size_t>(kGuestFbWidth) * static_cast<size_t>(kGuestFbHeight) * 4U;
-        if (off >= fbOffset_ && off < fbOffset_ + fbBytes) {
+        if (__builtin_expect(off >= fbOffset_ && off < fbOffset_ + fbBytes, 0)) {
             guestFbWrites_.fetch_add(1);
             if (!guestOwnsFramebuffer_.exchange(true)) {
                 springBoardReady_.store(true);
@@ -1541,6 +1638,7 @@ void D10ApMachine::writePhysical(uint64_t addr, uint64_t value, uint8_t sizeByte
             const size_t w = static_cast<size_t>((off - 0x4080) / 4);
             aic_.irqPending[w] &= ~static_cast<uint32_t>(value);
         }
+        aicHasPending_.store(recomputeAicPendingLocked(), std::memory_order_release);
         return;
     }
 
@@ -1552,6 +1650,29 @@ void D10ApMachine::writePhysical(uint64_t addr, uint64_t value, uint8_t sizeByte
         paravirtStubs_.handleMmioWrite(paddr, value, sizeBytes);
         return;
     }
+}
+
+uint64_t D10ApMachine::readPhysical(uint64_t addr, uint8_t sizeBytes, const Arm64VcpuState* cpu) {
+    if (sizeBytes > 1U && ((addr & 0xFFFULL) + sizeBytes > 0x1000ULL)) {
+        uint64_t val = 0ULL;
+        for (uint8_t i = 0; i < sizeBytes; ++i) {
+            val |= (readPhysical(addr + i, 1U, cpu) & 0xFFULL) << (i * 8U);
+        }
+        return val;
+    }
+    const uint64_t paddr = translateGuestAddress(addr, cpu);
+    return readPhysicalAtPa(paddr, sizeBytes, cpu);
+}
+
+void D10ApMachine::writePhysical(uint64_t addr, uint64_t value, uint8_t sizeBytes, const Arm64VcpuState* cpu) {
+    if (sizeBytes > 1U && ((addr & 0xFFFULL) + sizeBytes > 0x1000ULL)) {
+        for (uint8_t i = 0; i < sizeBytes; ++i) {
+            writePhysical(addr + i, (value >> (i * 8U)) & 0xFFULL, 1U, cpu);
+        }
+        return;
+    }
+    const uint64_t paddr = translateGuestAddress(addr, cpu);
+    writePhysicalAtPa(paddr, value, sizeBytes, const_cast<Arm64VcpuState*>(cpu));
 }
 
 void D10ApMachine::readPhysical128(uint64_t addr, uint64_t& outLo, uint64_t& outHi, const Arm64VcpuState* cpu) {
@@ -1610,7 +1731,7 @@ bool D10ApMachine::readPhysicalChecked(uint64_t addr, uint8_t sizeBytes, Arm64Vc
                                        uint64_t& outVal, bool isIfetch, bool& outFaultRaised, bool& outFatalStop) {
     outFaultRaised = false;
     outFatalStop = false;
-    if (sizeBytes > 1U && ((cpu.sctlrEl1 & 1ULL) != 0ULL) && ((addr & 0xFFFULL) + sizeBytes > 0x1000ULL)) {
+    if (__builtin_expect(sizeBytes > 1U && ((addr & 0xFFFULL) + sizeBytes > 0x1000ULL), 0)) {
         uint64_t val = 0ULL;
         for (uint8_t i = 0; i < sizeBytes; ++i) {
             uint64_t byteVal = 0ULL;
@@ -1622,14 +1743,20 @@ bool D10ApMachine::readPhysicalChecked(uint64_t addr, uint8_t sizeBytes, Arm64Vc
         outVal = val;
         return true;
     }
-    bool faulted = false;
+    uint64_t paddr = 0ULL;
+    uint8_t* hostPtr = nullptr;
     uint32_t fsc = 0U;
-    (void)translateGuestAddress(addr, &cpu, &faulted, &fsc);
-    if (faulted) {
+    if (__builtin_expect(!translateWithTlb(addr, cpu, paddr, hostPtr, fsc), 0)) {
         reportTranslationFault(cpu, addr, false, isIfetch, fsc, outFaultRaised, outFatalStop);
         return false;
     }
-    outVal = readPhysical(addr, sizeBytes, &cpu);
+    if (__builtin_expect(hostPtr != nullptr, 1)) {
+        uint64_t val = 0ULL;
+        std::memcpy(&val, hostPtr, sizeBytes);
+        outVal = val;
+        return true;
+    }
+    outVal = readPhysicalAtPa(paddr, sizeBytes, &cpu);
     return true;
 }
 
@@ -1637,28 +1764,55 @@ bool D10ApMachine::writePhysicalChecked(uint64_t addr, uint64_t value, uint8_t s
                                         bool& outFaultRaised, bool& outFatalStop) {
     outFaultRaised = false;
     outFatalStop = false;
-    if (sizeBytes > 1U && ((cpu.sctlrEl1 & 1ULL) != 0ULL) && ((addr & 0xFFFULL) + sizeBytes > 0x1000ULL)) {
-        // Pre-validate all bytes/pages before writing so a split-page fault is atomic
+    if (__builtin_expect(sizeBytes > 1U && ((addr & 0xFFFULL) + sizeBytes > 0x1000ULL), 0)) {
+        uint64_t bytePas[8]{};
         for (uint8_t i = 0; i < sizeBytes; ++i) {
-            bool faulted = false;
+            uint8_t* tmpHost = nullptr;
             uint32_t fsc = 0U;
-            (void)translateGuestAddress(addr + i, &cpu, &faulted, &fsc);
-            if (faulted) {
+            if (!translateWithTlb(addr + i, cpu, bytePas[i], tmpHost, fsc)) {
                 reportTranslationFault(cpu, addr + i, true, false, fsc, outFaultRaised, outFatalStop);
                 return false;
             }
         }
-        writePhysical(addr, value, sizeBytes, &cpu);
+        for (uint8_t i = 0; i < sizeBytes; ++i) {
+            writePhysicalAtPa(bytePas[i], (value >> (i * 8U)) & 0xFFULL, 1U, &cpu);
+        }
         return true;
     }
-    bool faulted = false;
+    uint64_t paddr = 0ULL;
+    uint8_t* hostPtr = nullptr;
     uint32_t fsc = 0U;
-    (void)translateGuestAddress(addr, &cpu, &faulted, &fsc);
-    if (faulted) {
+    if (__builtin_expect(!translateWithTlb(addr, cpu, paddr, hostPtr, fsc), 0)) {
         reportTranslationFault(cpu, addr, true, false, fsc, outFaultRaised, outFatalStop);
         return false;
     }
-    writePhysical(addr, value, sizeBytes, &cpu);
+    if (__builtin_expect(hostPtr != nullptr, 1)) {
+        std::memcpy(hostPtr, &value, sizeBytes);
+        const uint64_t off = static_cast<uint64_t>(hostPtr - guestRam_);
+        if (!dirtyBlocks_.empty()) {
+            const size_t blk = static_cast<size_t>(off >> 16);
+            if (blk < dirtyBlocks_.size() && dirtyBlocks_[blk] == 0U) {
+                dirtyBlocks_[blk] = 1U;
+            }
+        }
+        if (__builtin_expect(cpu.tlb != nullptr && (off & ~0xFFFULL) == cpu.tlb->ifetchDramOffPage, 0)) {
+            cpu.tlb->ifetchVaPage = ~0ULL;
+            cpu.tlb->ifetchHostPage = nullptr;
+        }
+        const size_t fbBytes = static_cast<size_t>(kGuestFbWidth) * static_cast<size_t>(kGuestFbHeight) * 4U;
+        if (__builtin_expect(off >= fbOffset_ && off < fbOffset_ + fbBytes, 0)) {
+            guestFbWrites_.fetch_add(1);
+            if (!guestOwnsFramebuffer_.exchange(true)) {
+                springBoardReady_.store(true);
+                watchdog_.setSpringBoardPhase(true);
+                DualLogger::instance().log(
+                    LogStream::Metal2Gles,
+                    "[Metal2GLES] Guest iOS wrote first pixel to Linear FB (0x850000000)");
+            }
+        }
+        return true;
+    }
+    writePhysicalAtPa(paddr, value, sizeBytes, &cpu);
     return true;
 }
 
@@ -1776,6 +1930,7 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
     }
 
     Arm64VcpuState cpu{};
+    SwTlbCache localTlb{};
     cpu.cpuId = cpuIdx;
     cpu.mpidrEl1 = 0x80000000ULL | static_cast<uint64_t>(cpuIdx);
 
@@ -1793,37 +1948,68 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
     } else {
         cpu.halted = true;
     }
+    cpu.tlb = &localTlb;
+    invalidateTlb(cpu);
 
     uint64_t localExecuted = 0;
-    while (running_.load()) {
-        if (cpu.halted) {
+    while (running_.load(std::memory_order_relaxed)) {
+        if (__builtin_expect(cpu.halted, 0)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
-        if (cpu.wfiWaiting) {
-            const uint64_t nowTicks = monotonicCounterTicks();
-            const bool physTimerReady = ((cpu.cntpCtlEl0 & 1ULL) != 0ULL) &&
-                                        ((cpu.cntpCtlEl0 & 2ULL) == 0ULL) &&
-                                        (nowTicks >= cpu.cntpCvalEl0);
-            const bool virtTimerReady = ((cpu.cntvCtlEl0 & 1ULL) != 0ULL) &&
-                                        ((cpu.cntvCtlEl0 & 2ULL) == 0ULL) &&
-                                        (nowTicks >= cpu.cntvCvalEl0);
-            if (physTimerReady || virtTimerReady || hasPendingAicIrq()) {
+        if (__builtin_expect(cpu.wfiWaiting, 0)) {
+            const bool physArmed = (cpu.cntpCtlEl0 & 3ULL) == 1ULL;
+            const bool virtArmed = (cpu.cntvCtlEl0 & 3ULL) == 1ULL;
+            bool physTimerReady = false;
+            bool virtTimerReady = false;
+            if (physArmed || virtArmed) {
+                const uint64_t nowTicks = monotonicCounterTicks();
+                physTimerReady = physArmed && (nowTicks >= cpu.cntpCvalEl0);
+                virtTimerReady = virtArmed && (nowTicks >= cpu.cntvCvalEl0);
+            }
+            const bool aicReady = hasPendingAicIrq();
+            if (physTimerReady || virtTimerReady || aicReady) {
                 cpu.wfiWaiting = false;
+                if (cpu.vbarEl1 != 0ULL) {
+                    if ((physTimerReady || virtTimerReady) && (cpu.daif & 0x40U) == 0U) {
+                        raiseAsynchronousException(cpu, true);
+                    } else if (aicReady && (cpu.daif & 0x80U) == 0U) {
+                        raiseAsynchronousException(cpu, false);
+                    }
+                }
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
         }
+        if (__builtin_expect((localExecuted & 0x3FU) == 0U && cpu.vbarEl1 != 0ULL && (cpu.daif & 0xC0U) != 0xC0U, 0)) {
+            bool delivered = false;
+            if ((cpu.daif & 0x40U) == 0U) {
+                const bool physArmed = (cpu.cntpCtlEl0 & 3ULL) == 1ULL;
+                const bool virtArmed = (cpu.cntvCtlEl0 & 3ULL) == 1ULL;
+                if (physArmed || virtArmed) {
+                    const uint64_t nowTicks = monotonicCounterTicks();
+                    if ((physArmed && nowTicks >= cpu.cntpCvalEl0) ||
+                        (virtArmed && nowTicks >= cpu.cntvCvalEl0)) {
+                        raiseAsynchronousException(cpu, true);
+                        delivered = true;
+                    }
+                }
+            }
+            if (!delivered && (cpu.daif & 0x80U) == 0U && hasPendingAicIrq()) {
+                raiseAsynchronousException(cpu, false);
+            }
+        }
         bool fatalStop = false;
-        if (!stepInstruction(cpu, fatalStop)) {
+        if (__builtin_expect(!stepInstruction(cpu, fatalStop), 0)) {
             cpu.halted = true;
-            insnCount_.fetch_add(localExecuted & 0x3FFU);
+            insnCount_.fetch_add(localExecuted & 0xFFFU, std::memory_order_relaxed);
             localExecuted = 0;
             if (cpuIdx == 0) {
                 {
                     std::lock_guard<std::mutex> lock(stateMutex_);
                     vcpu0Snapshot_ = cpu;
+                    vcpu0Snapshot_.tlb = nullptr;
                 }
                 if (fatalStop && !traceDumped_.exchange(true)) {
                     fatalHaltTriggered_.store(true);
@@ -1836,11 +2022,12 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
             continue;
         }
         localExecuted++;
-        if ((localExecuted & 0x3FFU) == 0U) {
-            insnCount_.fetch_add(1024);
-            if (cpuIdx == 0) {
+        if (__builtin_expect((localExecuted & 0xFFFU) == 0U, 0)) {
+            insnCount_.fetch_add(4096U, std::memory_order_relaxed);
+            if (cpuIdx == 0 && (localExecuted & 0xFFFFU) == 0U) {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 vcpu0Snapshot_ = cpu;
+                vcpu0Snapshot_.tlb = nullptr;
             }
         }
     }
@@ -1848,12 +2035,13 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             vcpu0Snapshot_ = cpu;
+            vcpu0Snapshot_.tlb = nullptr;
         }
         if (traceDumpRequested_.load() && !traceDumped_.exchange(true)) {
             dumpLastTraceToLogger("WATCHDOG_KERNEL_HANG", cpu);
         }
     }
-    insnCount_.fetch_add(localExecuted & 0x3FFU);
+    insnCount_.fetch_add(localExecuted & 0xFFFU, std::memory_order_relaxed);
 }
 
 std::string D10ApMachine::readGuestCString(uint64_t va, const Arm64VcpuState& cpu, size_t maxLen) const {
@@ -1893,14 +2081,51 @@ void D10ApMachine::raiseSynchronousException(Arm64VcpuState& cpu, uint32_t ec, u
     cpu.pc = cpu.vbarEl1 + vecOff;
 }
 
+void D10ApMachine::raiseAsynchronousException(Arm64VcpuState& cpu, bool isFiq) {
+    cpu.elrEl1 = cpu.pc;
+    cpu.spsrEl1 = static_cast<uint64_t>(cpu.nzcv) |
+                  static_cast<uint64_t>(cpu.daif) |
+                  (cpu.spSel & 1U) | 0x4ULL; // EL1t=0x4, EL1h=0x5
+    cpu.daif = 0x3C0U;
+    cpu.exclusiveValid = false;
+    const uint64_t spOff = (cpu.spSel != 0U) ? 0x200ULL : 0x000ULL;
+    const uint64_t vecOff = spOff + (isFiq ? 0x100ULL : 0x080ULL);
+    cpu.spSel = 1U;
+    cpu.pc = cpu.vbarEl1 + vecOff;
+}
+
 bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
     outFatalStop = false;
-    uint64_t insnWord = 0ULL;
     bool faultRaised = false;
-    if (!readPhysicalChecked(cpu.pc, 4, cpu, insnWord, true, faultRaised, outFatalStop)) {
-        return faultRaised;
+    uint32_t insn = 0U;
+    if (__builtin_expect((cpu.pc & 3ULL) == 0ULL && cpu.tlb != nullptr &&
+                         cpu.tlb->ifetchEpoch == cpu.tlbEpoch &&
+                         cpu.tlb->ifetchVaPage == (cpu.pc >> 12) &&
+                         cpu.tlb->ifetchHostPage != nullptr, 1)) {
+        std::memcpy(&insn, cpu.tlb->ifetchHostPage + (cpu.pc & 0xFFFULL), 4U);
+    } else {
+        uint64_t insnWord = 0ULL;
+        if (!readPhysicalChecked(cpu.pc, 4, cpu, insnWord, true, faultRaised, outFatalStop)) {
+            return faultRaised;
+        }
+        insn = static_cast<uint32_t>(insnWord);
+        if ((cpu.pc & 3ULL) == 0ULL && cpu.tlb != nullptr) {
+            uint64_t pa = 0ULL;
+            uint8_t* hostPtr = nullptr;
+            uint32_t fsc = 0U;
+            if (translateWithTlb(cpu.pc, cpu, pa, hostPtr, fsc) && hostPtr != nullptr) {
+                const uint64_t pageOff = cpu.pc & 0xFFFULL;
+                const uint8_t* pageBase = hostPtr - pageOff;
+                const uint64_t paPage = pa & ~0xFFFULL;
+                if (paPage >= kGuestDramBase) {
+                    cpu.tlb->ifetchVaPage = cpu.pc >> 12;
+                    cpu.tlb->ifetchEpoch = cpu.tlbEpoch;
+                    cpu.tlb->ifetchDramOffPage = paPage - kGuestDramBase;
+                    cpu.tlb->ifetchHostPage = pageBase;
+                }
+            }
+        }
     }
-    const uint32_t insn = static_cast<uint32_t>(insnWord);
     recordTraceEntry(cpu, cpu.pc, insn);
 
     if (insn == 0) {
@@ -2073,6 +2298,14 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
                     cpu.parEl1 = 0x1ULL | (static_cast<uint64_t>(fsc & 0x3FU) << 1); // Translation fault F=1, FST=fsc
                 }
             }
+        } else {
+            const uint32_t crn = (insn >> 12) & 0xFU;
+            if (crn == 8U) { // All TLBI operations
+                invalidateTlb(cpu);
+            } else if (crn == 7U && cpu.tlb != nullptr) { // IC / DC cache maintenance
+                cpu.tlb->ifetchVaPage = ~0ULL;
+                cpu.tlb->ifetchHostPage = nullptr;
+            }
         }
         cpu.pc = nextPc;
         return true;
@@ -2181,12 +2414,12 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
         const uint64_t val = readReg(rt);
         const uint64_t nowTicks = monotonicCounterTicks();
         switch (sysEnc) {
-            case encodeSysReg(3, 0, 1, 0, 0): cpu.sctlrEl1 = val; break;
+            case encodeSysReg(3, 0, 1, 0, 0): cpu.sctlrEl1 = val; invalidateTlb(cpu); break;
             case encodeSysReg(3, 0, 1, 0, 1): cpu.actlrEl1 = val; break;
             case encodeSysReg(3, 0, 1, 0, 2): cpu.cpacrEl1 = val; break;
-            case encodeSysReg(3, 0, 2, 0, 0): cpu.ttbr0El1 = val; break;
-            case encodeSysReg(3, 0, 2, 0, 1): cpu.ttbr1El1 = val; break;
-            case encodeSysReg(3, 0, 2, 0, 2): cpu.tcrEl1 = val; break;
+            case encodeSysReg(3, 0, 2, 0, 0): cpu.ttbr0El1 = val; invalidateTlb(cpu); break;
+            case encodeSysReg(3, 0, 2, 0, 1): cpu.ttbr1El1 = val; invalidateTlb(cpu); break;
+            case encodeSysReg(3, 0, 2, 0, 2): cpu.tcrEl1 = val; invalidateTlb(cpu); break;
             case encodeSysReg(3, 0, 4, 0, 0): cpu.spsrEl1 = val; break;
             case encodeSysReg(3, 0, 4, 0, 1): cpu.elrEl1 = val; break;
             case encodeSysReg(3, 0, 4, 1, 0): cpu.spEl0 = val; break;
@@ -2196,10 +2429,10 @@ bool D10ApMachine::stepInstruction(Arm64VcpuState& cpu, bool& outFatalStop) {
             case encodeSysReg(3, 0, 5, 2, 0): cpu.esrEl1 = val; break;
             case encodeSysReg(3, 0, 6, 0, 0): cpu.farEl1 = val; break;
             case encodeSysReg(3, 0, 7, 4, 0): cpu.parEl1 = val; break;
-            case encodeSysReg(3, 0, 10, 2, 0): cpu.mairEl1 = val; break;
+            case encodeSysReg(3, 0, 10, 2, 0): cpu.mairEl1 = val; invalidateTlb(cpu); break;
             case encodeSysReg(3, 0, 10, 3, 0): cpu.amairEl1 = val; break;
             case encodeSysReg(3, 0, 12, 0, 0): cpu.vbarEl1 = val; break;
-            case encodeSysReg(3, 0, 13, 0, 1): cpu.contextidrEl1 = val; break;
+            case encodeSysReg(3, 0, 13, 0, 1): cpu.contextidrEl1 = val; invalidateTlb(cpu); break;
             case encodeSysReg(3, 0, 13, 0, 4): cpu.tpidrEl1 = val; break;
             case encodeSysReg(3, 0, 14, 1, 0): cpu.cntkctlEl1 = val; break;
             case encodeSysReg(3, 2, 0, 0, 0): cpu.csselrEl1 = val; break;

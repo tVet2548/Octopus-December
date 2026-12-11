@@ -65,6 +65,7 @@ add_library(xnu_loader STATIC
     src/xnu_loader.cpp
 )
 target_include_directories(xnu_loader PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(xnu_loader PRIVATE -O3)
 target_compile_definitions(xnu_loader PRIVATE HAS_REAL_LZFSE=${HAS_REAL_LZFSE})
 if(HAS_REAL_LZFSE)
     target_link_libraries(xnu_loader lzfse_static)
@@ -74,11 +75,13 @@ add_library(slirp_android STATIC
     src/slirp_net.cpp
 )
 target_include_directories(slirp_android PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(slirp_android PRIVATE -O3)
 
 add_library(metal2gles STATIC
     src/metal2gles.cpp
 )
 target_include_directories(metal2gles PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(metal2gles PRIVATE -O3)
 target_compile_definitions(metal2gles PRIVATE HAS_REAL_SPIRV_CROSS=${HAS_REAL_SPIRV_CROSS})
 if(HAS_REAL_SPIRV_CROSS)
     target_include_directories(metal2gles PRIVATE "${SPIRV_CROSS_DIR}")
@@ -90,6 +93,7 @@ add_library(d10ap_machine STATIC
     src/paravirt_stubs.cpp
 )
 target_include_directories(d10ap_machine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(d10ap_machine PRIVATE -O3 -fomit-frame-pointer)
 
 add_library(core_vm SHARED
     src/dual_logger.cpp
@@ -103,6 +107,7 @@ add_library(core_vm SHARED
 target_include_directories(core_vm PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+target_compile_options(core_vm PRIVATE -O3)
 target_compile_definitions(core_vm PRIVATE
     HAS_REAL_SPIRV_CROSS=${HAS_REAL_SPIRV_CROSS}
     HAS_REAL_LZFSE=${HAS_REAL_LZFSE}

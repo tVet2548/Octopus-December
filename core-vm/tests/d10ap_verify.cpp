@@ -623,7 +623,376 @@ int main() {
         vm.stop();
     }
 
+    // Part E: XNU 16 KiB MMU (exact TCR=0x226519a519, SCTLR=0x3454593d) + Software TLB
+    //         + exact OSUnserializeXML Base64 decoder opcodes + TLBI VMALLE1 + CNTP FIQ delivery
+    {
+        // Build 48 KB of Base64 input encoding a 36 KB deterministic pattern ending with "</data>"
+        constexpr size_t kRawBytes = 36864U; // multiple of 3 -> 49152 Base64 chars (~1.8M insns)
+        std::vector<uint8_t> expectedDecoded(kRawBytes);
+        for (size_t i = 0; i < kRawBytes; ++i) {
+            expectedDecoded[i] = static_cast<uint8_t>((i * 73U + 19U) & 0xFFU);
+        }
+        static const char kB64Alpha[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string b64Input;
+        b64Input.reserve((kRawBytes / 3U) * 4U + 16U);
+        for (size_t i = 0; i < kRawBytes; i += 3U) {
+            const uint32_t v = (static_cast<uint32_t>(expectedDecoded[i]) << 16) |
+                               (static_cast<uint32_t>(expectedDecoded[i + 1]) << 8) |
+                               static_cast<uint32_t>(expectedDecoded[i + 2]);
+            b64Input.push_back(kB64Alpha[(v >> 18) & 0x3FU]);
+            b64Input.push_back(kB64Alpha[(v >> 12) & 0x3FU]);
+            b64Input.push_back(kB64Alpha[(v >> 6) & 0x3FU]);
+            b64Input.push_back(kB64Alpha[v & 0x3FU]);
+            if ((i % 57U) == 54U) b64Input.push_back('\n'); // exercise whitespace skipping too!
+        }
+        b64Input += "</data>";
+
+        // Physical layout inside 1.5 GiB DRAM:
+        //   __TEXT loads at XnuLoader physBase 0x805004000 (entry PA 0x805008000)
+        //   __DATA loads at 0x805004000 + (0xFFFFFFF008040000 - 0xFFFFFFF007004000) = 0x806040000
+        constexpr uint64_t kArenaPa = 0x806040000ULL;
+        std::vector<uint8_t> highArena(0x6C000U, 0U);
+        auto w32A = [&](size_t off, uint32_t v) {
+            highArena[off + 0] = static_cast<uint8_t>(v & 0xFFU);
+            highArena[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+            highArena[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFU);
+            highArena[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFU);
+        };
+        auto w64A = [&](size_t off, uint64_t v) {
+            for (int i = 0; i < 8; ++i) highArena[off + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFULL);
+        };
+        auto emit = [&](size_t off, const std::vector<uint32_t>& words) {
+            for (size_t i = 0; i < words.size(); ++i) w32A(off + i * 4U, words[i]);
+        };
+        auto bImm = [](size_t from, size_t to) -> uint32_t {
+            const int32_t disp = static_cast<int32_t>((to - from) / 4);
+            return 0x14000000U | (static_cast<uint32_t>(disp) & 0x03FFFFFFU);
+        };
+        auto bCond = [](size_t from, size_t to, uint32_t cond) -> uint32_t {
+            const int32_t disp = static_cast<int32_t>((to - from) / 4);
+            return 0x54000000U | ((static_cast<uint32_t>(disp) & 0x7FFFFU) << 5) | (cond & 0xFU);
+        };
+        auto cbzW = [](size_t from, size_t to, uint32_t rt) -> uint32_t {
+            const int32_t disp = static_cast<int32_t>((to - from) / 4);
+            return 0x34000000U | ((static_cast<uint32_t>(disp) & 0x7FFFFU) << 5) | (rt & 0x1FU);
+        };
+        auto tbnz31 = [](size_t from, size_t to, uint32_t rt) -> uint32_t {
+            const int32_t disp = static_cast<int32_t>((to - from) / 4);
+            return 0x37F80000U | ((static_cast<uint32_t>(disp) & 0x3FFFU) << 5) | (rt & 0x1FU);
+        };
+
+        // At 0x0B00 (VBAR = 0xFFFFFFF00752C800 -> +0x300 = FIQ EL1h):
+        emit(0x0B00, {
+            0xD29F59D4U, // MOVZ X20, #0xFACE
+            0xD51BE23FU, // MSR CNTP_CTL_EL0, XZR
+            0xD69F03E0U  // ERET
+        });
+
+        // Base64 decode routine modeled on exact XNU OSUnserializeXML opcodes (VA 0xFFFFFFF00752D380..0xFFFFFFF00752D500)
+        emit(0x1380, {
+            0xD10103FFU, // 0x1380: SUB SP, SP, #0x40
+            0xB90023FFU, // 0x1384: STR WZR, [SP, #0x20]
+            0xB90027FFU, // 0x1388: STR WZR, [SP, #0x24]
+            0xD2800016U, // 0x138C: MOV X22, #0
+            bImm(0x1390, 0x14D0), // 0x1390: B 0x14D0 (fetch first char)
+        });
+        emit(0x13B4, {
+            0x1200190BU,          // 0x13B4: AND W11, W8, #0x7F
+            0x7100297FU,          // 0x13B8: CMP W11, #0x0A ('\n')
+            bCond(0x13BC, 0x14D0, 0U), // 0x13BC: B.EQ 0x14D0
+            0x7100F57FU,          // 0x13C0: CMP W11, #0x3D ('=')
+            bCond(0x13C4, 0x1500, 0U), // 0x13C4: B.EQ 0x1500 (done)
+            cbzW(0x13C8, 0x1500, 8U),  // 0x13C8: CBZ W8, 0x1500 (done)
+            0x38E849A8U,          // 0x13CC: LDRSB W8, [X13, W8, UXTW]  <-- EXACT TRACE OPCODE!
+            tbnz31(0x13D0, 0x1408, 8U),// 0x13D0: TBNZ W8, #31, 0x1408     <-- EXACT TRACE OPCODE!
+            0x29442BE9U,          // 0x13D4: LDP W9, W10, [SP, #0x20]   <-- EXACT TRACE OPCODE!
+            0x0B0A190AU,          // 0x13D8: ADD W10, W8, W10, LSL #6     <-- EXACT TRACE OPCODE!
+            0x11000529U,          // 0x13DC: ADD W9, W9, #1
+            0x7200053FU,          // 0x13E0: TST W9, #3
+            bCond(0x13E4, 0x1414, 0U), // 0x13E4: B.EQ 0x1414
+            0x29042BE9U,          // 0x13E8: STP W9, W10, [SP, #0x20]
+            bImm(0x13EC, 0x14D0), // 0x13EC: B 0x14D0
+        });
+        emit(0x1408, {
+            0xD2800016U,          // 0x1408: MOV X22, #0
+            bImm(0x140C, 0x1500), // 0x140C: B 0x1500
+        });
+        emit(0x1414, {
+            0x53105D49U,          // 0x1414: LSR W9, W10, #16
+            0x38366AE9U,          // 0x1418: STRB W9, [X23, X22]        <-- EXACT TRACE OPCODE!
+            0x910006D6U,          // 0x141C: ADD X22, X22, #1
+            0x53083D49U,          // 0x1420: LSR W9, W10, #8
+            0x38366AE9U,          // 0x1424: STRB W9, [X23, X22]
+            0x910006D6U,          // 0x1428: ADD X22, X22, #1
+            0x38366AEAU,          // 0x142C: STRB W10, [X23, X22]
+            0x910006D6U,          // 0x1430: ADD X22, X22, #1
+            0xB90023FFU,          // 0x1434: STR WZR, [SP, #0x20]
+            0xB90027FFU,          // 0x1438: STR WZR, [SP, #0x24]
+            bImm(0x143C, 0x14D0), // 0x143C: B 0x14D0
+        });
+        emit(0x14D0, {
+            0xF9400269U,          // 0x14D0: LDR X9, [X19, #0]
+            0xB9800A68U,          // 0x14D4: LDRSW X8, [X19, #8]
+            0x9100050AU,          // 0x14D8: ADD X10, X8, #1
+            0xB9000A6AU,          // 0x14DC: STR W10, [X19, #8]
+            0x38EA6928U,          // 0x14E0: LDRSB W8, [X9, X10]        <-- EXACT TRACE OPCODE!
+            0x7100F11FU,          // 0x14E4: CMP W8, #0x3C ('<')
+            bCond(0x14E8, 0x13B4, 1U), // 0x14E8: B.NE 0x13B4
+            bImm(0x14EC, 0x1500), // 0x14EC: B 0x1500 (saw '<')
+        });
+
+        // Compute host rolling 32-bit checksum of expectedDecoded:
+        uint32_t expectedSum = 0U;
+        for (uint8_t b : expectedDecoded) {
+            expectedSum = expectedSum * 33U + b;
+        }
+        constexpr size_t kFailOff = 0x1600U;
+        const uint64_t newPteB = (kArenaPa + 0x10000ULL) | 3ULL; // Page B @ 0x806050003
+        emit(0x1500, {
+            0x910103FFU,                // 0x1500: ADD SP, SP, #0x40
+            0xD2920018U,                // 0x1504: MOVZ X24, #0x9000 (36864)
+            0xEB1802DFU,                // 0x1508: CMP X22, X24
+            bCond(0x150C, kFailOff, 1U),// 0x150C: B.NE fail
+
+            // Checksum every decoded byte in [X23 .. X23 + kRawBytes)
+            0xD2800000U,                // 0x1510: MOV X0, #0 (idx)
+            0xD2800001U,                // 0x1514: MOV W1, #0 (hash)
+            // loop @ 0x1518:
+            0x38606AE2U,                // 0x1518: LDRB W2, [X23, X0]
+            0x0B011421U,                // 0x151C: ADD W1, W1, W1, LSL #5  (W1 * 33)
+            0x0B020021U,                // 0x1520: ADD W1, W1, W2
+            0x91000400U,                // 0x1524: ADD X0, X0, #1
+            0xEB18001FU,                // 0x1528: CMP X0, X24
+            bCond(0x152C, 0x1518, 1U),  // 0x152C: B.NE 0x1518
+            0xD2800002U | ((expectedSum & 0xFFFFU) << 5),        // 0x1530: MOVZ X2, #lo
+            0xF2A00002U | (((expectedSum >> 16) & 0xFFFFU) << 5),// 0x1534: MOVK X2, #hi, LSL #16
+            0x6B02003FU,                // 0x1538: CMP W1, W2
+            bCond(0x153C, kFailOff, 1U),// 0x153C: B.NE fail
+
+            // TLBI test: read [X25] (must be 0x11223344), patch PTE -> Page B, TLBI VMALLE1, re-read (must be 0xAABBCCDD)
+            0xB9400320U,                // 0x1540: LDR W0, [X25]
+            0xD2866881U,                // 0x1544: MOVZ X1, #0x3344
+            0xF2A22441U,                // 0x1548: MOVK X1, #0x1122, LSL #16
+            0x6B01001FU,                // 0x154C: CMP W0, W1
+            bCond(0x1550, kFailOff, 1U),// 0x1550: B.NE fail
+
+            0xD2800002U | ((newPteB & 0xFFFFU) << 5),         // 0x1554: MOVZ X2, #...
+            0xF2A00002U | (((newPteB >> 16) & 0xFFFFU) << 5), // 0x1558: MOVK X2, #..., LSL #16
+            0xF2C00002U | (((newPteB >> 32) & 0xFFFFU) << 5), // 0x155C: MOVK X2, #..., LSL #32
+            0xD2874103U,                // 0x1560: MOVZ X3, #0x3A08 (L3[0x741])
+            0xF8236B42U,                // 0x1564: STR X2, [X26, X3]
+            0xD508871FU,                // 0x1568: TLBI VMALLE1
+            0xD5033F9FU,                // 0x156C: DSB SY
+            0xD5033FDFU,                // 0x1570: ISB
+            0xB9400320U,                // 0x1574: LDR W0, [X25]
+            0xD2999BA1U,                // 0x1578: MOVZ X1, #0xCCDD
+            0xF2B55761U,                // 0x157C: MOVK X1, #0xAABB, LSL #16
+            0x6B01001FU,                // 0x1580: CMP W0, W1
+            bCond(0x1584, kFailOff, 1U),// 0x1584: B.NE fail
+
+            // Test CNTP Timer FIQ delivery
+            0xD2800144U,                // 0x1588: MOV X4, #10
+            0xD51BE204U,                // 0x158C: MSR CNTP_TVAL_EL0, X4
+            0xD2800025U,                // 0x1590: MOV X5, #1
+            0xD51BE225U,                // 0x1594: MSR CNTP_CTL_EL0, X5
+            0xD2800014U,                // 0x1598: MOV X20, #0
+            0xD50341FFU,                // 0x159C: MSR DAIFClr, #1
+            0xD503207FU,                // 0x15A0: WFI
+            0xD29F59C6U,                // 0x15A4: MOVZ X6, #0xFACE
+            0xEB06029FU,                // 0x15A8: CMP X20, X6
+            bCond(0x15AC, kFailOff, 1U),// 0x15AC: B.NE fail
+
+            // Print "PE\n" to UART0 MMIO
+            0xD2800A07U,                // 0x15B0: MOV X7, #'P'
+            0xB9000367U,                // 0x15B4: STR W7, [X27]
+            0xD28008A7U,                // 0x15B8: MOV X7, #'E'
+            0xB9000367U,                // 0x15BC: STR W7, [X27]
+            0xD2800147U,                // 0x15C0: MOV X7, #'\n'
+            0xB9000367U,                // 0x15C4: STR W7, [X27]
+            0xD50343DFU,                // 0x15C8: MSR DAIFSet, #3
+            0xD503207FU,                // 0x15CC: WFI
+            bImm(0x15D0, 0x15CC),       // 0x15D0: B 0x15CC
+        });
+        emit(kFailOff, {
+            0xD28008C7U,                // MOV X7, #'F'
+            0xB9000367U,                // STR W7, [X27]
+            0xD2800147U,                // MOV X7, #'\n'
+            0xB9000367U,                // STR W7, [X27]
+            0xD503207FU,                // WFI
+            bImm(kFailOff + 0x14U, kFailOff + 0x10U)
+        });
+
+        // Populate State/Table page @ highArena + 0x8000 (VA 0xFFFFFFE01BD00000):
+        w64A(0x8000 + 0, 0xFFFFFFE01BD10000ULL);
+        w32A(0x8000 + 8, 0xFFFFFFFFU);
+        std::memset(highArena.data() + 0x8100, 0xFF, 128);
+        for (uint8_t idx = 0; idx < 64; ++idx) {
+            highArena[0x8100 + static_cast<size_t>(kB64Alpha[idx])] = idx;
+        }
+        w32A(0xC000, 0x11223344U);  // TLBI Page A @ +0xC000
+        w32A(0x10000, 0xAABBCCDDU); // TLBI Page B @ +0x10000
+        std::memcpy(highArena.data() + 0x20000, b64Input.data(), b64Input.size());
+
+        // 16 KiB VMSAv8-64 Page Tables inside highArena (PA base = kArenaPa = 0x806040000):
+        //   +0x50000: L1_TTBR1
+        //   +0x54000: L2_high (L1[7])
+        //   +0x58000: L3_code (L2_high[0x3A])
+        //   +0x5C000: L2_data (L1[6])
+        //   +0x60000: L3_data (L2_data[0x0D])
+        //   +0x64000: L1_TTBR0
+        //   +0x68000: L2_TTBR0 (L1[0]) -> L2[0x402] maps 32 MiB block 0x804000000..0x805FFFFFF (trampoline idmap)
+        w64A(0x50000 + 7U * 8U, (kArenaPa + 0x54000ULL) | 3ULL);
+        w64A(0x50000 + 6U * 8U, (kArenaPa + 0x5C000ULL) | 3ULL);
+        w64A(0x54000 + 0x003U * 8U, (kArenaPa + 0x58000ULL) | 3ULL);
+        w64A(0x58000 + 0x54BU * 8U, (kArenaPa + 0x00000ULL) | 3ULL); // Code + VBAR (0xFFFFFFF00752C000)
+        w64A(0x5C000 + 0x00DU * 8U, (kArenaPa + 0x60000ULL) | 3ULL);
+        w64A(0x60000 + 0x740U * 8U, (kArenaPa + 0x08000ULL) | 3ULL); // State + Table
+        w64A(0x60000 + 0x741U * 8U, (kArenaPa + 0x0C000ULL) | 3ULL); // TLBI VA (initially Page A)
+        w64A(0x60000 + 0x742U * 8U, (kArenaPa + 0x60000ULL) | 3ULL); // Alias to L3_data for PTE update
+        w64A(0x60000 + 0x743U * 8U, 0x20A0C0003ULL);                  // UART0 MMIO
+        for (size_t p = 0; p < 4U; ++p) {
+            w64A(0x60000 + (0x744U + p) * 8U, (kArenaPa + 0x20000ULL + p * 0x4000ULL) | 3ULL); // b64Input 64K
+            w64A(0x60000 + (0x748U + p) * 8U, (kArenaPa + 0x40000ULL + p * 0x4000ULL) | 3ULL); // decodedOut 64K
+        }
+        w64A(0x60000 + 0x75AU * 8U, (kArenaPa + 0x04000ULL) | 3ULL); // Stack
+
+        w64A(0x64000 + 0U * 8U, (kArenaPa + 0x68000ULL) | 3ULL);     // L1_TTBR0[0] -> L2_TTBR0
+        w64A(0x68000 + 0x402U * 8U, 0x804000001ULL);                  // 32 MiB identity block for 0x805008000
+
+        auto emitMov64 = [](std::vector<uint32_t>& out, uint32_t rd, uint64_t val) {
+            out.push_back(0xD2800000U | ((val & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2A00000U | (((val >> 16) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2C00000U | (((val >> 32) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2E00000U | (((val >> 48) & 0xFFFFU) << 5) | rd);
+        };
+        std::vector<uint32_t> tramp;
+        emitMov64(tramp, 0, kArenaPa + 0x64000ULL);
+        tramp.push_back(0xD5182000U); // MSR TTBR0_EL1, X0 (identity map for MMU-on transition)
+        emitMov64(tramp, 0, kArenaPa + 0x50000ULL);
+        tramp.push_back(0xD5182020U); // MSR TTBR1_EL1, X0
+        emitMov64(tramp, 1, 0x000000226519A519ULL);
+        tramp.push_back(0xD5182041U); // MSR TCR_EL1, X1
+        emitMov64(tramp, 2, 0xFFFFFFF00752C800ULL);
+        tramp.push_back(0xD518C002U); // MSR VBAR_EL1, X2
+        emitMov64(tramp, 3, 0xFFFFFFE01BD6BF00ULL);
+        tramp.push_back(0x9100007FU); // MOV SP, X3
+        emitMov64(tramp, 19, 0xFFFFFFE01BD00000ULL);
+        emitMov64(tramp, 13, 0xFFFFFFE01BD00100ULL);
+        emitMov64(tramp, 23, 0xFFFFFFE01BD20000ULL);
+        emitMov64(tramp, 25, 0xFFFFFFE01BD04000ULL);
+        emitMov64(tramp, 26, 0xFFFFFFE01BD08000ULL);
+        emitMov64(tramp, 27, 0xFFFFFFE01BD0C020ULL);
+        emitMov64(tramp, 4, 0xFFFFFFF00752D380ULL);
+        emitMov64(tramp, 5, 0x000000003454593DULL); // exact XNU SCTLR_EL1!
+        tramp.push_back(0xD5181005U); // MSR SCTLR_EL1, X5 (MMU ON!)
+        tramp.push_back(0xD5033FDFU); // ISB
+        tramp.push_back(0xD61F0080U); // BR X4
+
+        // Build 2-segment Mach-O (__TEXT @ 0xFFFFFFF007004000 -> PA 0x805004000, __DATA @ 0xFFFFFFF008040000 -> PA 0x806040000)
+        std::vector<uint8_t> machoE;
+        {
+            constexpr uint32_t kHdrSz = 32U;
+            constexpr uint32_t kSegSz = 72U;
+            constexpr uint32_t kUtSz = 16U + 34U * 8U;
+            constexpr uint32_t kTextFileOff = 0x4000U;
+            constexpr uint32_t kTextSize = 0x8000U;
+            const uint32_t kDataFileOff = kTextFileOff + 0x4000U;
+            const uint32_t kDataSize = static_cast<uint32_t>(highArena.size());
+            machoE.assign(kDataFileOff + kDataSize, 0U);
+            auto mW32 = [&](size_t off, uint32_t v) {
+                machoE[off + 0] = static_cast<uint8_t>(v & 0xFFU);
+                machoE[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+                machoE[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFU);
+                machoE[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFU);
+            };
+            auto mW64 = [&](size_t off, uint64_t v) {
+                for (int i = 0; i < 8; ++i) machoE[off + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFULL);
+            };
+            mW32(0, 0xFEEDFACFU);
+            mW32(4, 0x0100000CU);
+            mW32(12, 2U);
+            mW32(16, 3U);
+            mW32(20, 2U * kSegSz + kUtSz);
+
+            size_t off = kHdrSz;
+            mW32(off + 0, 0x19U);
+            mW32(off + 4, kSegSz);
+            std::memcpy(machoE.data() + off + 8, "__TEXT", 6);
+            mW64(off + 24, 0xFFFFFFF007004000ULL);
+            mW64(off + 32, kTextSize);
+            mW64(off + 40, 0ULL);
+            mW64(off + 48, kTextSize);
+            mW32(off + 56, 7U);
+            mW32(off + 60, 7U);
+            off += kSegSz;
+
+            mW32(off + 0, 0x19U);
+            mW32(off + 4, kSegSz);
+            std::memcpy(machoE.data() + off + 8, "__DATA", 6);
+            mW64(off + 24, 0xFFFFFFF008040000ULL);
+            mW64(off + 32, kDataSize);
+            mW64(off + 40, kDataFileOff);
+            mW64(off + 48, kDataSize);
+            mW32(off + 56, 3U);
+            mW32(off + 60, 3U);
+            off += kSegSz;
+
+            mW32(off + 0, 0x5U);
+            mW32(off + 4, kUtSz);
+            mW32(off + 8, 6U);
+            mW32(off + 12, 68U);
+            mW64(off + 16 + 32 * 8, 0xFFFFFFF007004000ULL + kTextFileOff);
+
+            for (size_t i = 0; i < tramp.size(); ++i) mW32(kTextFileOff + i * 4U, tramp[i]);
+            std::memcpy(machoE.data() + kDataFileOff, highArena.data(), highArena.size());
+        }
+
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(machoE.data()), static_cast<std::streamsize>(machoE.size()));
+        }
+        const auto tStart = std::chrono::steady_clock::now();
+        assert(vm.start(cfg));
+        bool sawPe = false;
+        for (int i = 0; i < 80; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] PE")) {
+                    sawPe = true;
+                    break;
+                }
+                if (endsWith(l, "] F")) {
+                    std::cerr << "Part E MMU+Base64+TLBI+FIQ test hit FAIL branch!\n";
+                    return 1;
+                }
+            }
+            if (sawPe) break;
+        }
+        const auto tEnd = std::chrono::steady_clock::now();
+        const double elapsedMs = std::chrono::duration<double, std::milli>(tEnd - tStart).count();
+        const auto stE = vm.status();
+        if (!sawPe) {
+            std::cerr << "Part E sawPe=false insns=" << stE.instructionsExecuted
+                      << " mmu=" << stE.mmuEnabled
+                      << " pc=0x" << std::hex << stE.guestPc << std::dec
+                      << " halt=" << stE.haltReason << "\n";
+            for (const auto& l : DualLogger::instance().recentLines(LogStream::UartKernel, 32)) {
+                std::cerr << "LOG: " << l << "\n";
+            }
+        }
+        assert(sawPe);
+        assert(stE.mmuEnabled);
+        assert(stE.instructionsExecuted > 1200000ULL);
+        vm.stop();
+
+        const double mips = (static_cast<double>(stE.instructionsExecuted) / 1e6) / (elapsedMs / 1000.0);
+        std::cout << "Part E MMU(16K)+SW-TLB Base64 (" << kRawBytes << "B, " << stE.instructionsExecuted
+                  << " insns) completed in " << elapsedMs << " ms (" << mips << " MIPS) | TLBI + CNTP FIQ OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK\n";
     return 0;
 }

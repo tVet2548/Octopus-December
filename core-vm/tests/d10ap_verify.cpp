@@ -3323,7 +3323,270 @@ int main() {
         std::cout << "Part O ApplePMGR (/arm-io/pmgr voltage-states0..8 CPU/non-CPU perfStateCount + mcx-fast-cpu-frequency match) OK\n";
     }
 
+    // Part P: ARMv8.0-A Scalar FP Compare (FCMP/FCMPE #0.0 & reg, NaN->0011), FCCMP/FCCMPE,
+    //         FCSEL (S/D/H), FMAX/FMIN/FMAXNM/FMINNM IEEE NaN/signed-zero, FABS/FNEG, FRINT*, FCVT Hd,Dn, FMADD/FMSUB/FNMADD/FNMSUB
+    {
+        auto emitMov64 = [](std::vector<uint32_t>& out, uint32_t rd, uint64_t val) {
+            out.push_back(0xD2800000U | ((val & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2A00000U | (((val >> 16) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2C00000U | (((val >> 32) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2E00000U | (((val >> 48) & 0xFFFFU) << 5) | rd);
+        };
+        auto emitB = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x14000000U | (static_cast<uint32_t>(disp) & 0x03FFFFFFU);
+        };
+        auto emitBcc = [](size_t fromIdx, size_t toIdx, uint32_t cond) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x54000000U | ((static_cast<uint32_t>(disp) & 0x7FFFFU) << 5) | (cond & 0xFU);
+        };
+
+        std::vector<uint32_t> code;
+        struct FailSite { size_t idx; uint32_t failCond; };
+        std::vector<FailSite> failSites;
+        auto markStage = [&](char ch) {
+            code.push_back(0xD280001CU | (static_cast<uint32_t>(static_cast<uint8_t>(ch)) << 5)); // MOV X28, #ch
+        };
+        auto expectCond = [&](uint32_t cond) {
+            failSites.push_back({code.size(), cond ^ 1U});
+            code.push_back(0U);
+        };
+        auto expectEqX0 = [&](uint64_t expected) {
+            emitMov64(code, 1U, expected);
+            code.push_back(0xEB01001FU); // CMP X0, X1
+            expectCond(0U);              // B.NE fail
+        };
+
+        // Enable FP/AdvSIMD via CPACR_EL1 (FPEN=3)
+        emitMov64(code, 0U, 0x00300000ULL);
+        code.push_back(0xD5181040U); // MSR CPACR_EL1, X0
+        code.push_back(0xD5033FDFU); // ISB
+
+        // Stage 'A': Exact 0x1e602008 (FCMP D0, #0.0) & FCMPE D0, #0.0 & FCMP S0/H0 #0.0
+        markStage('A');
+        emitMov64(code, 0U, 0xC004000000000000ULL); // -2.5
+        code.push_back(0x9E670000U);                // FMOV D0, X0
+        code.push_back(0x1E602008U);                // FCMP D0, #0.0 (exact halt opcode!)
+        expectCond(4U);                             // MI
+        code.push_back(0x1E602018U);                // FCMPE D0, #0.0
+        expectCond(11U);                            // LT
+
+        emitMov64(code, 0U, 0x8000000000000000ULL); // -0.0
+        code.push_back(0x9E670000U);                // FMOV D0, X0
+        code.push_back(0x1E602008U);                // FCMP D0, #0.0
+        expectCond(0U);                             // EQ
+
+        code.push_back(0x9E6703E0U);                // FMOV D0, XZR (+0.0)
+        code.push_back(0x1E602008U);                // FCMP D0, #0.0
+        expectCond(0U);                             // EQ
+
+        emitMov64(code, 0U, 0x400C000000000000ULL); // +3.5
+        code.push_back(0x9E670000U);                // FMOV D0, X0
+        code.push_back(0x1E602008U);                // FCMP D0, #0.0
+        expectCond(12U);                            // GT
+
+        emitMov64(code, 0U, 0x7FF8000000001234ULL); // QNaN
+        code.push_back(0x9E670000U);                // FMOV D0, X0
+        code.push_back(0x1E602008U);                // FCMP D0, #0.0 -> NZCV=0011 (VS, CS, NE)
+        expectCond(6U);                             // VS
+        expectCond(2U);                             // CS/HS
+        expectCond(1U);                             // NE
+
+        // FCMP S0, #0.0 & FCMP H0, #0.0
+        emitMov64(code, 0U, 0x3FC00000ULL);         // +1.5f
+        code.push_back(0x1E270000U);                // FMOV S0, W0
+        code.push_back(0x1E202008U);                // FCMP S0, #0.0
+        expectCond(12U);                            // GT
+        emitMov64(code, 0U, 0x7FC00001ULL);         // S QNaN
+        code.push_back(0x1E270000U);                // FMOV S0, W0
+        code.push_back(0x1E202008U);                // FCMP S0, #0.0
+        expectCond(6U);                             // VS
+        emitMov64(code, 0U, 0xBC00ULL);             // -1.0h (FP16)
+        code.push_back(0x1EE70000U);                // FMOV H0, W0
+        code.push_back(0x1EE02008U);                // FCMP H0, #0.0
+        expectCond(4U);                             // MI
+
+        // Stage 'B': FCMP register, FCCMP / FCCMPE, & FCSEL (D/S/H)
+        markStage('B');
+        emitMov64(code, 0U, 0xBFF0000000000000ULL); // -1.0
+        emitMov64(code, 1U, 0x3FF0000000000000ULL); // +1.0
+        code.push_back(0x9E670000U);                // FMOV D0, X0
+        code.push_back(0x9E670021U);                // FMOV D1, X1
+        code.push_back(0xEB1F03FFU);                // CMP XZR, XZR (sets Z=1 -> EQ true)
+        code.push_back(0x1E610401U);                // FCCMP D0, D1, #0x1, EQ -> compares -1.0 vs +1.0 -> MI
+        expectCond(4U);                             // MI (Z=0, N=1)
+        code.push_back(0x1E610403U);                // FCCMP D0, D1, #0x3, EQ -> cond false -> sets NZCV=0x3 (VS!)
+        expectCond(6U);                             // VS
+
+        emitMov64(code, 0U, 0x40000000ULL);         // 2.0f
+        code.push_back(0x1E270000U);                // FMOV S0, W0
+        code.push_back(0x1E270001U);                // FMOV S1, W0
+        code.push_back(0x1E216410U);                // FCCMPE S0, S1, #0x0, VS -> VS true -> 2.0==2.0 -> EQ!
+        expectCond(0U);                             // EQ
+        code.push_back(0x1E211418U);                // FCCMPE S0, S1, #0x8, NE -> NE false -> sets NZCV=0x8 (MI!)
+        expectCond(4U);                             // MI
+
+        // FCSEL D2, D0, D1, MI (selects D0) & FCSEL S3, S0, S1, MI (zeroes upper 32b) & FCSEL H4, H0, H1, PL (selects H1, zeroes upper 48b)
+        // Note: run all three FCSEL before expectEqX0 because expectEqX0 executes CMP (overwriting NZCV).
+        emitMov64(code, 0U, 0x1122334455667788ULL);
+        emitMov64(code, 1U, 0x99AABBCCDDEEFF00ULL);
+        code.push_back(0x9E670000U);                // FMOV D0, X0
+        code.push_back(0x9E670021U);                // FMOV D1, X1
+        code.push_back(0x9E670022U);                // FMOV D2, X1 (dirty upper bits)
+        code.push_back(0x9E670023U);                // FMOV D3, X1 (dirty upper bits)
+        code.push_back(0x9E670004U);                // FMOV D4, X0 (dirty upper bits)
+        code.push_back(0x1E614C02U);                // FCSEL D2, D0, D1, MI -> X0
+        code.push_back(0x1E214C03U);                // FCSEL S3, S0, S1, MI -> zeroes upper 32 bits of S0
+        code.push_back(0x1EE15C04U);                // FCSEL H4, H0, H1, PL (false -> H1, zeroes upper 48 bits)
+        code.push_back(0x9E660040U);                // FMOV X0, D2
+        expectEqX0(0x1122334455667788ULL);
+        code.push_back(0x9E660060U);                // FMOV X0, D3
+        expectEqX0(0x0000000055667788ULL);
+        code.push_back(0x9E660080U);                // FMOV X0, D4
+        expectEqX0(0x000000000000FF00ULL);
+
+        // Stage 'C': IEEE FMAX/FMIN/FMAXNM/FMINNM, FABS/FNEG NaN payload, FRINT*, FMOV #imm, FCVT Hd,Dn, FMADD/FMSUB/FNMADD/FNMSUB
+        markStage('C');
+        emitMov64(code, 0U, 0x7FF8000000000001ULL); // QNaN
+        emitMov64(code, 1U, 0x4014000000000000ULL); // 5.0
+        code.push_back(0x9E670000U);                // FMOV D0, X0
+        code.push_back(0x9E670021U);                // FMOV D1, X1
+        code.push_back(0x1E614802U);                // FMAX D2, D0, D1 -> QNaN
+        code.push_back(0x9E660040U);                // FMOV X0, D2
+        expectEqX0(0x7FF8000000000001ULL);
+        code.push_back(0x1E605822U);                // FMIN D2, D1, D0 -> QNaN
+        code.push_back(0x9E660040U);                // FMOV X0, D2
+        expectEqX0(0x7FF8000000000001ULL);
+        code.push_back(0x1E616802U);                // FMAXNM D2, D0, D1 -> 5.0
+        code.push_back(0x9E660040U);                // FMOV X0, D2
+        expectEqX0(0x4014000000000000ULL);
+        code.push_back(0x1E607822U);                // FMINNM D2, D1, D0 -> 5.0
+        code.push_back(0x9E660040U);                // FMOV X0, D2
+        expectEqX0(0x4014000000000000ULL);
+
+        // +0.0 vs -0.0 tie-breaking
+        code.push_back(0x9E6703E0U);                // FMOV D0, XZR (+0.0)
+        emitMov64(code, 1U, 0x8000000000000000ULL); // -0.0
+        code.push_back(0x9E670021U);                // FMOV D1, X1
+        code.push_back(0x1E604822U);                // FMAX D2, D1, D0 -> +0.0
+        code.push_back(0x9E660040U);                // FMOV X0, D2
+        expectEqX0(0x0000000000000000ULL);
+        code.push_back(0x1E615802U);                // FMIN D2, D0, D1 -> -0.0
+        code.push_back(0x9E660040U);                // FMOV X0, D2
+        expectEqX0(0x8000000000000000ULL);
+
+        // FABS / FNEG preserving negative NaN payload + flipping sign of +0.0
+        emitMov64(code, 0U, 0xFFF8000000001234ULL);
+        code.push_back(0x9E670000U);                // FMOV D0, X0
+        code.push_back(0x1E60C002U);                // FABS D2, D0
+        code.push_back(0x9E660040U);                // FMOV X0, D2
+        expectEqX0(0x7FF8000000001234ULL);
+        code.push_back(0x9E6703E0U);                // FMOV D0, XZR (+0.0)
+        code.push_back(0x1E614002U);                // FNEG D2, D0 -> -0.0
+        code.push_back(0x9E660040U);                // FMOV X0, D2
+        expectEqX0(0x8000000000000000ULL);
+
+        // FMOV #2.0, FRINTN(2.5)->2.0, FRINTA(2.5)->3.0, direct single-rounded FCVT H2, D0
+        code.push_back(0x1E601000U);                // FMOV D0, #2.0
+        code.push_back(0x9E660000U);                // FMOV X0, D0
+        expectEqX0(0x4000000000000000ULL);
+        emitMov64(code, 0U, 0x4004000000000000ULL); // 2.5
+        code.push_back(0x9E670000U);                // FMOV D0, X0
+        code.push_back(0x1E644002U);                // FRINTN D2, D0 -> 2.0
+        code.push_back(0x9E660040U);                // FMOV X0, D2
+        expectEqX0(0x4000000000000000ULL);
+        code.push_back(0x1E664002U);                // FRINTA D2, D0 -> 3.0
+        code.push_back(0x9E660040U);                // FMOV X0, D2
+        expectEqX0(0x4008000000000000ULL);
+
+        emitMov64(code, 0U, 0x3FF0020000000001ULL); // 1.0 + 2^-11 + 2^-52
+        code.push_back(0x9E670000U);                // FMOV D0, X0
+        code.push_back(0x1E63C002U);                // FCVT H2, D0 -> must be 0x3C01 (single-rounded!)
+        code.push_back(0x1EE60040U);                // FMOV W0, H2
+        expectEqX0(0x3C01ULL);
+
+        // Fused FMA check: a = b = 1.0 + 2^-27, c = 1.0 + 2^-26, negc = -(1.0 + 2^-26)
+        emitMov64(code, 0U, 0x3FF0000002000000ULL); // a = b = 1 + 2^-27
+        emitMov64(code, 1U, 0x3FF0000004000000ULL); // c = 1 + 2^-26
+        emitMov64(code, 2U, 0xBFF0000004000000ULL); // negc = -(1 + 2^-26)
+        code.push_back(0x9E670000U);                // FMOV D0, X0
+        code.push_back(0x9E670001U);                // FMOV D1, X0
+        code.push_back(0x9E670022U);                // FMOV D2, X1
+        code.push_back(0x9E670044U);                // FMOV D4, X2
+        code.push_back(0x1F411003U);                // FMADD D3, D0, D1, D4 -> +2^-54
+        code.push_back(0x9E660060U);                // FMOV X0, D3
+        expectEqX0(0x3C90000000000000ULL);
+        code.push_back(0x1F418803U);                // FMSUB D3, D0, D1, D2 -> -2^-54
+        code.push_back(0x9E660060U);                // FMOV X0, D3
+        expectEqX0(0xBC90000000000000ULL);
+        code.push_back(0x1F611003U);                // FNMADD D3, D0, D1, D4 -> -2^-54
+        code.push_back(0x9E660060U);                // FMOV X0, D3
+        expectEqX0(0xBC90000000000000ULL);
+        code.push_back(0x1F618803U);                // FNMSUB D3, D0, D1, D2 -> +2^-54
+        code.push_back(0x9E660060U);                // FMOV X0, D3
+        expectEqX0(0x3C90000000000000ULL);
+
+        // Print "FP\n"
+        emitMov64(code, 9U, 0x20A0C0020ULL);
+        code.push_back(0xD28008CAU); // MOV X10, #'F'
+        code.push_back(0xB900012AU);
+        code.push_back(0xD2800A0AU); // MOV X10, #'P'
+        code.push_back(0xB900012AU);
+        code.push_back(0xD280014AU); // MOV X10, #'\n'
+        code.push_back(0xB900012AU);
+        const size_t okWaitIdx = code.size();
+        code.push_back(0xD503207FU); // WFI
+        code.push_back(emitB(code.size(), okWaitIdx));
+
+        const size_t failIdx = code.size();
+        for (const auto& site : failSites) {
+            code[site.idx] = emitBcc(site.idx, failIdx, site.failCond);
+        }
+        emitMov64(code, 9U, 0x20A0C0020ULL);
+        code.push_back(0xB900013CU); // STR W28, [X9]
+        code.push_back(0xD28008CAU); // 'F'
+        code.push_back(0xB900012AU);
+        code.push_back(0xD280014AU); // '\n'
+        code.push_back(0xB900012AU);
+        const size_t failWaitIdx = code.size();
+        code.push_back(0xD503207FU);
+        code.push_back(emitB(code.size(), failWaitIdx));
+
+        const auto fpMachO = buildMiniArm64MachO(code);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(fpMachO.data()), static_cast<std::streamsize>(fpMachO.size()));
+        }
+        assert(vm.start(cfg));
+        bool sawFp = false;
+        for (int i = 0; i < 60; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] FP")) {
+                    sawFp = true;
+                    break;
+                }
+                if (endsWith(l, "F")) {
+                    std::cerr << "ARM64 Part P Scalar FP regression hit FAIL branch: " << l << "\n";
+                    return 1;
+                }
+            }
+            if (sawFp) break;
+        }
+        if (!sawFp) {
+            const auto stErr = vm.status();
+            std::cerr << "Part P sawFp=false insns=" << stErr.instructionsExecuted
+                      << " pc=0x" << std::hex << stErr.guestPc << std::dec
+                      << " halt=" << stErr.haltReason << "\n";
+        }
+        assert(sawFp);
+        vm.stop();
+        std::cout << "Part P Scalar FP (FCMP/FCMPE #0.0 & reg, NaN->0011, FCCMP/E, FCSEL D/S/H, FMAX/FMIN/FMAXNM/FMINNM, FABS/FNEG, FRINT*, FCVT Hd,Dn, FMADD/FMSUB/FNMADD/FNMSUB) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK, ScalarFpCompareSelect OK\n";
     return 0;
 }

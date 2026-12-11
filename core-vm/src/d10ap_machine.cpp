@@ -144,6 +144,77 @@ uint16_t floatToFp16(float f) {
     return static_cast<uint16_t>(sign | res);
 }
 
+uint16_t doubleToFp16(double d) {
+    const uint64_t u = doubleToBits(d);
+    const uint16_t sign = static_cast<uint16_t>((u >> 48) & 0x8000ULL);
+    const int32_t expRaw = static_cast<int32_t>((u >> 52) & 0x7FFULL);
+    const uint64_t frac = u & ((1ULL << 52) - 1ULL);
+    if (expRaw == 0x7FF) {
+        return static_cast<uint16_t>(sign | 0x7C00U | (frac != 0ULL ? (0x200U | static_cast<uint16_t>(frac >> 42)) : 0U));
+    }
+    const int32_t exp = expRaw - 1023 + 15;
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00U);
+    if (exp <= 0) {
+        if (exp < -10) return sign;
+        const uint32_t shift = static_cast<uint32_t>(43 - exp);
+        const uint64_t sig = frac | (1ULL << 52);
+        const uint32_t m = static_cast<uint32_t>(sig >> shift);
+        const uint64_t remMask = (1ULL << shift) - 1ULL;
+        const uint64_t rem = sig & remMask;
+        const uint64_t half = 1ULL << (shift - 1U);
+        const uint32_t roundUp = (rem > half || (rem == half && (m & 1U) != 0U)) ? 1U : 0U;
+        return static_cast<uint16_t>(sign | (m + roundUp));
+    }
+    uint32_t res = (static_cast<uint32_t>(exp) << 10) | static_cast<uint32_t>(frac >> 42);
+    const uint64_t rem = frac & ((1ULL << 42) - 1ULL);
+    const uint64_t half = 1ULL << 41;
+    if (rem > half || (rem == half && (res & 1U) != 0U)) res++;
+    return static_cast<uint16_t>(sign | res);
+}
+
+template <typename T>
+T fpMaxIeee(T a, T b) {
+    if (std::isnan(a)) return a;
+    if (std::isnan(b)) return b;
+    if (a == static_cast<T>(0.0) && b == static_cast<T>(0.0)) {
+        return (std::signbit(a) && std::signbit(b)) ? static_cast<T>(-0.0) : static_cast<T>(0.0);
+    }
+    return (a > b) ? a : b;
+}
+
+template <typename T>
+T fpMinIeee(T a, T b) {
+    if (std::isnan(a)) return a;
+    if (std::isnan(b)) return b;
+    if (a == static_cast<T>(0.0) && b == static_cast<T>(0.0)) {
+        return (std::signbit(a) || std::signbit(b)) ? static_cast<T>(-0.0) : static_cast<T>(0.0);
+    }
+    return (a < b) ? a : b;
+}
+
+template <typename T>
+T fpMaxNumIeee(T a, T b) {
+    if (a == static_cast<T>(0.0) && b == static_cast<T>(0.0)) {
+        return (std::signbit(a) && std::signbit(b)) ? static_cast<T>(-0.0) : static_cast<T>(0.0);
+    }
+    return std::fmax(a, b);
+}
+
+template <typename T>
+T fpMinNumIeee(T a, T b) {
+    if (a == static_cast<T>(0.0) && b == static_cast<T>(0.0)) {
+        return (std::signbit(a) || std::signbit(b)) ? static_cast<T>(-0.0) : static_cast<T>(0.0);
+    }
+    return std::fmin(a, b);
+}
+
+uint32_t fpCompareFlags(double a, double b) {
+    if (std::isnan(a) || std::isnan(b)) return 0x30000000U; // Unordered: N=0,Z=0,C=1,V=1
+    if (a == b) return 0x60000000U;                         // Equal:     N=0,Z=1,C=1,V=0
+    if (a < b) return 0x80000000U;                          // Less:      N=1,Z=0,C=0,V=0
+    return 0x20000000U;                                     // Greater:   N=0,Z=0,C=1,V=0
+}
+
 uint64_t fcvtToInt64(double rounded, bool isUnsigned, bool is64Bit) {
     if (std::isnan(rounded)) return 0ULL;
     if (is64Bit) {
@@ -5576,8 +5647,8 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                         const double b = rdLaneFp(fromM ? bLo : aLo, fromM ? bHi : aHi, 2U * pIdx + 1U);
                         double r = 0.0;
                         if (opcode == 0x1AU) r = a + b; // FADDP
-                        else if (opcode == 0x18U) r = (b23 == 0U) ? std::fmax(a, b) : std::fmin(a, b); // FMAXNMP / FMINNMP
-                        else r = (b23 == 0U) ? ((a > b) ? a : b) : ((a < b) ? a : b); // FMAXP / FMINP
+                        else if (opcode == 0x18U) r = (b23 == 0U) ? fpMaxNumIeee(a, b) : fpMinNumIeee(a, b); // FMAXNMP / FMINNMP
+                        else r = (b23 == 0U) ? fpMaxIeee(a, b) : fpMinIeee(a, b); // FMAXP / FMINP
                         writeVecElem(rd, eLog, i, (sz == 1U) ? doubleToBits(r) : floatToBits(static_cast<float>(r)));
                     }
                 } else {
@@ -5588,7 +5659,7 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                         double r = 0.0;
                         bool cmpMask = false;
                         bool isCmp = false;
-                        if (u == 0U && opcode == 0x18U) r = (b23 == 0U) ? std::fmax(a, b) : std::fmin(a, b); // FMAXNM / FMINNM
+                        if (u == 0U && opcode == 0x18U) r = (b23 == 0U) ? fpMaxNumIeee(a, b) : fpMinNumIeee(a, b); // FMAXNM / FMINNM
                         else if (u == 1U && b23 == 1U && opcode == 0x1AU) r = std::fabs(a - b); // FABD
                         else if (u == 0U && b23 == 0U && opcode == 0x1BU) r = a + b;      // FADD
                         else if (u == 0U && b23 == 1U && opcode == 0x1BU) r = a - b; // FSUB
@@ -5597,10 +5668,10 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                         else if (u == 1U && b23 == 0U && opcode == 0x1FU) r = a / b; // FDIV
                         else if (u == 0U && b23 == 0U && opcode == 0x1FU) r = 2.0 - fpMulX(a, b); // FRECPS
                         else if (u == 0U && b23 == 1U && opcode == 0x1FU) r = (3.0 - fpMulX(a, b)) * 0.5; // FRSQRTS
-                        else if (u == 0U && b23 == 0U && opcode == 0x19U) r = d + a * b; // FMLA
-                        else if (u == 0U && b23 == 1U && opcode == 0x19U) r = d - a * b; // FMLS
-                        else if (u == 0U && b23 == 0U && opcode == 0x1EU) r = (a > b) ? a : b; // FMAX
-                        else if (u == 0U && b23 == 1U && opcode == 0x1EU) r = (a < b) ? a : b; // FMIN
+                        else if (u == 0U && b23 == 0U && opcode == 0x19U) r = std::fma(a, b, d); // FMLA
+                        else if (u == 0U && b23 == 1U && opcode == 0x19U) r = std::fma(-a, b, d); // FMLS
+                        else if (u == 0U && b23 == 0U && opcode == 0x1EU) r = fpMaxIeee(a, b); // FMAX
+                        else if (u == 0U && b23 == 1U && opcode == 0x1EU) r = fpMinIeee(a, b); // FMIN
                         else if (u == 0U && b23 == 0U && opcode == 0x1DU) { isCmp = true; cmpMask = (a == b); } // FCMEQ
                         else if (u == 1U && b23 == 0U && opcode == 0x1CU) { isCmp = true; cmpMask = (a >= b); } // FCMGE
                         else if (u == 1U && b23 == 1U && opcode == 0x1CU) { isCmp = true; cmpMask = (a > b); }  // FCMGT
@@ -6351,8 +6422,8 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                     const double b = (sz == 1U) ? bitsToDouble(cpu.vHi[rn]) : static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn] >> 32)));
                     double r = 0.0;
                     if (opcode == 0x0DU) r = a + b; // FADDP
-                    else if (opcode == 0x0CU) r = bit23 ? std::fmin(a, b) : std::fmax(a, b); // FMINNMP / FMAXNMP
-                    else r = bit23 ? ((a < b) ? a : b) : ((a > b) ? a : b); // FMINP / FMAXP
+                    else if (opcode == 0x0CU) r = bit23 ? fpMinNumIeee(a, b) : fpMaxNumIeee(a, b); // FMINNMP / FMAXNMP
+                    else r = bit23 ? fpMinIeee(a, b) : fpMaxIeee(a, b); // FMINP / FMAXP
                     cpu.vLo[rd] = (sz == 1U) ? doubleToBits(r) : floatToBits(static_cast<float>(r));
                     cpu.vHi[rd] = 0ULL;
                     cpu.pc = nextPc;
@@ -6607,13 +6678,19 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
     }
 
     // 12d. Scalar FP conversions/moves/arith: FMOV, FABS, FNEG, FSQRT, FRINT*, FCVT, FCSEL, FCCMP/E, SCVTF/UCVTF, FCVT*S/U, FADD/FSUB/FMUL/FDIV/FMAX/FMIN/FNMUL, FCMP/E
-    if ((insn & 0x5F000000U) == 0x1E000000U) {
+    if ((insn & 0x7F000000U) == 0x1E000000U) {
         const bool sf = ((insn >> 31) & 1U) != 0U;
         const bool bit21 = ((insn >> 21) & 1U) != 0U;
-        const uint32_t ptype = (insn >> 22) & 0x3U; // 0=S (32-bit), 1=D (64-bit)
+        const uint32_t ptype = (insn >> 22) & 0x3U; // 0=S (32-bit), 1=D (64-bit), 3=H (16-bit)
         const uint32_t rm = (insn >> 16) & 0x1FU;
         const uint32_t rn = (insn >> 5) & 0x1FU;
         const uint32_t rd = insn & 0x1FU;
+
+        auto readScalarFpAsDouble = [&](uint32_t reg, uint32_t pt) -> double {
+            if (pt == 0U) return static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[reg])));
+            if (pt == 1U) return bitsToDouble(cpu.vLo[reg]);
+            return static_cast<double>(fp16ToFloat(static_cast<uint16_t>(cpu.vLo[reg])));
+        };
 
         // Scalar Fixed-Point Conversions (bits [28:24]=11110, bit21=0): SCVTF/UCVTF/FCVTZS/FCVTZU
         if (!bit21 && ptype <= 1U) {
@@ -6637,9 +6714,7 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                 return true;
             }
             if (rmode == 3U && (opcode == 0U || opcode == 1U)) { // Fixed-point FCVTZS / FCVTZU
-                const double d = (ptype == 0U)
-                    ? static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn])))
-                    : bitsToDouble(cpu.vLo[rn]);
+                const double d = readScalarFpAsDouble(rn, ptype);
                 writeReg(rd, fcvtToInt64(std::trunc(d * scaleMul), opcode == 1U, sf));
                 cpu.pc = nextPc;
                 return true;
@@ -6648,49 +6723,50 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
 
         if (bit21) {
             // 1-source scalar FP: FMOV(0), FABS(1), FNEG(2), FSQRT(3), FCVT(4/5/7), FRINT*(8..12,14..15)
-            if ((insn & 0x7F207C00U) == 0x1E204000U) {
+            if ((insn & 0xFF207C00U) == 0x1E204000U) {
                 const uint32_t opc1 = (insn >> 15) & 0x3FU;
                 bool handled1 = true;
-                if (opc1 == 0U && ptype <= 1U) { // FMOV Vd, Vn
-                    cpu.vLo[rd] = (ptype == 0U) ? (cpu.vLo[rn] & 0xFFFFFFFFULL) : cpu.vLo[rn];
-                } else if (opc1 == 1U && ptype <= 1U) { // FABS
-                    cpu.vLo[rd] = (ptype == 0U)
-                        ? floatToBits(std::fabs(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn]))))
-                        : doubleToBits(std::fabs(bitsToDouble(cpu.vLo[rn])));
-                } else if (opc1 == 2U && ptype <= 1U) { // FNEG
-                    cpu.vLo[rd] = (ptype == 0U)
-                        ? floatToBits(-bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn])))
-                        : doubleToBits(-bitsToDouble(cpu.vLo[rn]));
-                } else if (opc1 == 3U && ptype <= 1U) { // FSQRT
-                    cpu.vLo[rd] = (ptype == 0U)
-                        ? floatToBits(std::sqrt(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn]))))
-                        : doubleToBits(std::sqrt(bitsToDouble(cpu.vLo[rn])));
+                if (opc1 == 0U && ptype != 2U) { // FMOV Vd, Vn
+                    cpu.vLo[rd] = (ptype == 0U) ? (cpu.vLo[rn] & 0xFFFFFFFFULL)
+                                : ((ptype == 3U) ? (cpu.vLo[rn] & 0xFFFFULL) : cpu.vLo[rn]);
+                } else if (opc1 == 1U && ptype != 2U) { // FABS (preserves NaN payload & clears sign bit)
+                    cpu.vLo[rd] = (ptype == 0U) ? (cpu.vLo[rn] & 0x7FFFFFFFULL)
+                                : ((ptype == 3U) ? (cpu.vLo[rn] & 0x7FFFULL)
+                                                 : (cpu.vLo[rn] & 0x7FFFFFFFFFFFFFFFULL));
+                } else if (opc1 == 2U && ptype != 2U) { // FNEG (preserves NaN payload & flips sign bit)
+                    cpu.vLo[rd] = (ptype == 0U) ? ((cpu.vLo[rn] ^ 0x80000000ULL) & 0xFFFFFFFFULL)
+                                : ((ptype == 3U) ? ((cpu.vLo[rn] ^ 0x8000ULL) & 0xFFFFULL)
+                                                 : (cpu.vLo[rn] ^ 0x8000000000000000ULL));
+                } else if (opc1 == 3U && ptype != 2U) { // FSQRT
+                    cpu.vLo[rd] = (ptype == 0U) ? floatToBits(std::sqrt(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn]))))
+                                : ((ptype == 3U) ? floatToFp16(std::sqrt(fp16ToFloat(static_cast<uint16_t>(cpu.vLo[rn]))))
+                                                 : doubleToBits(std::sqrt(bitsToDouble(cpu.vLo[rn]))));
                 } else if (ptype == 0U && opc1 == 5U) { // FCVT Dd, Sn
                     cpu.vLo[rd] = doubleToBits(static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn]))));
                 } else if (ptype == 1U && opc1 == 4U) { // FCVT Sd, Dn
                     cpu.vLo[rd] = floatToBits(static_cast<float>(bitsToDouble(cpu.vLo[rn])));
                 } else if (ptype == 0U && opc1 == 7U) { // FCVT Hd, Sn
                     cpu.vLo[rd] = floatToFp16(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn])));
-                } else if (ptype == 1U && opc1 == 7U) { // FCVT Hd, Dn
-                    cpu.vLo[rd] = floatToFp16(static_cast<float>(bitsToDouble(cpu.vLo[rn])));
+                } else if (ptype == 1U && opc1 == 7U) { // FCVT Hd, Dn (direct double -> fp16, no double rounding)
+                    cpu.vLo[rd] = doubleToFp16(bitsToDouble(cpu.vLo[rn]));
                 } else if (ptype == 3U && opc1 == 4U) { // FCVT Sd, Hn
                     cpu.vLo[rd] = floatToBits(fp16ToFloat(static_cast<uint16_t>(cpu.vLo[rn])));
                 } else if (ptype == 3U && opc1 == 5U) { // FCVT Dd, Hn
                     cpu.vLo[rd] = doubleToBits(static_cast<double>(fp16ToFloat(static_cast<uint16_t>(cpu.vLo[rn]))));
-                } else if (ptype <= 1U && (opc1 == 8U || opc1 == 9U || opc1 == 10U || opc1 == 11U ||
+                } else if (ptype != 2U && (opc1 == 8U || opc1 == 9U || opc1 == 10U || opc1 == 11U ||
                                            opc1 == 12U || opc1 == 14U || opc1 == 15U)) { // FRINTN/P/M/Z/A/X/I
-                    const double d = (ptype == 0U)
-                        ? static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn])))
-                        : bitsToDouble(cpu.vLo[rn]);
+                    const double d = readScalarFpAsDouble(rn, ptype);
                     double r = d;
-                    if (opc1 == 8U) r = std::nearbyint(d);
-                    else if (opc1 == 9U) r = std::ceil(d);
-                    else if (opc1 == 10U) r = std::floor(d);
-                    else if (opc1 == 11U) r = std::trunc(d);
-                    else if (opc1 == 12U) r = std::round(d);
-                    else if (opc1 == 14U) r = std::rint(d);
-                    else r = std::nearbyint(d);
-                    cpu.vLo[rd] = (ptype == 0U) ? floatToBits(static_cast<float>(r)) : doubleToBits(r);
+                    if (opc1 == 8U) r = std::nearbyint(d);      // FRINTN (ties to even)
+                    else if (opc1 == 9U) r = std::ceil(d);      // FRINTP (+inf)
+                    else if (opc1 == 10U) r = std::floor(d);    // FRINTM (-inf)
+                    else if (opc1 == 11U) r = std::trunc(d);    // FRINTZ (zero)
+                    else if (opc1 == 12U) r = std::round(d);    // FRINTA (ties away from zero)
+                    else if (opc1 == 14U) r = std::rint(d);     // FRINTX
+                    else r = std::nearbyint(d);                 // FRINTI
+                    cpu.vLo[rd] = (ptype == 0U) ? floatToBits(static_cast<float>(r))
+                                : ((ptype == 3U) ? floatToFp16(static_cast<float>(r))
+                                                 : doubleToBits(r));
                 } else {
                     handled1 = false;
                 }
@@ -6700,24 +6776,30 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                     return true;
                 }
             }
-            if ((insn & 0x7F201C00U) == 0x1E201000U && (insn & 0x1FU) == rd) { // FMOV Vd, #imm
+            if ((insn & 0xFF201FE0U) == 0x1E201000U && ptype != 2U) { // FMOV Vd, #imm
                 const uint32_t imm8 = (insn >> 13) & 0xFFU;
-                cpu.vLo[rd] = decodeFpImm64(imm8, ptype == 1U);
+                if (ptype == 3U) {
+                    cpu.vLo[rd] = floatToFp16(bitsToFloat(static_cast<uint32_t>(decodeFpImm64(imm8, false))));
+                } else {
+                    cpu.vLo[rd] = decodeFpImm64(imm8, ptype == 1U);
+                }
                 cpu.vHi[rd] = 0ULL;
                 cpu.pc = nextPc;
                 return true;
             }
-            // GPR <-> FP & int/float conversions (bits [28:24] == 11110, bit 21 == 1, bits [15:10] == 000000)
-            if ((insn & 0x5F20FC00U) == 0x1E200000U) {
+            // GPR <-> FP & int/float conversions (bits [30:29]==00, [28:24]==11110, bit 21==1, [15:10]==000000)
+            if ((insn & 0x7F20FC00U) == 0x1E200000U) {
                 const uint32_t rmode = (insn >> 19) & 0x3U;
                 const uint32_t opcode = (insn >> 16) & 0x7U;
-                if (ptype <= 1U && rmode == 0U && opcode == 6U) { // FMOV Rd, Vn
-                    writeReg(rd, sf ? cpu.vLo[rn] : (cpu.vLo[rn] & 0xFFFFFFFFULL));
+                if (ptype != 2U && rmode == 0U && opcode == 6U) { // FMOV Rd, Vn
+                    const uint64_t mask = (ptype == 1U && sf) ? ~0ULL : ((ptype == 3U) ? 0xFFFFULL : 0xFFFFFFFFULL);
+                    writeReg(rd, cpu.vLo[rn] & mask);
                     cpu.pc = nextPc;
                     return true;
                 }
-                if (ptype <= 1U && rmode == 0U && opcode == 7U) { // FMOV Vd, Rn
-                    cpu.vLo[rd] = sf ? readReg(rn) : (readReg(rn) & 0xFFFFFFFFULL);
+                if (ptype != 2U && rmode == 0U && opcode == 7U) { // FMOV Vd, Rn
+                    const uint64_t mask = (ptype == 1U && sf) ? ~0ULL : ((ptype == 3U) ? 0xFFFFULL : 0xFFFFFFFFULL);
+                    cpu.vLo[rd] = readReg(rn) & mask;
                     cpu.vHi[rd] = 0ULL;
                     cpu.pc = nextPc;
                     return true;
@@ -6752,9 +6834,7 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                 }
                 if (ptype <= 1U && ((opcode <= 1U && rmode <= 3U) || (rmode == 0U && (opcode == 4U || opcode == 5U)))) {
                     // FCVTNS/NU (rmode=0), FCVTPS/PU (rmode=1), FCVTMS/MU (rmode=2), FCVTZS/ZU (rmode=3), FCVTAS/AU (rmode=0,op=4/5)
-                    const double d = (ptype == 0U)
-                        ? static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn])))
-                        : bitsToDouble(cpu.vLo[rn]);
+                    const double d = readScalarFpAsDouble(rn, ptype);
                     double r = d;
                     if (opcode >= 4U) r = std::round(d);
                     else if (rmode == 0U) r = std::nearbyint(d);
@@ -6767,29 +6847,25 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                     return true;
                 }
             }
-            // FCMP / FCMPE (bits [21]=1, [15:10]=001000, bit[3]=imm0, bit[4]=E)
-            if ((insn & 0xFF20FC08U) == 0x1E202000U && ptype <= 1U) {
+            // FCMP / FCMPE: bit[21]=1, [15:10]=001000, bit[4]=E, bit[3]=cmpZero (0=Rm, 1=#0.0), bits[2:0]=000
+            if ((insn & 0xFF20FC07U) == 0x1E202000U && ptype != 2U) {
                 const bool cmpZero = ((insn >> 3) & 1U) != 0U;
-                const double a = (ptype == 0U) ? static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn]))) : bitsToDouble(cpu.vLo[rn]);
-                const double b = cmpZero ? 0.0 : ((ptype == 0U) ? static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rm]))) : bitsToDouble(cpu.vLo[rm]));
-                if (std::isnan(a) || std::isnan(b)) cpu.nzcv = 0x30000000U; // Unordered: N=0,Z=0,C=1,V=1
-                else if (a == b) cpu.nzcv = 0x60000000U;                    // Equal: Z=1,C=1
-                else if (a < b) cpu.nzcv = 0x80000000U;                     // Less: N=1
-                else cpu.nzcv = 0x20000000U;                                // Greater: C=1
-                cpu.pc = nextPc;
-                return true;
+                if (!cmpZero || rm == 0U) {
+                    const double a = readScalarFpAsDouble(rn, ptype);
+                    const double b = cmpZero ? 0.0 : readScalarFpAsDouble(rm, ptype);
+                    cpu.nzcv = fpCompareFlags(a, b);
+                    cpu.pc = nextPc;
+                    return true;
+                }
             }
             // FCCMP / FCCMPE (bits [21]=1, [11:10]=01)
-            if ((insn & 0xFF200C00U) == 0x1E200400U && ptype <= 1U) {
+            if ((insn & 0xFF200C00U) == 0x1E200400U && ptype != 2U) {
                 const uint32_t cond = (insn >> 12) & 0xFU;
                 const uint32_t nzcvImm = insn & 0xFU;
                 if (checkCondition(cond, cpu.nzcv)) {
-                    const double a = (ptype == 0U) ? static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn]))) : bitsToDouble(cpu.vLo[rn]);
-                    const double b = (ptype == 0U) ? static_cast<double>(bitsToFloat(static_cast<uint32_t>(cpu.vLo[rm]))) : bitsToDouble(cpu.vLo[rm]);
-                    if (std::isnan(a) || std::isnan(b)) cpu.nzcv = 0x30000000U;
-                    else if (a == b) cpu.nzcv = 0x60000000U;
-                    else if (a < b) cpu.nzcv = 0x80000000U;
-                    else cpu.nzcv = 0x20000000U;
+                    const double a = readScalarFpAsDouble(rn, ptype);
+                    const double b = readScalarFpAsDouble(rm, ptype);
+                    cpu.nzcv = fpCompareFlags(a, b);
                 } else {
                     cpu.nzcv = nzcvImm << 28;
                 }
@@ -6797,16 +6873,17 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                 return true;
             }
             // FCSEL (bits [21]=1, [11:10]=11)
-            if ((insn & 0xFF200C00U) == 0x1E200C00U && ptype <= 1U) {
+            if ((insn & 0xFF200C00U) == 0x1E200C00U && ptype != 2U) {
                 const uint32_t cond = (insn >> 12) & 0xFU;
                 const uint64_t chosen = checkCondition(cond, cpu.nzcv) ? cpu.vLo[rn] : cpu.vLo[rm];
-                cpu.vLo[rd] = (ptype == 0U) ? (chosen & 0xFFFFFFFFULL) : chosen;
+                cpu.vLo[rd] = (ptype == 0U) ? (chosen & 0xFFFFFFFFULL)
+                            : ((ptype == 3U) ? (chosen & 0xFFFFULL) : chosen);
                 cpu.vHi[rd] = 0ULL;
                 cpu.pc = nextPc;
                 return true;
             }
             // Scalar FP 2-src: FMUL(0), FDIV(1), FADD(2), FSUB(3), FMAX(4), FMIN(5), FMAXNM(6), FMINNM(7), FNMUL(8)
-            if ((insn & 0xFF200C00U) == 0x1E200800U && ptype <= 1U) {
+            if ((insn & 0xFF200C00U) == 0x1E200800U && ptype != 2U) {
                 const uint32_t fop = (insn >> 12) & 0xFU;
                 if (fop <= 8U) {
                     if (ptype == 0U) {
@@ -6817,13 +6894,13 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                         else if (fop == 1U) r = a / b;
                         else if (fop == 2U) r = a + b;
                         else if (fop == 3U) r = a - b;
-                        else if (fop == 4U) r = (a > b) ? a : b;
-                        else if (fop == 5U) r = (a < b) ? a : b;
-                        else if (fop == 6U) r = std::fmax(a, b);
-                        else if (fop == 7U) r = std::fmin(a, b);
+                        else if (fop == 4U) r = fpMaxIeee(a, b);
+                        else if (fop == 5U) r = fpMinIeee(a, b);
+                        else if (fop == 6U) r = fpMaxNumIeee(a, b);
+                        else if (fop == 7U) r = fpMinNumIeee(a, b);
                         else r = -(a * b);
                         cpu.vLo[rd] = floatToBits(r);
-                    } else {
+                    } else if (ptype == 1U) {
                         const double a = bitsToDouble(cpu.vLo[rn]);
                         const double b = bitsToDouble(cpu.vLo[rm]);
                         double r = 0.0;
@@ -6831,12 +6908,26 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                         else if (fop == 1U) r = a / b;
                         else if (fop == 2U) r = a + b;
                         else if (fop == 3U) r = a - b;
-                        else if (fop == 4U) r = (a > b) ? a : b;
-                        else if (fop == 5U) r = (a < b) ? a : b;
-                        else if (fop == 6U) r = std::fmax(a, b);
-                        else if (fop == 7U) r = std::fmin(a, b);
+                        else if (fop == 4U) r = fpMaxIeee(a, b);
+                        else if (fop == 5U) r = fpMinIeee(a, b);
+                        else if (fop == 6U) r = fpMaxNumIeee(a, b);
+                        else if (fop == 7U) r = fpMinNumIeee(a, b);
                         else r = -(a * b);
                         cpu.vLo[rd] = doubleToBits(r);
+                    } else { // ptype == 3 (FP16)
+                        const float a = fp16ToFloat(static_cast<uint16_t>(cpu.vLo[rn]));
+                        const float b = fp16ToFloat(static_cast<uint16_t>(cpu.vLo[rm]));
+                        float r = 0.0f;
+                        if (fop == 0U) r = a * b;
+                        else if (fop == 1U) r = a / b;
+                        else if (fop == 2U) r = a + b;
+                        else if (fop == 3U) r = a - b;
+                        else if (fop == 4U) r = fpMaxIeee(a, b);
+                        else if (fop == 5U) r = fpMinIeee(a, b);
+                        else if (fop == 6U) r = fpMaxNumIeee(a, b);
+                        else if (fop == 7U) r = fpMinNumIeee(a, b);
+                        else r = -(a * b);
+                        cpu.vLo[rd] = floatToFp16(r);
                     }
                     cpu.vHi[rd] = 0ULL;
                     cpu.pc = nextPc;
@@ -6846,10 +6937,10 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
         }
     }
 
-    // 12e. Scalar FP 3-src: FMADD / FMSUB / FNMADD / FNMSUB
+    // 12e. Scalar FP 3-src: FMADD / FMSUB / FNMADD / FNMSUB (fused multiply-add precision)
     if ((insn & 0xFF000000U) == 0x1F000000U) {
         const uint32_t ptype = (insn >> 22) & 0x3U;
-        if (ptype <= 1U) {
+        if (ptype != 2U) {
             const bool o1 = ((insn >> 21) & 1U) != 0U;
             const bool o0 = ((insn >> 15) & 1U) != 0U;
             const uint32_t rm = (insn >> 16) & 0x1FU;
@@ -6860,16 +6951,23 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                 const float a = bitsToFloat(static_cast<uint32_t>(cpu.vLo[rn]));
                 const float b = bitsToFloat(static_cast<uint32_t>(cpu.vLo[rm]));
                 const float c = bitsToFloat(static_cast<uint32_t>(cpu.vLo[ra]));
-                float res = o0 ? (c - a * b) : (c + a * b);
-                if (o1) res = -res;
-                cpu.vLo[rd] = floatToBits(res);
-            } else {
+                const float aEff = (o1 != o0) ? -a : a;
+                const float cEff = o1 ? -c : c;
+                cpu.vLo[rd] = floatToBits(std::fma(aEff, b, cEff));
+            } else if (ptype == 1U) {
                 const double a = bitsToDouble(cpu.vLo[rn]);
                 const double b = bitsToDouble(cpu.vLo[rm]);
                 const double c = bitsToDouble(cpu.vLo[ra]);
-                double res = o0 ? (c - a * b) : (c + a * b);
-                if (o1) res = -res;
-                cpu.vLo[rd] = doubleToBits(res);
+                const double aEff = (o1 != o0) ? -a : a;
+                const double cEff = o1 ? -c : c;
+                cpu.vLo[rd] = doubleToBits(std::fma(aEff, b, cEff));
+            } else { // ptype == 3 (FP16)
+                const float a = fp16ToFloat(static_cast<uint16_t>(cpu.vLo[rn]));
+                const float b = fp16ToFloat(static_cast<uint16_t>(cpu.vLo[rm]));
+                const float c = fp16ToFloat(static_cast<uint16_t>(cpu.vLo[ra]));
+                const float aEff = (o1 != o0) ? -a : a;
+                const float cEff = o1 ? -c : c;
+                cpu.vLo[rd] = floatToFp16(std::fma(aEff, b, cEff));
             }
             cpu.vHi[rd] = 0ULL;
             cpu.pc = nextPc;

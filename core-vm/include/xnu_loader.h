@@ -85,6 +85,10 @@ struct LoadedXnuImage {
     uint64_t wdtClockAfterHz = 0;
     uint64_t wdtRegPhys = 0;
     uint64_t wdtRegSize = 0;
+    bool hasPmgrNode = false;
+    uint32_t pmgrBridgeCount = 0;
+    uint32_t pmgrOptionalBridgeMaskBefore = 0;
+    uint32_t pmgrOptionalBridgeMaskAfter = 0;
     std::string armIoPatchedNodesList;
     std::string errorMessage;
 };

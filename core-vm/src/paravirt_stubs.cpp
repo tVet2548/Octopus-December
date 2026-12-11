@@ -127,10 +127,19 @@ bool ParavirtStubRegistry::handleMmioWrite(uint64_t paddr, uint64_t value, uint8
     if (paddr >= kD10ApPmgrBase && paddr < kD10ApPmgrBase + kD10ApPmgrSize) {
         intercepts_++;
         const uint64_t aligned = paddr & ~0x3ULL;
-        // Mirror requested power target nibble [3:0] immediately into actual state [7:4]
-        const uint32_t target = static_cast<uint32_t>(value & 0xFU);
+        const uint64_t off = aligned - kD10ApPmgrBase;
+        uint32_t nextVal = static_cast<uint32_t>(value);
+        // Mirror requested power target nibble [3:0] into actual state [7:4] for PMGR PS registers
+        // (0x80000..0x8FFFF relative to 0x20E020000, e.g. 0x20E0A0230), without corrupting
+        // low bits of PLL/clock registers (0x40000..0x7FFFF).
+        if (off >= 0x80000ULL && off < 0x90000ULL) {
+            const uint32_t target = nextVal & 0xFU;
+            nextVal = (nextVal & ~0xF0U) | (target << 4);
+        }
+        // Clear self-clearing PMGR busy/pending status bits (bit 30 = PS/PLL/clk pending, bit 25 = bypass/update).
+        nextVal &= ~((1U << 30) | (1U << 25));
         if (pmgrScratch_.size() < 4096U || pmgrScratch_.count(aligned) > 0) {
-            pmgrScratch_[aligned] = (static_cast<uint32_t>(value) & ~0xF0U) | (target << 4);
+            pmgrScratch_[aligned] = nextVal;
         }
         return true;
     }
@@ -148,8 +157,19 @@ bool ParavirtStubRegistry::handleMmioWrite(uint64_t paddr, uint64_t value, uint8
     if (paddr >= kD10ApSocMmioBase && paddr < kD10ApSocMmioEnd) {
         intercepts_++;
         const uint64_t aligned = paddr & ~0x3ULL;
+        uint64_t nextVal = (sizeBytes == 8) ? value : (value & 0xFFFFFFFFULL);
+        // Apple T8010 ACC DVFM / perf-state control registers (0x202000000..0x203FFFFFF):
+        // clear self-clearing busy bits polled by AppleT8010PMGR while preserving enable/config bits.
+        if (paddr >= 0x202000000ULL && paddr < 0x204000000ULL) {
+            const uint64_t accOff = aligned & 0xFFFFFFULL;
+            if (accOff == 0x00F20020ULL) {
+                nextVal &= ~((1ULL << 31) | (1ULL << 7) | (1ULL << 6) | (1ULL << 5));
+            } else if (accOff == 0x00410020ULL) {
+                nextVal &= ~(1ULL << 11);
+            }
+        }
         if (socMmioScratch_.size() < 4096U || socMmioScratch_.count(aligned) > 0) {
-            socMmioScratch_[aligned] = (sizeBytes == 8) ? value : (value & 0xFFFFFFFFULL);
+            socMmioScratch_[aligned] = nextVal;
         }
         return true;
     }

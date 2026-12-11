@@ -280,6 +280,11 @@ struct DeviceTreeSummary {
     uint64_t wdtClockAfterHz = 0;
     uint64_t wdtRegPhys = 0;
     uint64_t wdtRegSize = 0;
+    bool hasPmgrNode = false;
+    uint32_t pmgrBridgeCount = 0;
+    uint32_t pmgrOptionalBridgeMaskBefore = 0;
+    uint32_t pmgrOptionalBridgeMaskAfter = 0;
+    bool pmgrHasBridgeSettings = false;
     std::string armIoPatchedNodesList;
 };
 
@@ -508,6 +513,15 @@ bool isWdtDeviceNode(const std::string& nodeName, const std::string& compatList)
            compatList.find("wdt-t8010") != std::string::npos;
 }
 
+bool isPmgrDeviceNode(const std::string& nodeName, const std::string& compatList) {
+    if (nodeName == "pmgr" || nodeName.rfind("pmgr@", 0) == 0) {
+        return true;
+    }
+    return compatList.find("pmgr,") != std::string::npos ||
+           compatList.find("pmgr-t8010") != std::string::npos ||
+           compatList.find("pmgr-s5l") != std::string::npos;
+}
+
 void resolveArmIoRegRegion(const DtNode& armIoNode, const DtNode& devNode,
                            uint64_t& outPhysBase, uint64_t& outSize) {
     outPhysBase = 0ULL;
@@ -645,6 +659,47 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
         }
         if (nodePatched) {
             patchedNames.push_back(nodeName);
+        }
+    }
+
+    if (isPmgrDeviceNode(nodeName, compatList)) {
+        out.hasPmgrNode = true;
+        uint32_t bridgeCount = 0U;
+        if (const DtProperty* pBridges = findDtProp(node, "#bridges")) {
+            bridgeCount = static_cast<uint32_t>(readDtUint(*pBridges));
+        }
+        out.pmgrBridgeCount = bridgeCount;
+        const DtProperty* pOptMask = findDtProp(node, "optional-bridge-mask");
+        const uint32_t maskBefore = pOptMask ? static_cast<uint32_t>(readDtUint(*pOptMask)) : 0U;
+        out.pmgrOptionalBridgeMaskBefore = maskBefore;
+        const bool hasSingleBridgeSettings = (findDtProp(node, "bridge-settings") != nullptr);
+        out.pmgrHasBridgeSettings = hasSingleBridgeSettings;
+
+        // ApplePMGR::initDriver() (ApplePMGR.cpp:824) loops i = 0..#bridges-1 when
+        // "bridge-settings" is absent: for each missing "bridge-settings-%d", it
+        // REQUIRES (_optionalBridges & (1 << i)) != 0 from "optional-bridge-mask".
+        if (prepareForBoot && !hasSingleBridgeSettings && bridgeCount > 0U && bridgeCount <= 32U) {
+            uint32_t missingMask = 0U;
+            for (uint32_t bi = 0U; bi < bridgeCount; ++bi) {
+                const std::string key = "bridge-settings-" + std::to_string(bi);
+                if (findDtProp(node, key.c_str()) == nullptr) {
+                    missingMask |= (1U << bi);
+                }
+            }
+            if (missingMask != 0U) {
+                const uint32_t targetMask = maskBefore | missingMask;
+                if (!pOptMask || pOptMask->value.size() < 4U ||
+                    (maskBefore & missingMask) != missingMask) {
+                    setDtPropValue(node, "optional-bridge-mask", encodeDtUintSized(targetMask, 4U));
+                    modified = true;
+                    patchedNames.push_back(nodeName + ":optional-bridge-mask");
+                }
+            }
+        }
+        if (const DtProperty* pOptAfter = findDtProp(node, "optional-bridge-mask")) {
+            out.pmgrOptionalBridgeMaskAfter = static_cast<uint32_t>(readDtUint(*pOptAfter));
+        } else {
+            out.pmgrOptionalBridgeMaskAfter = maskBefore;
         }
     }
 
@@ -2092,6 +2147,10 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     result.wdtClockAfterHz = dtSum.wdtClockAfterHz;
                     result.wdtRegPhys = dtSum.wdtRegPhys;
                     result.wdtRegSize = dtSum.wdtRegSize;
+                    result.hasPmgrNode = dtSum.hasPmgrNode;
+                    result.pmgrBridgeCount = dtSum.pmgrBridgeCount;
+                    result.pmgrOptionalBridgeMaskBefore = dtSum.pmgrOptionalBridgeMaskBefore;
+                    result.pmgrOptionalBridgeMaskAfter = dtSum.pmgrOptionalBridgeMaskAfter;
                     result.armIoPatchedNodesList = dtSum.armIoPatchedNodesList;
                 } else if (!dtSum.valid) {
                     DualLogger::instance().log(
@@ -2310,6 +2369,7 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     if (!pName || readDtCString(pName->value) != "arm-io") continue;
                     foundArmIo = true;
                     const DtNode* wdtPtr = nullptr;
+                    const DtNode* pmgrPtr = nullptr;
                     uint32_t armIoTotal = 0U;
                     uint32_t armIoStillZero = 0U;
                     auto scanArmIoRam = [&](auto& self, const DtNode& n) -> void {
@@ -2319,6 +2379,9 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                         const std::string cStr = readDtCompatList(findDtProp(n, "compatible"));
                         if (wdtPtr == nullptr && isWdtDeviceNode(nStr, cStr)) {
                             wdtPtr = &n;
+                        }
+                        if (pmgrPtr == nullptr && isPmgrDeviceNode(nStr, cStr)) {
+                            pmgrPtr = &n;
                         }
                         if (const DtProperty* pClk = findDtProp(n, "clock-frequency")) {
                             if (pClk->value.size() <= 8U && readDtUint(*pClk) == 0ULL) {
@@ -2376,6 +2439,19 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                         oss << ",comp=\"" << readDtCompatList(findDtProp(*wdtPtr, "compatible")) << "\")";
                     } else {
                         oss << ",wdt=MISSING";
+                    }
+                    if (pmgrPtr != nullptr) {
+                        const DtProperty* rbBridges = findDtProp(*pmgrPtr, "#bridges");
+                        const DtProperty* rbOptMask = findDtProp(*pmgrPtr, "optional-bridge-mask");
+                        const DtProperty* rbSingleBs = findDtProp(*pmgrPtr, "bridge-settings");
+                        const uint32_t rbBridgeCnt = rbBridges ? static_cast<uint32_t>(readDtUint(*rbBridges)) : 0U;
+                        const uint32_t rbMaskAfter = rbOptMask ? static_cast<uint32_t>(readDtUint(*rbOptMask)) : 0U;
+                        oss << ",pmgr=OK(bridges=" << rbBridgeCnt
+                            << ",optMask=0x" << std::hex << result.pmgrOptionalBridgeMaskBefore
+                            << "->0x" << rbMaskAfter << std::dec
+                            << ",bridgeSettings=" << (rbSingleBs ? "single" : "per-bridge") << ")";
+                    } else {
+                        oss << ",pmgr=MISSING";
                     }
                     oss << ")";
                     break;

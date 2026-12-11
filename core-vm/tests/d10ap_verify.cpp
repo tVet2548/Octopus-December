@@ -2627,7 +2627,247 @@ int main() {
         std::cout << "Part L ARMv8 Exclusive Monitor (LDAXR/STXR FIQ preemption, LDXR/STLXR SVC preemption, store-invalidation, CLREX, granule mismatch, LDXP/STXP) OK\n";
     }
 
+    // Part M: ApplePMGR /arm-io/pmgr `optional-bridge-mask` patching + PMGR/ACC MMIO busy-bit clearing
+    {
+        auto makeU64PairM = [](uint64_t a, uint64_t b) {
+            std::vector<uint8_t> out = makeU64(a);
+            const auto tail = makeU64(b);
+            out.insert(out.end(), tail.begin(), tail.end());
+            return out;
+        };
+        auto makeRangesM = [](uint64_t child, uint64_t parent, uint64_t len) {
+            std::vector<uint8_t> out = makeU64(child);
+            const auto p = makeU64(parent);
+            const auto l = makeU64(len);
+            out.insert(out.end(), p.begin(), p.end());
+            out.insert(out.end(), l.begin(), l.end());
+            return out;
+        };
+
+        // Scenario M1: `#bridges = 4`, only `bridge-settings-0` present, `optional-bridge-mask` missing
+        // -> must insert `optional-bridge-mask = 0xE` while preserving `bridge-settings-0`.
+        DtNode rootM1;
+        rootM1.props = {
+            {"name", makeBytes("device-tree")},
+            {"model", makeBytes("iPhone9,1")},
+            {"compatible", makeBytes("iPhone9,1\0D10AP\0AppleARM")},
+        };
+        DtNode cpu0M1;
+        cpu0M1.props = {
+            {"name", makeBytes("cpu0")},
+            {"device_type", makeBytes("cpu")},
+            {"reg", makeU32(0)},
+            {"cpu-id", makeU32(0)},
+            {"state", makeBytes("running")},
+            {"timebase-frequency", makeU32(24000000U)},
+            {"clock-frequency", makeU32(2340000000U)},
+        };
+        DtNode cpusM1;
+        cpusM1.props = {{"name", makeBytes("cpus")}};
+        cpusM1.children = {cpu0M1};
+
+        DtNode pmgrM1;
+        pmgrM1.props = {
+            {"name", makeBytes("pmgr")},
+            {"compatible", makeBytes("pmgr,t8010\0pmgr,s5l8960x")},
+            {"#bridges", makeU32(4U)},
+            {"bridge-settings-0", makeU64PairM(0x11223344ULL, 0x55667788ULL)},
+        };
+        DtNode armIoM1;
+        armIoM1.props = {
+            {"name", makeBytes("arm-io")},
+            {"ranges", makeRangesM(0ULL, 0x200000000ULL, 0x20000000ULL)},
+        };
+        armIoM1.children = {pmgrM1};
+        rootM1.children = {cpusM1, armIoM1};
+
+        std::vector<uint8_t> dtBlobM1;
+        serializeDt(rootM1, dtBlobM1);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobM1.data()), static_cast<std::streamsize>(dtBlobM1.size()));
+        }
+
+        const LoadedXnuImage imgM1 = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgM1.ok);
+        assert(imgM1.hasPmgrNode);
+        assert(imgM1.pmgrBridgeCount == 4U);
+        assert(imgM1.pmgrOptionalBridgeMaskBefore == 0U);
+        assert(imgM1.pmgrOptionalBridgeMaskAfter == 0xEU);
+
+        DtNode ramDtM1;
+        size_t posM1 = 0U;
+        assert(parseDt(ram.data() + (imgM1.deviceTreePhys - kGuestDramBase), imgM1.deviceTreeBytes, posM1, ramDtM1));
+        const DtNode* ramArmIoM1 = nullptr;
+        for (const auto& c : ramDtM1.children) {
+            const auto* nm = findProp(c, "name");
+            if (nm && std::string(reinterpret_cast<const char*>(nm->val.data())) == "arm-io") {
+                ramArmIoM1 = &c;
+                break;
+            }
+        }
+        assert(ramArmIoM1 && ramArmIoM1->children.size() == 1U);
+        const DtNode& ramPmgrM1 = ramArmIoM1->children[0];
+        const auto* rbOptMaskM1 = findProp(ramPmgrM1, "optional-bridge-mask");
+        assert(rbOptMaskM1 && rbOptMaskM1->val.size() == 4U && readLe32(rbOptMaskM1->val.data()) == 0xEU);
+        const auto* rbBs0M1 = findProp(ramPmgrM1, "bridge-settings-0");
+        assert(rbBs0M1 && rbBs0M1->val.size() == 16U && readLe64(rbBs0M1->val.data()) == 0x11223344ULL);
+
+        {
+            std::ifstream logIn(tempRoot / "logs" / "uart_kernel.log");
+            std::string allLogs((std::istreambuf_iterator<char>(logIn)), std::istreambuf_iterator<char>());
+            assert(allLogs.find("pmgr=OK(bridges=4,optMask=0x0->0xe,bridgeSettings=per-bridge)") != std::string::npos);
+        }
+
+        // Scenario M2: existing `optional-bridge-mask = 0x1` must be preserved and OR'd with `0xE` -> `0xF`
+        DtNode rootM2 = rootM1;
+        rootM2.children[1].children[0].props.push_back({"optional-bridge-mask", makeU32(0x1U)});
+        std::vector<uint8_t> dtBlobM2;
+        serializeDt(rootM2, dtBlobM2);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobM2.data()), static_cast<std::streamsize>(dtBlobM2.size()));
+        }
+        const LoadedXnuImage imgM2 = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgM2.ok);
+        assert(imgM2.pmgrOptionalBridgeMaskBefore == 0x1U);
+        assert(imgM2.pmgrOptionalBridgeMaskAfter == 0xFU);
+
+        // Scenario M3: single `bridge-settings` present -> `optional-bridge-mask` left untouched
+        DtNode rootM3 = rootM1;
+        rootM3.children[1].children[0].props.pop_back(); // remove bridge-settings-0
+        rootM3.children[1].children[0].props.push_back({"bridge-settings", makeU64PairM(1ULL, 2ULL)});
+        std::vector<uint8_t> dtBlobM3;
+        serializeDt(rootM3, dtBlobM3);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobM3.data()), static_cast<std::streamsize>(dtBlobM3.size()));
+        }
+        const LoadedXnuImage imgM3 = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgM3.ok);
+        assert(imgM3.pmgrOptionalBridgeMaskAfter == 0U);
+
+        // Scenario M4: Execute ARM64 mini-Mach-O verifying PMGR PS/PLL & ACC DVFM MMIO behavior
+        auto emitMov64 = [](std::vector<uint32_t>& out, uint32_t rd, uint64_t val) {
+            out.push_back(0xD2800000U | ((val & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2A00000U | (((val >> 16) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2C00000U | (((val >> 32) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2E00000U | (((val >> 48) & 0xFFFFU) << 5) | rd);
+        };
+        auto emitB = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x14000000U | (static_cast<uint32_t>(disp) & 0x03FFFFFFU);
+        };
+        auto emitBne = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x54000000U | ((static_cast<uint32_t>(disp) & 0x7FFFFU) << 5) | 1U;
+        };
+
+        std::vector<uint32_t> code;
+        std::vector<size_t> failSites;
+        auto pushFailBne = [&]() {
+            failSites.push_back(code.size());
+            code.push_back(0U);
+        };
+
+        // 1. PMGR PS reg 0x20E0A0230 (off 0x80230): write 0x40000000 -> read 0x00000000 (bit 30 cleared, [7:4]=0)
+        emitMov64(code, 0U, 0x20E0A0230ULL);
+        emitMov64(code, 1U, 0x40000000ULL);
+        code.push_back(0xB9000001U); // STR W1, [X0]
+        code.push_back(0xB9400008U); // LDR W8, [X0]
+        code.push_back(0x6B1F011FU); // CMP W8, WZR
+        pushFailBne();
+
+        // 2. PMGR PS reg 0x20E0A0230: write 0x4000000F -> read 0x000000FF (bit 30 cleared, [7:4]=0xF)
+        emitMov64(code, 1U, 0x4000000FULL);
+        emitMov64(code, 9U, 0x000000FFULL);
+        code.push_back(0xB9000001U); // STR W1, [X0]
+        code.push_back(0xB9400008U); // LDR W8, [X0]
+        code.push_back(0x6B09011FU); // CMP W8, W9
+        pushFailBne();
+
+        // 3. PMGR PLL reg 0x20E06014C (off 0x4014C): write 0x82000001 -> read 0x80000001 (bit 25 cleared, [7:4] preserved = 0)
+        emitMov64(code, 0U, 0x20E06014CULL);
+        emitMov64(code, 1U, 0x82000001ULL);
+        emitMov64(code, 9U, 0x80000001ULL);
+        code.push_back(0xB9000001U); // STR W1, [X0]
+        code.push_back(0xB9400008U); // LDR W8, [X0]
+        code.push_back(0x6B09011FU); // CMP W8, W9
+        pushFailBne();
+
+        // 4. ACC DVFM reg 0x202F20020: write 0x814000E0 -> read 0x01400000 (bits 31,7,6,5 cleared; bits 24,22 preserved)
+        emitMov64(code, 0U, 0x202F20020ULL);
+        emitMov64(code, 1U, 0x814000E0ULL);
+        emitMov64(code, 9U, 0x01400000ULL);
+        code.push_back(0xB9000001U); // STR W1, [X0]
+        code.push_back(0xB9400008U); // LDR W8, [X0]
+        code.push_back(0x6B09011FU); // CMP W8, W9
+        pushFailBne();
+
+        // 5. ACC reg 0x203410020: write 0x00000801 -> read 0x00000001 (bit 11 cleared)
+        emitMov64(code, 0U, 0x203410020ULL);
+        emitMov64(code, 1U, 0x00000801ULL);
+        emitMov64(code, 9U, 0x00000001ULL);
+        code.push_back(0xB9000001U); // STR W1, [X0]
+        code.push_back(0xB9400008U); // LDR W8, [X0]
+        code.push_back(0x6B09011FU); // CMP W8, W9
+        pushFailBne();
+
+        // Print "PM\n"
+        emitMov64(code, 19U, 0x20A0C0020ULL);
+        code.push_back(0xD2800A0AU); // 'P'
+        code.push_back(0xB900026AU);
+        code.push_back(0xD28009AAU); // 'M'
+        code.push_back(0xB900026AU);
+        code.push_back(0xD280014AU); // '\n'
+        code.push_back(0xB900026AU);
+        const size_t okWaitIdx = code.size();
+        code.push_back(0xD503207FU); // WFI
+        code.push_back(emitB(code.size(), okWaitIdx));
+
+        const size_t failIdx = code.size();
+        for (size_t s : failSites) code[s] = emitBne(s, failIdx);
+        emitMov64(code, 19U, 0x20A0C0020ULL);
+        code.push_back(0xD28008CAU); // 'F'
+        code.push_back(0xB900026AU);
+        code.push_back(0xD280014AU); // '\n'
+        code.push_back(0xB900026AU);
+        const size_t failWaitIdx = code.size();
+        code.push_back(0xD503207FU);
+        code.push_back(emitB(code.size(), failWaitIdx));
+
+        const auto pmgrMachO = buildMiniArm64MachO(code);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(pmgrMachO.data()), static_cast<std::streamsize>(pmgrMachO.size()));
+        }
+        assert(vm.start(cfg));
+        bool sawPm = false;
+        for (int i = 0; i < 60; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] PM")) {
+                    sawPm = true;
+                    break;
+                }
+                if (endsWith(l, "] F")) {
+                    std::cerr << "ARM64 Part M PMGR/ACC MMIO regression hit FAIL branch: " << l << "\n";
+                    return 1;
+                }
+            }
+            if (sawPm) break;
+        }
+        assert(sawPm);
+        vm.stop();
+        std::cout << "Part M ApplePMGR (/arm-io/pmgr optional-bridge-mask + PMGR PS/PLL + T8010 ACC DVFM MMIO) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK\n";
     return 0;
 }

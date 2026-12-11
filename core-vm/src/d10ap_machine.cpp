@@ -633,6 +633,9 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
 
     const uint32_t threads = std::clamp(cfg.vcpuCount, 1U, 4U);
     activeVcpuCount_.store(threads);
+    unhaltedVcpuCount_.store(0U, std::memory_order_release);
+    globalExclPaGranule_.store(~0ULL, std::memory_order_release);
+    globalExclOwnerCpu_.store(0U, std::memory_order_release);
     running_.store(true);
     vcpuWorkers_.reserve(threads);
     for (uint32_t i = 0; i < threads; ++i) {
@@ -1053,6 +1056,9 @@ SnapshotResult D10ApMachine::loadSnapshot(const std::string& snapshotPath, const
 
     const uint32_t threads = std::clamp(cfg.vcpuCount, 1U, 4U);
     activeVcpuCount_.store(threads);
+    unhaltedVcpuCount_.store(0U, std::memory_order_release);
+    globalExclPaGranule_.store(~0ULL, std::memory_order_release);
+    globalExclOwnerCpu_.store(0U, std::memory_order_release);
     running_.store(true);
     vcpuWorkers_.reserve(threads);
     for (uint32_t i = 0; i < threads; ++i) {
@@ -1343,6 +1349,57 @@ void D10ApMachine::invalidateTlb(Arm64VcpuState& cpu) {
     }
 }
 
+void D10ApMachine::clearExclusiveMonitor(Arm64VcpuState& cpu) {
+    cpu.exclusiveValid = false;
+    cpu.exclusiveAddr = 0ULL;
+    cpu.exclusivePaGranule = ~0ULL;
+    if (__builtin_expect(unhaltedVcpuCount_.load(std::memory_order_acquire) > 1U, 0)) {
+        if (globalExclPaGranule_.load(std::memory_order_acquire) != ~0ULL) {
+            std::lock_guard<std::mutex> lock(exclMonitorMutex_);
+            if (globalExclOwnerCpu_.load(std::memory_order_relaxed) == cpu.cpuId) {
+                globalExclPaGranule_.store(~0ULL, std::memory_order_release);
+            }
+        }
+    }
+}
+
+void D10ApMachine::invalidateExclusiveOnWrite(uint64_t paddr, size_t sizeBytes, Arm64VcpuState* cpu) {
+    if (sizeBytes == 0U) return;
+    const uint64_t g0 = paddr & ~0x3FULL;
+    const uint64_t g1 = (paddr + sizeBytes - 1ULL) & ~0x3FULL;
+    if (cpu != nullptr && __builtin_expect(cpu->exclusiveValid, 0)) {
+        if (sizeBytes <= 64U) {
+            if (cpu->exclusivePaGranule == g0 || cpu->exclusivePaGranule == g1) {
+                cpu->exclusiveValid = false;
+                cpu->exclusiveAddr = 0ULL;
+                cpu->exclusivePaGranule = ~0ULL;
+            }
+        } else if (cpu->exclusivePaGranule >= g0 && cpu->exclusivePaGranule <= g1) {
+            cpu->exclusiveValid = false;
+            cpu->exclusiveAddr = 0ULL;
+            cpu->exclusivePaGranule = ~0ULL;
+        }
+    }
+    if (__builtin_expect(unhaltedVcpuCount_.load(std::memory_order_acquire) > 1U, 0)) {
+        const uint64_t g = globalExclPaGranule_.load(std::memory_order_acquire);
+        if (g != ~0ULL) {
+            const bool hits = (sizeBytes <= 64U) ? (g == g0 || g == g1) : (g >= g0 && g <= g1);
+            if (hits) {
+                std::lock_guard<std::mutex> lock(exclMonitorMutex_);
+                const uint64_t lockedG = globalExclPaGranule_.load(std::memory_order_relaxed);
+                if (lockedG != ~0ULL) {
+                    const bool lockedHits = (sizeBytes <= 64U)
+                        ? (lockedG == g0 || lockedG == g1)
+                        : (lockedG >= g0 && lockedG <= g1);
+                    if (lockedHits) {
+                        globalExclPaGranule_.store(~0ULL, std::memory_order_release);
+                    }
+                }
+            }
+        }
+    }
+}
+
 bool D10ApMachine::translateWithTlb(uint64_t addr, Arm64VcpuState& cpu,
                                     uint64_t& outPa, uint8_t*& outHostPtr, uint32_t& outFsc) const {
     outFsc = 0U;
@@ -1533,6 +1590,7 @@ void D10ApMachine::writeNvmeMmio(uint64_t offset, uint64_t value) {
         }
         if (ok) {
             markRamDirty(ramOff, byteLen);
+            invalidateExclusiveOnWrite(dmaPhys, byteLen, nullptr);
         }
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
@@ -1597,6 +1655,7 @@ void D10ApMachine::writeSlirpNicMmio(uint64_t offset, uint64_t value) {
                     const uint64_t ramOff = slirpNicRegs_.rxDmaPhys - kGuestDramBase;
                     std::memcpy(guestRam_ + ramOff, rx.data(), rx.size());
                     markRamDirty(ramOff, rx.size());
+                    invalidateExclusiveOnWrite(slirpNicRegs_.rxDmaPhys, rx.size(), nullptr);
                     slirpNicRegs_.stagedRxFrame.clear();
                 }
                 break;
@@ -1778,6 +1837,7 @@ void D10ApMachine::writePhysicalAtPa(uint64_t paddr, uint64_t value, uint8_t siz
     if (paddr >= kGuestDramBase && paddr + sizeBytes <= kGuestDramBase + guestRamSize_) {
         const uint64_t off = paddr - kGuestDramBase;
         std::memcpy(guestRam_ + off, &value, sizeBytes);
+        invalidateExclusiveOnWrite(paddr, sizeBytes, cpu);
         if (!dirtyBlocks_.empty()) {
             const size_t firstBlk = static_cast<size_t>(off >> 16);
             const size_t lastBlk = static_cast<size_t>((off + sizeBytes - 1ULL) >> 16);
@@ -1997,6 +2057,7 @@ bool D10ApMachine::writePhysicalChecked(uint64_t addr, uint64_t value, uint8_t s
     if (__builtin_expect(hostPtr != nullptr, 1)) {
         std::memcpy(hostPtr, &value, sizeBytes);
         const uint64_t off = static_cast<uint64_t>(hostPtr - guestRam_);
+        invalidateExclusiveOnWrite(kGuestDramBase + off, sizeBytes, &cpu);
         if (!dirtyBlocks_.empty()) {
             const size_t blk = static_cast<size_t>(off >> 16);
             if (blk < dirtyBlocks_.size() && dirtyBlocks_[blk] == 0U) {
@@ -2242,11 +2303,24 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
         return uniq;
     };
 
+    bool countedRunning = !cpu.halted;
+    if (countedRunning) {
+        unhaltedVcpuCount_.fetch_add(1U, std::memory_order_acq_rel);
+    }
+
     uint64_t localExecuted = 0;
     while (running_.load(std::memory_order_relaxed)) {
         if (__builtin_expect(cpu.halted, 0)) {
+            if (countedRunning) {
+                unhaltedVcpuCount_.fetch_sub(1U, std::memory_order_acq_rel);
+                countedRunning = false;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
+        }
+        if (__builtin_expect(!countedRunning, 0)) {
+            unhaltedVcpuCount_.fetch_add(1U, std::memory_order_acq_rel);
+            countedRunning = true;
         }
         if (__builtin_expect(cpu.wfiWaiting, 0)) {
             if (cpuIdx == 0) cpu0WfiSleeping_.store(true, std::memory_order_relaxed);
@@ -2396,6 +2470,10 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
             }
         }
     }
+    if (countedRunning) {
+        unhaltedVcpuCount_.fetch_sub(1U, std::memory_order_acq_rel);
+        countedRunning = false;
+    }
     if (cpuIdx == 0) {
         recentUniquePcCount_.store(computeUniqueTracePcs(cpu), std::memory_order_relaxed);
         {
@@ -2441,7 +2519,7 @@ void D10ApMachine::raiseSynchronousException(Arm64VcpuState& cpu, uint32_t ec, u
     cpu.esrEl1 = (static_cast<uint64_t>(ec & 0x3FU) << 26) | (1ULL << 25) | (iss & 0x01FFFFFFULL);
     cpu.farEl1 = farAddr;
     cpu.daif = 0x3C0U;
-    cpu.exclusiveValid = false;
+    clearExclusiveMonitor(cpu);
     const uint64_t vecOff = (cpu.spSel != 0U) ? 0x200ULL : 0x000ULL;
     cpu.spSel = 1U;
     cpu.pc = cpu.vbarEl1 + vecOff;
@@ -2453,7 +2531,7 @@ void D10ApMachine::raiseAsynchronousException(Arm64VcpuState& cpu, bool isFiq) {
                   static_cast<uint64_t>(cpu.daif) |
                   (cpu.spSel & 1U) | 0x4ULL; // EL1t=0x4, EL1h=0x5
     cpu.daif = 0x3C0U;
-    cpu.exclusiveValid = false;
+    clearExclusiveMonitor(cpu);
     const uint64_t spOff = (cpu.spSel != 0U) ? 0x200ULL : 0x000ULL;
     const uint64_t vecOff = spOff + (isFiq ? 0x100ULL : 0x080ULL);
     cpu.spSel = 1U;
@@ -2490,6 +2568,19 @@ __attribute__((always_inline)) inline bool D10ApMachine::fastWriteRamChecked(
             uint8_t* dst = te.hostPtr + (addr & 0xFFFULL);
             std::memcpy(dst, &value, sizeBytes);
             const uint64_t off = static_cast<uint64_t>(dst - guestRam_);
+            if (__builtin_expect(cpu.exclusiveValid, 0)) {
+                const uint64_t pa0 = kGuestDramBase + off;
+                const uint64_t g0 = pa0 & ~0x3FULL;
+                const uint64_t g1 = (pa0 + sizeBytes - 1ULL) & ~0x3FULL;
+                if (g0 == cpu.exclusivePaGranule || g1 == cpu.exclusivePaGranule) {
+                    cpu.exclusiveValid = false;
+                    cpu.exclusiveAddr = 0ULL;
+                    cpu.exclusivePaGranule = ~0ULL;
+                }
+            }
+            if (__builtin_expect(unhaltedVcpuCount_.load(std::memory_order_acquire) > 1U, 0)) {
+                invalidateExclusiveOnWrite(kGuestDramBase + off, sizeBytes, &cpu);
+            }
             if (__builtin_expect(!dirtyBlocks_.empty(), 1)) {
                 const size_t blk = static_cast<size_t>(off >> 16);
                 if (blk < dirtyBlocks_.size() && dirtyBlocks_[blk] == 0U) {
@@ -2951,7 +3042,7 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
         cpu.nzcv = static_cast<uint32_t>(cpu.spsrEl1 & 0xF0000000ULL);
         cpu.daif = static_cast<uint32_t>(cpu.spsrEl1 & 0x000003C0ULL);
         cpu.spSel = static_cast<uint32_t>(cpu.spsrEl1 & 1ULL);
-        cpu.exclusiveValid = false;
+        clearExclusiveMonitor(cpu);
         cpu.inEarlyTrapDispatch = false;
         cpu.pc = cpu.elrEl1 != 0ULL ? cpu.elrEl1 : nextPc;
         return true;
@@ -2965,7 +3056,7 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
             return true;
         }
         if ((insn & 0xFFFFF0FFU) == 0xD503305FU) {
-            cpu.exclusiveValid = false; // CLREX
+            clearExclusiveMonitor(cpu); // CLREX
         } else if (insn == 0xD503201FU && outDecode != nullptr) {
             outDecode->kind = FastOpKind::Nop;
         }
@@ -4192,18 +4283,63 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                 if (!readPhysicalChecked(addr, sizeBytes, cpu, val, false, faultRaised, outFatalStop)) {
                     return faultRaised;
                 }
-                writeReg(rt, val);
                 if (isExcl) {
+                    uint64_t pa = 0ULL;
+                    uint8_t* hostPtr = nullptr;
+                    uint32_t fsc = 0U;
+                    if (!translateWithTlb(addr, cpu, pa, hostPtr, fsc)) {
+                        reportTranslationFault(cpu, addr, false, false, fsc, faultRaised, outFatalStop);
+                        return faultRaised;
+                    }
+                    const uint64_t granule = pa & ~0x3FULL;
                     cpu.exclusiveValid = true;
                     cpu.exclusiveAddr = addr;
+                    cpu.exclusivePaGranule = granule;
+                    if (__builtin_expect(unhaltedVcpuCount_.load(std::memory_order_acquire) > 1U, 0)) {
+                        std::lock_guard<std::mutex> lock(exclMonitorMutex_);
+                        globalExclPaGranule_.store(granule, std::memory_order_release);
+                        globalExclOwnerCpu_.store(cpu.cpuId, std::memory_order_release);
+                    }
                 }
+                writeReg(rt, val);
+            } else if (isExcl) {
+                uint64_t pa = 0ULL;
+                uint8_t* hostPtr = nullptr;
+                uint32_t fsc = 0U;
+                if (!translateWithTlb(addr, cpu, pa, hostPtr, fsc)) {
+                    reportTranslationFault(cpu, addr, true, false, fsc, faultRaised, outFatalStop);
+                    return faultRaised;
+                }
+                const uint64_t storeVal = readReg(rt);
+                const uint64_t storeGranule = pa & ~0x3FULL;
+                const bool multiVcpu = (__builtin_expect(unhaltedVcpuCount_.load(std::memory_order_acquire) > 1U, 0));
+                std::unique_lock<std::mutex> exclLock(exclMonitorMutex_, std::defer_lock);
+                if (multiVcpu) {
+                    exclLock.lock();
+                }
+                bool exclOk = cpu.exclusiveValid && (cpu.exclusivePaGranule == storeGranule);
+                if (exclOk && multiVcpu) {
+                    exclOk = (globalExclPaGranule_.load(std::memory_order_relaxed) == storeGranule) &&
+                             (globalExclOwnerCpu_.load(std::memory_order_relaxed) == cpu.cpuId);
+                }
+                cpu.exclusiveValid = false;
+                cpu.exclusiveAddr = 0ULL;
+                cpu.exclusivePaGranule = ~0ULL;
+                if (multiVcpu && globalExclOwnerCpu_.load(std::memory_order_relaxed) == cpu.cpuId) {
+                    globalExclPaGranule_.store(~0ULL, std::memory_order_release);
+                }
+                if (!exclOk) {
+                    writeReg(rs, 1ULL); // 1 = exclusive store failed (reservation lost)
+                    cpu.pc = nextPc;
+                    return true;
+                }
+                if (!writePhysicalChecked(addr, storeVal, sizeBytes, cpu, faultRaised, outFatalStop)) {
+                    return faultRaised;
+                }
+                writeReg(rs, 0ULL); // 0 = exclusive store succeeded
             } else {
                 if (!writePhysicalChecked(addr, readReg(rt), sizeBytes, cpu, faultRaised, outFatalStop)) {
                     return faultRaised;
-                }
-                if (isExcl) {
-                    cpu.exclusiveValid = false;
-                    writeReg(rs, 0ULL); // 0 = exclusive store succeeded
                 }
             }
             cpu.pc = nextPc;
@@ -4215,16 +4351,69 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                     !readPhysicalChecked(addr + sizeBytes, sizeBytes, cpu, v2, false, faultRaised, outFatalStop)) {
                     return faultRaised;
                 }
-                writeReg(rt, v1);
-                writeReg(rt2, v2);
-                cpu.exclusiveValid = true;
-                cpu.exclusiveAddr = addr;
-            } else {
-                if (!writePhysicalChecked(addr, readReg(rt), sizeBytes, cpu, faultRaised, outFatalStop) ||
-                    !writePhysicalChecked(addr + sizeBytes, readReg(rt2), sizeBytes, cpu, faultRaised, outFatalStop)) {
+                uint64_t pa = 0ULL;
+                uint8_t* hostPtr = nullptr;
+                uint32_t fsc = 0U;
+                if (!translateWithTlb(addr, cpu, pa, hostPtr, fsc)) {
+                    reportTranslationFault(cpu, addr, false, false, fsc, faultRaised, outFatalStop);
                     return faultRaised;
                 }
+                const uint64_t granule = pa & ~0x3FULL;
+                cpu.exclusiveValid = true;
+                cpu.exclusiveAddr = addr;
+                cpu.exclusivePaGranule = granule;
+                if (__builtin_expect(unhaltedVcpuCount_.load(std::memory_order_acquire) > 1U, 0)) {
+                    std::lock_guard<std::mutex> lock(exclMonitorMutex_);
+                    globalExclPaGranule_.store(granule, std::memory_order_release);
+                    globalExclOwnerCpu_.store(cpu.cpuId, std::memory_order_release);
+                }
+                writeReg(rt, v1);
+                writeReg(rt2, v2);
+            } else {
+                uint64_t pa = 0ULL;
+                uint8_t* hostPtr = nullptr;
+                uint32_t fsc = 0U;
+                if (!translateWithTlb(addr, cpu, pa, hostPtr, fsc)) {
+                    reportTranslationFault(cpu, addr, true, false, fsc, faultRaised, outFatalStop);
+                    return faultRaised;
+                }
+                if (((addr & 0xFFFULL) + sizeBytes * 2U) > 0x1000ULL) {
+                    uint64_t pa2 = 0ULL;
+                    uint8_t* hostPtr2 = nullptr;
+                    uint32_t fsc2 = 0U;
+                    if (!translateWithTlb(addr + sizeBytes, cpu, pa2, hostPtr2, fsc2)) {
+                        reportTranslationFault(cpu, addr + sizeBytes, true, false, fsc2, faultRaised, outFatalStop);
+                        return faultRaised;
+                    }
+                }
+                const uint64_t v1 = readReg(rt);
+                const uint64_t v2 = readReg(rt2);
+                const uint64_t storeGranule = pa & ~0x3FULL;
+                const bool multiVcpu = (__builtin_expect(unhaltedVcpuCount_.load(std::memory_order_acquire) > 1U, 0));
+                std::unique_lock<std::mutex> exclLock(exclMonitorMutex_, std::defer_lock);
+                if (multiVcpu) {
+                    exclLock.lock();
+                }
+                bool exclOk = cpu.exclusiveValid && (cpu.exclusivePaGranule == storeGranule);
+                if (exclOk && multiVcpu) {
+                    exclOk = (globalExclPaGranule_.load(std::memory_order_relaxed) == storeGranule) &&
+                             (globalExclOwnerCpu_.load(std::memory_order_relaxed) == cpu.cpuId);
+                }
                 cpu.exclusiveValid = false;
+                cpu.exclusiveAddr = 0ULL;
+                cpu.exclusivePaGranule = ~0ULL;
+                if (multiVcpu && globalExclOwnerCpu_.load(std::memory_order_relaxed) == cpu.cpuId) {
+                    globalExclPaGranule_.store(~0ULL, std::memory_order_release);
+                }
+                if (!exclOk) {
+                    writeReg(rs, 1ULL);
+                    cpu.pc = nextPc;
+                    return true;
+                }
+                if (!writePhysicalChecked(addr, v1, sizeBytes, cpu, faultRaised, outFatalStop) ||
+                    !writePhysicalChecked(addr + sizeBytes, v2, sizeBytes, cpu, faultRaised, outFatalStop)) {
+                    return faultRaised;
+                }
                 writeReg(rs, 0ULL);
             }
             cpu.pc = nextPc;

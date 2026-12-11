@@ -2341,7 +2341,293 @@ int main() {
         std::cout << "Part K AppleT8010IO Clock Table (cpu0 64-bit clocks, arm-io clock-frequencies[66], wdt clock-ids=[260]/[4]) OK\n";
     }
 
+    // Part L: ARMv8 Exclusive Monitor & XNU lck_rw_lock_shared / lck_rw_done Timer FIQ & Exception Preemption Regression
+    {
+        auto emitMov64 = [](std::vector<uint32_t>& out, uint32_t rd, uint64_t val) {
+            out.push_back(0xD2800000U | ((val & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2A00000U | (((val >> 16) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2C00000U | (((val >> 32) & 0xFFFFU) << 5) | rd);
+            out.push_back(0xF2E00000U | (((val >> 48) & 0xFFFFU) << 5) | rd);
+        };
+        auto emitB = [](size_t fromIdx, size_t toIdx) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x14000000U | (static_cast<uint32_t>(disp) & 0x03FFFFFFU);
+        };
+        auto emitBCond = [](size_t fromIdx, size_t toIdx, uint32_t cond) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x54000000U | ((static_cast<uint32_t>(disp) & 0x7FFFFU) << 5) | (cond & 0xFU);
+        };
+        auto emitCbnz32 = [](size_t fromIdx, size_t toIdx, uint32_t rt) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0x35000000U | ((static_cast<uint32_t>(disp) & 0x7FFFFU) << 5) | (rt & 0x1FU);
+        };
+        auto emitCbnz64 = [](size_t fromIdx, size_t toIdx, uint32_t rt) {
+            const int32_t disp = static_cast<int32_t>(toIdx) - static_cast<int32_t>(fromIdx);
+            return 0xB5000000U | ((static_cast<uint32_t>(disp) & 0x7FFFFU) << 5) | (rt & 0x1FU);
+        };
+        auto emitLdrW = [](uint32_t rt, uint32_t rn, uint32_t byteOff) {
+            return 0xB9400000U | (((byteOff >> 2) & 0xFFFU) << 10) | (rn << 5) | rt;
+        };
+        auto emitStrW = [](uint32_t rt, uint32_t rn, uint32_t byteOff) {
+            return 0xB9000000U | (((byteOff >> 2) & 0xFFFU) << 10) | (rn << 5) | rt;
+        };
+        auto emitLdrX = [](uint32_t rt, uint32_t rn, uint32_t byteOff) {
+            return 0xF9400000U | (((byteOff >> 3) & 0xFFFU) << 10) | (rn << 5) | rt;
+        };
+        auto emitStrX = [](uint32_t rt, uint32_t rn, uint32_t byteOff) {
+            return 0xF9000000U | (((byteOff >> 3) & 0xFFFU) << 10) | (rn << 5) | rt;
+        };
+        auto emitLdaxrW = [](uint32_t rt, uint32_t rn) { return 0x885FFC00U | (rn << 5) | rt; };
+        auto emitLdxrW  = [](uint32_t rt, uint32_t rn) { return 0x885F7C00U | (rn << 5) | rt; };
+        auto emitStxrW  = [](uint32_t rs, uint32_t rt, uint32_t rn) {
+            return 0x88007C00U | (rs << 16) | (rn << 5) | rt;
+        };
+        auto emitStlxrW = [](uint32_t rs, uint32_t rt, uint32_t rn) {
+            return 0x8800FC00U | (rs << 16) | (rn << 5) | rt;
+        };
+        auto emitLdxrX = [](uint32_t rt, uint32_t rn) { return 0xC85F7C00U | (rn << 5) | rt; };
+        auto emitStxrX = [](uint32_t rs, uint32_t rt, uint32_t rn) {
+            return 0xC8007C00U | (rs << 16) | (rn << 5) | rt;
+        };
+        auto emitLdxpX = [](uint32_t rt, uint32_t rt2, uint32_t rn) {
+            return 0xC87F0000U | (rt2 << 10) | (rn << 5) | rt;
+        };
+        auto emitStxpX = [](uint32_t rs, uint32_t rt, uint32_t rt2, uint32_t rn) {
+            return 0xC8200000U | (rs << 16) | (rt2 << 10) | (rn << 5) | rt;
+        };
+
+        std::vector<uint32_t> code;
+        std::vector<size_t> failSites;
+        std::vector<std::pair<size_t, uint32_t>> cbnz64FailSites;
+        auto pushFailBne = [&]() {
+            failSites.push_back(code.size());
+            code.push_back(0U);
+        };
+
+        // Install VBAR_EL1 = 0x805008800 (word index 512)
+        emitMov64(code, 0U, 0x805008800ULL);
+        code.push_back(0xD518C000U); // MSR VBAR_EL1, X0
+        code.push_back(0xD5033FDFU); // ISB
+
+        emitMov64(code, 19U, 0x20A0C0020ULL); // UART0 TX
+        emitMov64(code, 20U, 0x805018000ULL); // Lock word / cache line A
+        emitMov64(code, 21U, 0x805018080ULL); // Cache line B (+0x80, distinct 64B ERG)
+        code.push_back(0xD2800018U);          // MOV X24, #0 (FIQ count)
+        code.push_back(0xD2800019U);          // MOV X25, #0 (SVC preemption done flag)
+
+        // Reset [X20] = 0 for lck_rw_lock_shared test, arm CNTP Timer FIQ, unmask DAIF
+        code.push_back(emitStrX(31U, 20U, 0U)); // STR XZR, [X20]
+        code.push_back(0xD51BE21FU);          // MSR CNTP_TVAL_EL0, XZR (fires immediately)
+        code.push_back(0xD2800020U);          // MOV X0, #1
+        code.push_back(0xD51BE220U);          // MSR CNTP_CTL_EL0, X0 (ENABLE=1, IMASK=0)
+        code.push_back(0xD50343FFU);          // MSR DAIFClr, #3
+
+        // Pad NOPs so LDAXR executes at insn 254, ADD at insn 255, and Timer FIQ fires
+        // at localExecuted == 256 right BEFORE STXR at insn 256!
+        assert(code.size() <= 254U);
+        while (code.size() < 254U) {
+            code.push_back(0xD503201FU); // NOP
+        }
+
+        // Phase 1: XNU lck_rw_lock_shared fast path preempted by Timer FIQ between LDAXR and STXR
+        const size_t acqRetryIdx = code.size(); // index 254
+        code.push_back(emitLdaxrW(8U, 20U));    // 254: LDAXR W8, [X20]
+        code.push_back(0x11000508U);            // 255: ADD W8, W8, #1
+        code.push_back(emitStxrW(9U, 8U, 20U)); // 256: STXR W9, W8, [X20] (Timer FIQ fires before this!)
+        code.push_back(emitCbnz32(code.size(), acqRetryIdx, 9U)); // 257: CBNZ W9, retry
+
+        // Must have executed FIQ handler (X24 == 1) AND preserved both increments ([X20] == 2)
+        code.push_back(0xF100071FU);          // CMP X24, #1
+        pushFailBne();
+        code.push_back(emitLdrW(0U, 20U, 0U));
+        code.push_back(0x7100081FU);          // CMP W0, #2
+        pushFailBne();
+
+        // Mask FIQ/IRQ now that Timer FIQ preemption is verified
+        code.push_back(0xD50343DFU);          // MSR DAIFSet, #3
+
+        // Phase 2: XNU lck_rw_done preempted by synchronous exception (SVC #0) between LDXR and STLXR.
+        // SVC handler increments [X20] from 2 -> 3 and sets X25 = 1, then ERETs to STLXR.
+        // STLXR MUST fail (W9 = 1) and NOT overwrite [X20]=3 with stale W8=1! Retry reads 3 -> stores 2.
+        const size_t relRetryIdx = code.size();
+        code.push_back(emitLdxrW(8U, 20U));     // LDXR W8, [X20]
+        code.push_back(0x51000508U);            // SUB W8, W8, #1
+        const size_t skipSvcBranchIdx = code.size();
+        code.push_back(0U);                     // CBNZ X25, stlxr
+        code.push_back(0xD4000001U);            // SVC #0 (preempts right before STLXR!)
+        const size_t stlxrIdx = code.size();
+        code[skipSvcBranchIdx] = emitCbnz64(skipSvcBranchIdx, stlxrIdx, 25U);
+        code.push_back(emitStlxrW(9U, 8U, 20U)); // STLXR W9, W8, [X20]
+        code.push_back(emitCbnz32(code.size(), relRetryIdx, 9U)); // CBNZ W9, retry
+
+        // Verify X25 == 1 and [X20] == 2 (not corrupted to 1!)
+        code.push_back(0xF100073FU);          // CMP X25, #1
+        pushFailBne();
+        code.push_back(emitLdrW(0U, 20U, 0U));
+        code.push_back(0x7100081FU);          // CMP W0, #2
+        pushFailBne();
+
+        // Phase 3: Unit tests for ARMv8 Exclusive Monitor rules:
+        // 3a) LDXR -> intervening STR to same 64B cache line (+8) -> STXR must fail (Ws=1) & preserve [X20]
+        emitMov64(code, 3U, 0x1122334455667788ULL);
+        emitMov64(code, 4U, 0xDEADBEEF12345678ULL);
+        code.push_back(emitStrX(3U, 20U, 0U));
+        code.push_back(emitLdxrX(0U, 20U));
+        code.push_back(emitStrX(4U, 20U, 8U));  // Same 64B ERG (+8) clears exclusive monitor!
+        code.push_back(emitStxrX(2U, 4U, 20U)); // Must fail with W2 == 1
+        code.push_back(0x7100045FU);          // CMP W2, #1
+        pushFailBne();
+        code.push_back(emitLdrX(0U, 20U, 0U));
+        code.push_back(0xEB03001FU);          // CMP X0, X3
+        pushFailBne();
+
+        // 3b) LDXR -> CLREX -> STXR must fail (Ws=1) & preserve [X20]
+        code.push_back(emitLdxrX(0U, 20U));
+        code.push_back(0xD503305FU);          // CLREX
+        code.push_back(emitStxrX(2U, 4U, 20U));
+        code.push_back(0x7100045FU);          // CMP W2, #1
+        pushFailBne();
+        code.push_back(emitLdrX(0U, 20U, 0U));
+        code.push_back(0xEB03001FU);          // CMP X0, X3
+        pushFailBne();
+
+        // 3c) LDXR on line A (X20) -> STXR on line B (X21 = X20 + 0x80) must fail (Ws=1) & preserve [X21]
+        emitMov64(code, 5U, 0xCAFEBABE00112233ULL);
+        code.push_back(emitStrX(5U, 21U, 0U));
+        code.push_back(emitLdxrX(0U, 20U));
+        code.push_back(emitStxrX(2U, 4U, 21U));
+        code.push_back(0x7100045FU);          // CMP W2, #1
+        pushFailBne();
+        code.push_back(emitLdrX(0U, 21U, 0U));
+        code.push_back(0xEB05001FU);          // CMP X0, X5
+        pushFailBne();
+
+        // 3d) LDXP -> intervening STR -> STXP must fail (Ws=1) & preserve pair, then uncontended LDXP/STXP succeeds
+        emitMov64(code, 6U, 0xAAAAAAAA11111111ULL);
+        emitMov64(code, 7U, 0xBBBBBBBB22222222ULL);
+        code.push_back(emitStrX(6U, 21U, 0U));
+        code.push_back(emitStrX(7U, 21U, 8U));
+        code.push_back(emitLdxpX(0U, 1U, 21U));
+        code.push_back(emitStrX(4U, 21U, 0x10U)); // Same 64B cache line (+0x10)
+        code.push_back(emitStxpX(2U, 4U, 5U, 21U));
+        code.push_back(0x7100045FU);          // CMP W2, #1
+        pushFailBne();
+        code.push_back(emitLdrX(0U, 21U, 0U));
+        code.push_back(0xEB06001FU);          // CMP X0, X6
+        pushFailBne();
+        code.push_back(emitLdrX(1U, 21U, 8U));
+        code.push_back(0xEB07003FU);          // CMP X1, X7
+        pushFailBne();
+
+        // Uncontended LDXP -> STXP succeeds (W2 == 0) and writes (X4, X5)
+        code.push_back(emitLdxpX(0U, 1U, 21U));
+        code.push_back(emitStxpX(2U, 4U, 5U, 21U));
+        cbnz64FailSites.emplace_back(code.size(), 2U); // CBNZ X2, fail
+        code.push_back(0U);
+        code.push_back(emitLdrX(0U, 21U, 0U));
+        code.push_back(0xEB04001FU);          // CMP X0, X4
+        pushFailBne();
+        code.push_back(emitLdrX(1U, 21U, 8U));
+        code.push_back(0xEB05003FU);          // CMP X1, X5
+        pushFailBne();
+
+        // Emit "EX\n" on full success
+        code.push_back(0xD28008AAU); // MOVZ X10, #'E'
+        code.push_back(emitStrW(10U, 19U, 0U));
+        code.push_back(0xD2800B0AU); // MOVZ X10, #'X'
+        code.push_back(emitStrW(10U, 19U, 0U));
+        code.push_back(0xD280014AU); // MOVZ X10, #'\n'
+        code.push_back(emitStrW(10U, 19U, 0U));
+        const size_t okWfiIdx = code.size();
+        code.push_back(0xD503207FU); // WFI
+        code.push_back(emitB(code.size(), okWfiIdx));
+
+        // Pad to VBAR_EL1 at word index 512 (0x805008800)
+        assert(code.size() <= 512U);
+        while (code.size() < 512U) code.push_back(0xD503201FU);
+
+        constexpr size_t kVbarBaseIdx = 512U;
+        for (size_t i = 0; i < 256U; ++i) code.push_back(0xD503201FU);
+
+        // EL1h FIQ handler (word index 768): increments [X20] directly, X24++, disables timer, ERET
+        const size_t fiqHandlerStart = code.size();
+        code.push_back(emitLdrW(15U, 20U, 0U));
+        code.push_back(0x110005EFU);          // ADD W15, W15, #1
+        code.push_back(emitStrW(15U, 20U, 0U));
+        code.push_back(0x91000718U);          // ADD X24, X24, #1
+        code.push_back(0xD51BE23FU);          // MSR CNTP_CTL_EL0, XZR
+        code.push_back(0xD69F03E0U);          // ERET
+
+        // EL1h Sync handler (SVC #0): increments [X20] from 2 -> 3, sets X25 = 1, ERET
+        const size_t syncHandlerStart = code.size();
+        code.push_back(emitLdrW(15U, 20U, 0U));
+        code.push_back(0x110005EFU);          // ADD W15, W15, #1
+        code.push_back(emitStrW(15U, 20U, 0U));
+        code.push_back(0xD2800039U);          // MOV X25, #1
+        code.push_back(0xD69F03E0U);          // ERET
+
+        const size_t failIdx = code.size();
+        for (size_t site : failSites) {
+            code[site] = emitBCond(site, failIdx, 1U); // B.NE fail
+        }
+        for (const auto& entry : cbnz64FailSites) {
+            code[entry.first] = emitCbnz64(entry.first, failIdx, entry.second);
+        }
+        code.push_back(0xD28008CAU); // MOVZ X10, #'F'
+        code.push_back(emitStrW(10U, 19U, 0U));
+        code.push_back(0xD280014AU); // MOVZ X10, #'\n'
+        code.push_back(emitStrW(10U, 19U, 0U));
+        const size_t failWaitIdx = code.size();
+        code.push_back(0xD503207FU); // WFI
+        code.push_back(emitB(code.size(), failWaitIdx));
+
+        // Patch VBAR slots (EL1h Sync @ +0x200, EL1h FIQ @ +0x300)
+        for (size_t offWords = 0; offWords < 256U; offWords += 32U) {
+            const size_t slotIdx = kVbarBaseIdx + offWords;
+            if (offWords == (0x200U / 4U)) {
+                code[slotIdx] = emitB(slotIdx, syncHandlerStart);
+            } else if (offWords == (0x300U / 4U)) {
+                code[slotIdx] = emitB(slotIdx, fiqHandlerStart);
+            } else {
+                code[slotIdx] = emitB(slotIdx, failIdx);
+            }
+        }
+
+        const auto exclMachO = buildMiniArm64MachO(code);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(exclMachO.data()), static_cast<std::streamsize>(exclMachO.size()));
+        }
+        assert(vm.start(cfg));
+        bool sawEx = false;
+        for (int i = 0; i < 60; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] EX")) {
+                    sawEx = true;
+                    break;
+                }
+                if (endsWith(l, "] F")) {
+                    std::cerr << "ARM64 Part L Exclusive Monitor regression hit FAIL branch: " << l << "\n";
+                    return 1;
+                }
+            }
+            if (sawEx) break;
+        }
+        if (!sawEx) {
+            const auto stErr = vm.status();
+            std::cerr << "Part L sawEx=false insns=" << stErr.instructionsExecuted
+                      << " pc=0x" << std::hex << stErr.guestPc << std::dec
+                      << " halt=" << stErr.haltReason << "\n";
+        }
+        assert(sawEx);
+        vm.stop();
+        std::cout << "Part L ARMv8 Exclusive Monitor (LDAXR/STXR FIQ preemption, LDXR/STLXR SVC preemption, store-invalidation, CLREX, granule mismatch, LDXP/STXP) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK\n";
     return 0;
 }

@@ -202,6 +202,7 @@ private:
         uint64_t traceWriteSeq = 0;
         bool exclusiveValid = false;
         uint64_t exclusiveAddr = 0;
+        uint64_t exclusivePaGranule = ~0ULL;
         uint32_t trapLogCount = 0;
         uint32_t mmuFaultLogCount = 0;
         bool inEarlyTrapDispatch = false;
@@ -259,6 +260,8 @@ private:
     void raiseSynchronousException(Arm64VcpuState& cpu, uint32_t ec, uint32_t iss, uint64_t trapPc, uint64_t farAddr);
     void raiseAsynchronousException(Arm64VcpuState& cpu, bool isFiq);
     void invalidateTlb(Arm64VcpuState& cpu);
+    void clearExclusiveMonitor(Arm64VcpuState& cpu);
+    void invalidateExclusiveOnWrite(uint64_t paddr, size_t sizeBytes, Arm64VcpuState* cpu);
     std::string readGuestCString(uint64_t va, const Arm64VcpuState& cpu, size_t maxLen = 192) const;
     void recordTraceEntry(Arm64VcpuState& cpu, uint64_t pc, uint32_t insn);
     void dumpLastTraceToLogger(const char* reasonTag, const Arm64VcpuState& cpu);
@@ -340,6 +343,10 @@ private:
     std::atomic<uint64_t> gpuFramesPresented_{0};
     std::atomic<uint64_t> guestFbWrites_{0};
     std::atomic<uint32_t> activeVcpuCount_{0};
+    std::atomic<uint32_t> unhaltedVcpuCount_{0};
+    mutable std::mutex exclMonitorMutex_;
+    std::atomic<uint64_t> globalExclPaGranule_{~0ULL};
+    std::atomic<uint32_t> globalExclOwnerCpu_{0};
     std::atomic<uint32_t> recentUniquePcCount_{0};
     std::atomic<bool> cpu0WfiSleeping_{false};
     std::atomic<uint64_t> watchdogLastInsns_{0};

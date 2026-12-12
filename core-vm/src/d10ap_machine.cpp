@@ -2636,6 +2636,7 @@ uint64_t D10ApMachine::readApcieCtrlMmio(size_t regionIdx, uint64_t offset, uint
         }
 
         // Known unwritten Apple APCIE status offsets
+        if (lowOff == 0x0028ULL) return 0x00000001U; // T8010 APCIE common ready (0xfffffff006b200ec)
         if (lowOff == 0x0208ULL) return 0x00000001U; // PORT_LINKSTS_UP
         if (lowOff == 0x0084ULL) return 0x00000011U; // LTSSM L0 + LinkUp
         if (lowOff == 0x0804ULL) return 0x00000001U; // T8010 PORT_STATUS_READY

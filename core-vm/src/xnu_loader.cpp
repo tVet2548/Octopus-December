@@ -1448,6 +1448,16 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
 
     if (isApcieDeviceNode(nodeName, compatList)) {
         out.hasApcieNode = true;
+        // AppleT8010PCIe::configure (0xfffffff006b1fe30..0xfffffff006b1fe84) reads
+        // provider->getProperty("phy-params") and panics ("_phyTunables != nullptr")
+        // if absent. Real iOS 11.4.1 D10AP devicetree.d10ap.raw omits it until iBoot
+        // populates it; supply an empty 0-byte OSData so configuration proceeds safely
+        // without fabricating register writes.
+        if (prepareForBoot && !findDtProp(node, "phy-params")) {
+            setDtPropValue(node, "phy-params", {});
+            modified = true;
+            patchedNames.push_back(nodeName + ":phy-params");
+        }
         const auto regs = resolveArmIoAllRegRegions(armIoRoot, node, "apcie");
         for (const auto& r : regs) {
             if (r.sizeBytes >= 0x100000ULL &&
@@ -3056,8 +3066,8 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
     }
 
     const std::string bootCmdLine = verboseBoot
-        ? (safeMode ? "-v -x serial=3" : "-v serial=3 debug=0x14e")
-        : (safeMode ? "-x serial=3" : "serial=3");
+        ? (safeMode ? "-v -x serial=3 apcie=0x3" : "-v serial=3 debug=0x14e apcie=0x3")
+        : (safeMode ? "-x serial=3 apcie=0x3" : "serial=3 apcie=0x3");
 
     // Map real DeviceTree right after kernel image (inside [physBase .. topOfKernelData))
     uint64_t topOff = (kernelLoadOffset + totalKernelSpan + 0x3FFFULL) & ~0x3FFFULL;

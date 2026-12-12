@@ -505,7 +505,7 @@ int main() {
     const auto* ramFwVer = findProp(*ramChosen, "firmware-version");
     assert(ramFwVer && std::string(reinterpret_cast<const char*>(ramFwVer->val.data())) == "iBoot-4076.70.11");
     const auto* ramBootArgs = findProp(*ramChosen, "boot-args");
-    assert(ramBootArgs && std::string(reinterpret_cast<const char*>(ramBootArgs->val.data())) == "-v serial=3 debug=0x14e");
+    assert(ramBootArgs && std::string(reinterpret_cast<const char*>(ramBootArgs->val.data())) == "-v serial=3 debug=0x14e apcie=0x3");
     const auto* ramDbgEn = findProp(*ramChosen, "debug-enabled");
     assert(ramDbgEn && ramDbgEn->val.size() == 4U && readLe32(ramDbgEn->val.data()) == 1U);
     const auto* ramSecRoot = findProp(*ramChosen, "secure-root-prefix");
@@ -5455,6 +5455,23 @@ int main() {
         assert(imgY.apcieBridges[0].endpointClassCode == 0x018002U);
         assert(imgY.apcieBridges[0].msiVectorsCount == 8U);
         assert(imgY.apcieBridges[0].msiVectorOffset == 0U);
+        {
+            const uint64_t dtRamOffY = imgY.deviceTreePhys - kGuestDramBase;
+            DtNode dtRamRootY;
+            size_t dtOffY = 0U;
+            assert(parseDt(ram.data() + dtRamOffY, imgY.deviceTreeBytes, dtOffY, dtRamRootY));
+            const DtNode* armIoRamY = nullptr;
+            for (const auto& c : dtRamRootY.children) {
+                const auto* nm = findProp(c, "name");
+                if (nm && std::string(reinterpret_cast<const char*>(nm->val.data())) == "arm-io") {
+                    armIoRamY = &c;
+                    break;
+                }
+            }
+            assert(armIoRamY != nullptr && !armIoRamY->children.empty());
+            const auto* phyParamsY = findProp(armIoRamY->children[0], "phy-params");
+            assert(phyParamsY != nullptr && phyParamsY->val.empty());
+        }
 
         // ARM64 guest verifies ECAM Bus 0 Root Port -> secondaryBus=1 -> ECAM Bus 1 s3e (0x018002)
         // AND BAR0=0x620000000 mapped through parsed 64-bit range window responds with NVMe CAP/VS!
@@ -5493,6 +5510,10 @@ int main() {
         emitMov64H(code, 23U, 0x620000000ULL);
         code.push_back(emitLdrWH(0U, 23U, 0x008U));
         expectEq32(0x00010200U);
+        // Verify AppleT8010PCIe common register +0x28 reports ready bit 0 immediately
+        emitMov64H(code, 24U, 0x600000000ULL);
+        code.push_back(emitLdrWH(0U, 24U, 0x028U));
+        expectEq32(0x00000001U);
 
         // Print "Y0\n"
         code.push_back(0xD2800B2AU); // 'Y'

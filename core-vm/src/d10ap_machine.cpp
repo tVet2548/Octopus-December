@@ -4388,6 +4388,30 @@ void D10ApMachine::startWatchdogMonitor(bool springBoardActive) {
 void D10ApMachine::probeApcieStart(Arm64VcpuState& cpu) {
     uint8_t stage = 0;
     uint64_t v0 = cpu.x[0];
+    const uint64_t pendLr = apcieProbeLr_.load(std::memory_order_relaxed);
+    if (pendLr != 0ULL && cpu.pc == pendLr) {  // IOService::passiveMatch returned
+        if (apcieProbePendIdx_ < 32U) apcieProbePmRet_[apcieProbePendIdx_] = static_cast<uint8_t>(cpu.x[0] & 1ULL);
+        apcieProbeLr_.store(0ULL, std::memory_order_relaxed);
+        return;
+    }
+    if (cpu.pc == 0xfffffff0075416ccULL) {  // IODTInterruptControllerName(IORegistryEntry* nub)
+        bool seen = false;
+        for (uint32_t i = 0; i < apcieProbeIcN_ && i < 4U; ++i) seen = seen || (apcieProbeIc_[i] == cpu.x[0]);
+        if (!seen && apcieProbeIcN_ < 4U) apcieProbeIc_[apcieProbeIcN_++] = cpu.x[0];
+        return;
+    }
+    if (cpu.pc == 0xfffffff0075591c0ULL) {  // IOService::passiveMatch(this, table, changesOK)
+        if (apcieProbeStage_.load(std::memory_order_relaxed) >= 1U && cpu.x[1] == apcieProbeVal_[1] && apcieProbeVal_[1] != 0ULL) {
+            const uint32_t i = apcieProbePmN_++;
+            if (i < 32U) {
+                apcieProbePmSvc_[i] = cpu.x[0];
+                apcieProbePmRet_[i] = 2U;
+                apcieProbePendIdx_ = i;
+                apcieProbeLr_.store(cpu.x[30], std::memory_order_relaxed);
+            }
+        }
+        return;
+    }
     switch (cpu.pc) {
         case 0xfffffff0064592d8ULL: stage = 1; break;  // bl waitForMatchingService(x0=dict, x1=-1)
         case 0xfffffff0064592dcULL: stage = 2; break;  // x0 = matched service
@@ -4423,14 +4447,23 @@ void D10ApMachine::dumpApcieProbe() {
     char buf[200];
     std::snprintf(buf, sizeof(buf), "[APCIE_PROBE] stage=%u: %s", st, kWhere[st > 5U ? 5U : st]);
     DualLogger::instance().log(LogStream::UartKernel, buf);
-    std::snprintf(buf, sizeof(buf), "[APCIE_PROBE] wait_dict=%#llx service=%#llx icname_prop=%#llx",
-                  static_cast<unsigned long long>(apcieProbeVal_[1]), static_cast<unsigned long long>(apcieProbeVal_[2]),
-                  static_cast<unsigned long long>(apcieProbeVal_[3]));
+    uint32_t trues = 0, pend = 0;
+    const uint32_t n = std::min<uint32_t>(apcieProbePmN_, 32U);
+    for (uint32_t i = 0; i < n; ++i) { trues += (apcieProbePmRet_[i] == 1U); pend += (apcieProbePmRet_[i] == 2U); }
+    std::snprintf(buf, sizeof(buf), "[APCIE_PROBE] passiveMatch(wait_dict) calls=%u logged=%u true=%u unreturned=%u service=%#llx",
+                  apcieProbePmN_, n, trues, pend, static_cast<unsigned long long>(apcieProbeVal_[2]));
     DualLogger::instance().log(LogStream::UartKernel, buf);
-    std::snprintf(buf, sizeof(buf), "[APCIE_PROBE] lookup_sym=%#llx name=\"%s\" lookup_ret=%#llx",
-                  static_cast<unsigned long long>(apcieProbeVal_[4]), apcieProbeName_,
-                  static_cast<unsigned long long>(apcieProbeVal_[5]));
-    DualLogger::instance().log(LogStream::UartKernel, buf);
+    std::string ic = "[APCIE_PROBE] ic_nubs(IODTInterruptControllerName):";
+    for (uint32_t i = 0; i < apcieProbeIcN_ && i < 4U; ++i) {
+        int where = -1;
+        for (uint32_t j = 0; j < n; ++j) if (apcieProbePmSvc_[j] == apcieProbeIc_[i]) { where = static_cast<int>(j); break; }
+        char t[96];
+        std::snprintf(t, sizeof(t), " %#llx[%s]", static_cast<unsigned long long>(apcieProbeIc_[i]),
+                      where < 0 ? "NOT in matched set" : (apcieProbePmRet_[where] == 1U ? "in set, match=TRUE" : "in set, match=false"));
+        ic += t;
+    }
+    if (apcieProbeIcN_ == 0U) ic += " none seen";
+    DualLogger::instance().log(LogStream::UartKernel, ic);
 }
 
 void D10ApMachine::recordTraceEntry(Arm64VcpuState& cpu, uint64_t pc, uint32_t insn) {
@@ -4694,7 +4727,9 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
             }
         }
         recordTraceEntry(cpu, cpu.pc, insn);
-        if (__builtin_expect(cpu.pc - 0xfffffff0064592d8ULL <= 0x60ULL, 0)) {
+        if (__builtin_expect(cpu.pc - 0xfffffff0064592d8ULL <= 0x60ULL || cpu.pc == 0xfffffff0075591c0ULL ||
+                             cpu.pc == 0xfffffff0075416ccULL ||
+                             cpu.pc == apcieProbeLr_.load(std::memory_order_relaxed), 0)) {
             probeApcieStart(cpu);
         }
 

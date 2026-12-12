@@ -4986,7 +4986,193 @@ int main() {
         std::cout << "Part V AppleT8010PMGR 0x80230 (4 KiB PS bank + 0x0 init + raw 0x20E000000 PLL + temp-sensor non-shadow + 24B/32B apcie ranges) OK\n";
     }
 
+    // Part W: AppleT8010PMGR.cpp:602 `_statePcoreLowest > 0` & getPerfStatePower VVFC alignment regression
+    {
+        auto encodeVvfcTable = [](const std::vector<std::pair<uint32_t, uint32_t>>& entries) {
+            std::vector<uint8_t> out(entries.size() * 8U, 0U);
+            for (size_t i = 0U; i < entries.size(); ++i) {
+                const uint32_t w0 = (entries[i].first & 0xFFFFU) << 16;
+                const uint32_t w1 = (entries[i].second & 0xFFFFU) << 16;
+                std::memcpy(out.data() + i * 8U + 0U, &w0, 4U);
+                std::memcpy(out.data() + i * 8U + 4U, &w1, 4U);
+            }
+            return out;
+        };
+        auto encodeCpuFreqW0 = [](uint32_t targetMhz) -> uint32_t {
+            uint32_t w0 = 0x03E80000U / targetMhz;
+            if (w0 == 0U) w0 = 1U;
+            if ((0x03E80000U / w0) < targetMhz && w0 > 1U) {
+                const uint32_t cand = w0 - 1U;
+                const uint32_t candMhz = 0x03E80000U / cand;
+                if (candMhz >= targetMhz && (candMhz - targetMhz) < 2U) {
+                    w0 = cand;
+                }
+            }
+            return w0;
+        };
+
+        const std::vector<std::pair<uint32_t, uint32_t>> ecoreVvfc = {
+            {396U, 114U},
+            {732U, 233U},
+            {1092U, 387U},
+        };
+        const std::vector<std::pair<uint32_t, uint32_t>> pcoreVvfc = {
+            {756U, 1390U},
+            {1056U, 2409U},
+            {1356U, 3901U},
+            {1644U, 5810U},
+            {1944U, 8291U},
+            {2244U, 11474U},
+            {2340U, 12498U},
+        };
+        const std::vector<uint32_t> expectedMhz = {
+            396U, 732U, 1092U, 756U, 1056U, 1356U, 1644U, 1944U, 2244U, 2340U
+        };
+
+        std::vector<uint8_t> perfDomainsW(1U * 28U, 0U);
+        perfDomainsW[0U] = 1U; // vsId = 1 -> voltage-states1
+        perfDomainsW[2U] = 1U; // domType = 1 (CPU)
+        perfDomainsW[3U] = 2U; // domId = 2 (CPU)
+
+        std::vector<uint8_t> pmgrDevicesW(1U * 48U, 0U);
+        pmgrDevicesW[0U] = 1U; // minPerfState = 1
+        pmgrDevicesW[2U] = 2U; // domId = 2
+        pmgrDevicesW[3U] = 10U;
+
+        DtNode rootW;
+        rootW.props = {
+            {"name", makeBytes("device-tree")},
+            {"model", makeBytes("iPhone9,1")},
+            {"compatible", makeBytes("iPhone9,1\0D10AP\0AppleARM")},
+        };
+        DtNode cpu0W;
+        cpu0W.props = {
+            {"name", makeBytes("cpu0")},
+            {"device_type", makeBytes("cpu")},
+            {"reg", makeU32(0U)},
+            {"cpu-id", makeU32(0U)},
+            {"state", makeBytes("running")},
+            {"timebase-frequency", makeU32(24000000U)},
+            {"clock-frequency", makeU32(2340000000U)},
+        };
+        DtNode cpusW;
+        cpusW.props = {{"name", makeBytes("cpus")}};
+        cpusW.children = {cpu0W};
+
+        DtNode pmgrW;
+        pmgrW.props = {
+            {"name", makeBytes("pmgr")},
+            {"compatible", makeBytes("pmgr,t8010")},
+            {"#bridges", makeU32(2U)},
+            {"optional-bridge-mask", makeU32(0x3U)},
+            {"function-mcc_ctrl", makeU32(1U)},
+            {"mcx-fast-cpu-frequency", makeU32(1944U)},
+            {"e-overlap-low", makeU32(3U)},
+            {"p-overlap-high", makeU32(2U)},
+            {"ecore-static-vvfc", encodeVvfcTable(ecoreVvfc)},
+            {"pcore-static-vvfc", encodeVvfcTable(pcoreVvfc)},
+            {"perf-domains", perfDomainsW},
+            {"devices", pmgrDevicesW},
+            {"voltage-states1", std::vector<uint8_t>(16U * 8U, 0U)},
+        };
+        DtNode armIoW;
+        armIoW.props = {{"name", makeBytes("arm-io")}};
+        armIoW.children = {pmgrW};
+        rootW.children = {cpusW, armIoW};
+
+        auto writeAndLoadDt = [&](const DtNode& dtNode) -> LoadedXnuImage {
+            std::vector<uint8_t> blob;
+            serializeDt(dtNode, blob);
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+            dtOut.close();
+            return loadXnuKernelIntoGuestRam(
+                tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        };
+
+        auto verifyCpuVoltageStates1 = [&](const LoadedXnuImage& img) -> DtNode {
+            DtNode ramDt;
+            size_t pos = 0U;
+            assert(parseDt(ram.data() + (img.deviceTreePhys - kGuestDramBase), img.deviceTreeBytes, pos, ramDt));
+            const DtNode* armIo = nullptr;
+            for (const auto& c : ramDt.children) {
+                const auto* nm = findProp(c, "name");
+                if (nm && std::string(reinterpret_cast<const char*>(nm->val.data())) == "arm-io") {
+                    armIo = &c;
+                    break;
+                }
+            }
+            assert(armIo && armIo->children.size() == 1U);
+            const DtNode& ramPmgr = armIo->children[0];
+            const auto* vs1 = findProp(ramPmgr, "voltage-states1");
+            assert(vs1 && vs1->val.size() == 16U * 8U);
+
+            std::vector<uint32_t> freqs;
+            for (size_t k = 0U; k < 16U; ++k) {
+                const uint32_t w0 = readLe32(vs1->val.data() + k * 8U);
+                const uint32_t w1 = readLe32(vs1->val.data() + k * 8U + 4U);
+                if (k < expectedMhz.size()) {
+                    assert(w0 != 0U && w1 > 0U);
+                    const uint32_t mhz = 0x03E80000U / w0;
+                    assert(mhz == expectedMhz[k]);
+                    freqs.push_back(mhz);
+                } else {
+                    assert(w0 == 0U && w1 == 0U);
+                }
+            }
+
+            uint32_t pcoreLowest = 0U;
+            uint32_t drops = 0U;
+            for (size_t k = 1U; k < freqs.size(); ++k) {
+                if (freqs[k] < freqs[k - 1U]) {
+                    pcoreLowest = static_cast<uint32_t>(k);
+                    drops++;
+                }
+            }
+            assert(drops == 1U);
+            assert(pcoreLowest == 3U); // 3 E-core states [396, 732, 1092], then P-core starts at 756
+            return ramDt;
+        };
+
+        // Scenario W1: Raw all-zero D10AP voltage-states1 -> patched to non-monotonic E-core + P-core DVFM
+        const LoadedXnuImage imgW1 = writeAndLoadDt(rootW);
+        assert(imgW1.ok);
+        assert(imgW1.pmgrVoltageStatesPatched == 1U);
+        assert(imgW1.pmgrMcxFastCpuFreqMhz == 1944U);
+        assert(imgW1.pmgrMcxFastStateFound);
+        assert(imgW1.pmgrVoltageStatesDiag.find("pcore@3") != std::string::npos);
+        const DtNode patchedDtW1 = verifyCpuVoltageStates1(imgW1);
+
+        // Scenario W2: Broken monotonic voltage-states1 [600..2340] (exact failure in uart_kernel.log) -> repatched
+        DtNode rootW2 = rootW;
+        const std::vector<uint32_t> brokenMonotonicMhz = {
+            600U, 818U, 1036U, 1252U, 1470U, 1688U, 1906U, 1944U, 2124U, 2340U
+        };
+        std::vector<uint8_t> brokenVs1(16U * 8U, 0U);
+        for (size_t k = 0U; k < brokenMonotonicMhz.size(); ++k) {
+            const uint32_t w0 = encodeCpuFreqW0(brokenMonotonicMhz[k]);
+            const uint32_t w1 = 620U + static_cast<uint32_t>(k) * 45U;
+            std::memcpy(brokenVs1.data() + k * 8U + 0U, &w0, 4U);
+            std::memcpy(brokenVs1.data() + k * 8U + 4U, &w1, 4U);
+        }
+        rootW2.children[1].children[0].props.back().val = brokenVs1;
+        const LoadedXnuImage imgW2 = writeAndLoadDt(rootW2);
+        assert(imgW2.ok);
+        assert(imgW2.pmgrVoltageStatesPatched == 1U);
+        assert(imgW2.pmgrMcxFastStateFound);
+        verifyCpuVoltageStates1(imgW2);
+
+        // Scenario W3: Idempotency on already-patched E-core/P-core DeviceTree
+        const LoadedXnuImage imgW3 = writeAndLoadDt(patchedDtW1);
+        assert(imgW3.ok);
+        assert(imgW3.pmgrVoltageStatesPatched == 0U);
+        assert(imgW3.pmgrMcxFastStateFound);
+        verifyCpuVoltageStates1(imgW3);
+
+        std::cout << "Part W AppleT8010PMGR.cpp:602 (_statePcoreLowest > 0 VVFC E-core/P-core split + monotonic repatch) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK, ScalarFpCompareSelect OK, AppleEmbeddedPcieNvmeDartCow OK, IoMobileFramebufferDisp0 OK, AppleT700XTempSensor OK, RootfsDiscoveryAndStorage OK, T8010DartDirectL2AndApciePriority OK, AppleT8010Pmgr0x80230PsConvergence OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK, ScalarFpCompareSelect OK, AppleEmbeddedPcieNvmeDartCow OK, IoMobileFramebufferDisp0 OK, AppleT700XTempSensor OK, RootfsDiscoveryAndStorage OK, T8010DartDirectL2AndApciePriority OK, AppleT8010Pmgr0x80230PsConvergence OK, AppleT8010PmgrVvfcPcoreSplit OK\n";
     return 0;
 }

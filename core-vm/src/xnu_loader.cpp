@@ -1043,6 +1043,45 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
             mcxFastExactWord = encodeCpuFreqWord(mcxFastTargetMhz, mcxFastExactMhz);
         }
 
+        auto parseVvfcFreqsMhz = [&](const char* propName) -> std::vector<uint32_t> {
+            std::vector<uint32_t> freqs;
+            const DtProperty* pVvfc = findDtProp(node, propName);
+            if (!pVvfc || pVvfc->value.size() < 8U) {
+                return freqs;
+            }
+            const size_t cnt = pVvfc->value.size() / 8U;
+            freqs.reserve(cnt);
+            for (size_t k = 0U; k < cnt; ++k) {
+                const uint32_t w0 = readLe32(pVvfc->value.data() + k * 8U);
+                const uint32_t w1 = readLe32(pVvfc->value.data() + k * 8U + 4U);
+                const uint32_t freqMhz = w0 >> 16;
+                const uint32_t powerMw = w1 >> 16;
+                if (freqMhz == 0U || powerMw == 0U) {
+                    continue;
+                }
+                if (std::find(freqs.begin(), freqs.end(), freqMhz) == freqs.end()) {
+                    freqs.push_back(freqMhz);
+                }
+            }
+            std::sort(freqs.begin(), freqs.end());
+            return freqs;
+        };
+        const std::vector<uint32_t> ecoreVvfcMhz = parseVvfcFreqsMhz("ecore-static-vvfc");
+        const std::vector<uint32_t> pcoreVvfcMhz = parseVvfcFreqsMhz("pcore-static-vvfc");
+        const bool hasVvfcSplit =
+            !ecoreVvfcMhz.empty() &&
+            !pcoreVvfcMhz.empty() &&
+            (pcoreVvfcMhz.front() < ecoreVvfcMhz.back());
+
+        auto matchesVvfcTable = [](uint32_t freqMhz, const std::vector<uint32_t>& vvfc) -> bool {
+            for (uint32_t v : vvfc) {
+                if (freqMhz >= v && (freqMhz - v) < 2U) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         if (const DtProperty* pPerfDomains = findDtProp(node, "perf-domains")) {
             const size_t pdCount = pPerfDomains->value.size() / 28U;
             out.pmgrPerfDomainsCount = static_cast<uint32_t>(pdCount);
@@ -1094,19 +1133,66 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
 
                 const uint32_t curStates = computeCurPerfStateCount(pVs);
                 const bool needMcxMatch = (domId == 2U && domType == 1U && (hasMcxFastProp || hasMccCtrl));
+                const bool useVvfcSplit = (domId == 2U && domType == 1U && hasVvfcSplit);
                 bool hasExactMcxInCur = false;
                 bool hasOver756Mhz = false;
                 uint32_t maxCurFreqMhz = 0U;
+                uint32_t curPcoreLowest = 0U;
+                bool curVvfcAligned = true;
                 if (domType == 1U && pVs && curStates > 0U) {
+                    uint32_t prevFreqMhz = 0U;
+                    uint32_t dropCount = 0U;
                     for (uint32_t k = 0U; k < curStates; ++k) {
                         const uint32_t w0 = readLe32(pVs->value.data() + static_cast<size_t>(k) * 8U);
                         const uint32_t mhz = (w0 != 0U) ? (0x03E80000U / w0) : 0U;
+                        if (k > 0U && mhz < prevFreqMhz) {
+                            curPcoreLowest = k;
+                            dropCount++;
+                        }
+                        prevFreqMhz = mhz;
                         if (mhz > maxCurFreqMhz) maxCurFreqMhz = mhz;
                         if (mhz > 756U) hasOver756Mhz = true;
                         if (mcxFastExactMhz > 0U && mhz == mcxFastExactMhz) {
                             hasExactMcxInCur = true;
                         }
                     }
+                    if (useVvfcSplit) {
+                        if (curPcoreLowest == 0U || dropCount != 1U) {
+                            curVvfcAligned = false;
+                        } else {
+                            for (uint32_t k = 0U; k < curStates; ++k) {
+                                const uint32_t w0 = readLe32(pVs->value.data() + static_cast<size_t>(k) * 8U);
+                                const uint32_t mhz = (w0 != 0U) ? (0x03E80000U / w0) : 0U;
+                                if (k < curPcoreLowest) {
+                                    if (!matchesVvfcTable(mhz, ecoreVvfcMhz)) {
+                                        curVvfcAligned = false;
+                                        break;
+                                    }
+                                } else {
+                                    if (!matchesVvfcTable(mhz, pcoreVvfcMhz)) {
+                                        curVvfcAligned = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (needMcxMatch && mcxFastExactMhz > 0U) {
+                                bool mcxInPcore = false;
+                                for (uint32_t k = curPcoreLowest; k < curStates; ++k) {
+                                    const uint32_t w0 = readLe32(pVs->value.data() + static_cast<size_t>(k) * 8U);
+                                    const uint32_t mhz = (w0 != 0U) ? (0x03E80000U / w0) : 0U;
+                                    if (mhz == mcxFastExactMhz) {
+                                        mcxInPcore = true;
+                                        break;
+                                    }
+                                }
+                                if (!mcxInPcore) {
+                                    curVvfcAligned = false;
+                                }
+                            }
+                        }
+                    }
+                } else if (useVvfcSplit) {
+                    curVvfcAligned = false;
                 }
 
                 const bool mcxMismatch = needMcxMatch &&
@@ -1117,11 +1203,15 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
                     (existingSlots == 0U) ||
                     (pVs->value.size() % 8U != 0U) ||
                     (curStates < minReqStates) ||
+                    (useVvfcSplit && !curVvfcAligned) ||
                     mcxMismatch;
 
                 if (prepareForBoot && needsPatch) {
                     if (needMcxMatch && mcxFastTargetMhz == 0U) {
-                        const uint32_t chosenMhz = (maxCurFreqMhz > 756U) ? maxCurFreqMhz : 2340U;
+                        uint32_t chosenMhz = (maxCurFreqMhz > 756U) ? maxCurFreqMhz : 2340U;
+                        if (useVvfcSplit) {
+                            chosenMhz = pcoreVvfcMhz.back();
+                        }
                         mcxFastExactWord = encodeCpuFreqWord(chosenMhz, mcxFastExactMhz);
                         setDtPropValue(node, "mcx-fast-cpu-frequency", encodeDtUintSized(mcxFastExactMhz, 4U));
                         mcxFastTargetMhz = mcxFastExactMhz;
@@ -1143,67 +1233,101 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
                             uint32_t voltMv;
                         };
                         std::vector<CpuDvfmPair> pairs;
-                        if (curStates >= minReqStates && curStates > 0U && pVs != nullptr) {
-                            // Preserve existing valid CPU table and inject any missing fast CPU state
-                            pairs.reserve(curStates + 2U);
-                            for (uint32_t k = 0U; k < curStates; ++k) {
-                                const uint32_t w0 = readLe32(pVs->value.data() + static_cast<size_t>(k) * 8U);
-                                const uint32_t w1 = readLe32(pVs->value.data() + static_cast<size_t>(k) * 8U + 4U);
-                                pairs.push_back({0x03E80000U / w0, w0, w1});
+                        uint32_t patchedPcoreLowest = 0U;
+                        if (useVvfcSplit) {
+                            // Real Apple T8010 / D10AP DVFM table layout:
+                            // Indices [0 .. eCount-1] hold E-core states from `ecore-static-vvfc`,
+                            // followed by indices [eCount .. total-1] holding P-core states from `pcore-static-vvfc`.
+                            // Because pcore[0] < ecore.back() (e.g. 756 MHz < 1092 MHz), ApplePMGR::initDriver()
+                            // detects freq[i] < freq[i-1] at i = eCount and sets _statePcoreLowest = eCount (> 0),
+                            // avoiding AppleT8010PMGR.cpp:602 ASSERT while matching VVFC within < 2 MHz.
+                            size_t eCount = ecoreVvfcMhz.size();
+                            size_t pCount = pcoreVvfcMhz.size();
+                            if (eCount + pCount > 15U) {
+                                eCount = std::min<size_t>(eCount, 3U);
+                                pCount = std::min<size_t>(pCount, 15U - eCount);
                             }
-                        } else {
-                            const uint32_t baseCount = std::min<uint32_t>(
-                                14U, std::max<uint32_t>(minReqStates, std::min<uint32_t>(targetSlots, 7U)));
-                            pairs.reserve(baseCount + 2U);
-                            for (uint32_t k = 0U; k < baseCount; ++k) {
-                                const uint32_t nominalMhz = (baseCount > 1U)
-                                    ? (600U + (k * (2340U - 600U)) / (baseCount - 1U))
-                                    : 2340U;
+                            pairs.reserve(eCount + pCount);
+                            for (size_t ei = 0U; ei < eCount; ++ei) {
                                 uint32_t actualMhz = 0U;
-                                const uint32_t w0 = encodeCpuFreqWord(nominalMhz, actualMhz);
-                                const uint32_t voltMv = 620U + k * 60U;
+                                const uint32_t w0 = encodeCpuFreqWord(ecoreVvfcMhz[ei], actualMhz);
+                                const uint32_t voltMv = (eCount > 1U)
+                                    ? (625U + static_cast<uint32_t>((ei * 200U) / (eCount - 1U)))
+                                    : 700U;
                                 pairs.push_back({actualMhz, w0, voltMv});
                             }
-                        }
+                            patchedPcoreLowest = static_cast<uint32_t>(pairs.size());
+                            for (size_t pj = 0U; pj < pCount; ++pj) {
+                                uint32_t actualMhz = 0U;
+                                const uint32_t w0 = encodeCpuFreqWord(pcoreVvfcMhz[pj], actualMhz);
+                                const uint32_t voltMv = (pCount > 1U)
+                                    ? (680U + static_cast<uint32_t>((pj * 380U) / (pCount - 1U)))
+                                    : 940U;
+                                pairs.push_back({actualMhz, w0, voltMv});
+                            }
+                        } else {
+                            if (curStates >= minReqStates && curStates > 0U && pVs != nullptr) {
+                                // Preserve existing valid CPU table and inject any missing fast CPU state
+                                pairs.reserve(curStates + 2U);
+                                for (uint32_t k = 0U; k < curStates; ++k) {
+                                    const uint32_t w0 = readLe32(pVs->value.data() + static_cast<size_t>(k) * 8U);
+                                    const uint32_t w1 = readLe32(pVs->value.data() + static_cast<size_t>(k) * 8U + 4U);
+                                    pairs.push_back({0x03E80000U / w0, w0, w1});
+                                }
+                            } else {
+                                const uint32_t baseCount = std::min<uint32_t>(
+                                    14U, std::max<uint32_t>(minReqStates, std::min<uint32_t>(targetSlots, 7U)));
+                                pairs.reserve(baseCount + 2U);
+                                for (uint32_t k = 0U; k < baseCount; ++k) {
+                                    const uint32_t nominalMhz = (baseCount > 1U)
+                                        ? (600U + (k * (2340U - 600U)) / (baseCount - 1U))
+                                        : 2340U;
+                                    uint32_t actualMhz = 0U;
+                                    const uint32_t w0 = encodeCpuFreqWord(nominalMhz, actualMhz);
+                                    const uint32_t voltMv = 620U + k * 60U;
+                                    pairs.push_back({actualMhz, w0, voltMv});
+                                }
+                            }
 
-                        if (needMcxMatch && mcxFastExactMhz > 0U) {
-                            bool foundExact = false;
-                            bool hasHigh = false;
-                            for (const auto& p : pairs) {
-                                if (p.mhz == mcxFastExactMhz) foundExact = true;
-                                if (p.mhz > 756U) hasHigh = true;
-                            }
-                            if (!foundExact) {
-                                const uint32_t estVolt = 880U;
-                                if (pairs.size() < 15U) {
-                                    pairs.push_back({mcxFastExactMhz, mcxFastExactWord, estVolt});
-                                } else {
-                                    size_t bestIdx = 0U;
-                                    uint32_t bestDiff = UINT32_MAX;
-                                    for (size_t i = 0U; i < pairs.size(); ++i) {
-                                        const uint32_t d = (pairs[i].mhz > mcxFastExactMhz)
-                                            ? (pairs[i].mhz - mcxFastExactMhz)
-                                            : (mcxFastExactMhz - pairs[i].mhz);
-                                        if (d < bestDiff) {
-                                            bestDiff = d;
-                                            bestIdx = i;
+                            if (needMcxMatch && mcxFastExactMhz > 0U) {
+                                bool foundExact = false;
+                                bool hasHigh = false;
+                                for (const auto& p : pairs) {
+                                    if (p.mhz == mcxFastExactMhz) foundExact = true;
+                                    if (p.mhz > 756U) hasHigh = true;
+                                }
+                                if (!foundExact) {
+                                    const uint32_t estVolt = 880U;
+                                    if (pairs.size() < 15U) {
+                                        pairs.push_back({mcxFastExactMhz, mcxFastExactWord, estVolt});
+                                    } else {
+                                        size_t bestIdx = 0U;
+                                        uint32_t bestDiff = UINT32_MAX;
+                                        for (size_t i = 0U; i < pairs.size(); ++i) {
+                                            const uint32_t d = (pairs[i].mhz > mcxFastExactMhz)
+                                                ? (pairs[i].mhz - mcxFastExactMhz)
+                                                : (mcxFastExactMhz - pairs[i].mhz);
+                                            if (d < bestDiff) {
+                                                bestDiff = d;
+                                                bestIdx = i;
+                                            }
                                         }
+                                        pairs[bestIdx] = {mcxFastExactMhz, mcxFastExactWord, pairs[bestIdx].voltMv};
                                     }
-                                    pairs[bestIdx] = {mcxFastExactMhz, mcxFastExactWord, pairs[bestIdx].voltMv};
                                 }
-                            }
-                            if (!hasHigh && mcxFastExactMhz <= 756U) {
-                                uint32_t hiMhz = 0U;
-                                const uint32_t hiWord = encodeCpuFreqWord(2340U, hiMhz);
-                                if (pairs.size() < 15U) {
-                                    pairs.push_back({hiMhz, hiWord, 1020U});
-                                } else {
-                                    pairs.back() = {hiMhz, hiWord, 1020U};
+                                if (!hasHigh && mcxFastExactMhz <= 756U) {
+                                    uint32_t hiMhz = 0U;
+                                    const uint32_t hiWord = encodeCpuFreqWord(2340U, hiMhz);
+                                    if (pairs.size() < 15U) {
+                                        pairs.push_back({hiMhz, hiWord, 1020U});
+                                    } else {
+                                        pairs.back() = {hiMhz, hiWord, 1020U};
+                                    }
                                 }
+                                std::sort(pairs.begin(), pairs.end(), [](const CpuDvfmPair& a, const CpuDvfmPair& b) {
+                                    return a.mhz < b.mhz;
+                                });
                             }
-                            std::sort(pairs.begin(), pairs.end(), [](const CpuDvfmPair& a, const CpuDvfmPair& b) {
-                                return a.mhz < b.mhz;
-                            });
                         }
 
                         const uint32_t activeCount = std::min<uint32_t>(15U, static_cast<uint32_t>(pairs.size()));
@@ -1225,8 +1349,11 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
                         setDtPropValue(node, vsKey.c_str(), newBytes);
                         if (out.pmgrVoltageStatesPatched > 0U) vsDiag << ",";
                         vsDiag << "vs" << static_cast<uint32_t>(vsId)
-                               << "(d" << static_cast<uint32_t>(domId) << ",cpu):"
-                               << curStates << "->" << activeCount;
+                               << "(d" << static_cast<uint32_t>(domId) << ",cpu";
+                        if (patchedPcoreLowest > 0U) {
+                            vsDiag << ",pcore@" << patchedPcoreLowest;
+                        }
+                        vsDiag << "):" << curStates << "->" << activeCount;
                         out.pmgrVoltageStatesPatched++;
                         modified = true;
                         patchedNames.push_back(nodeName + ":" + vsKey);

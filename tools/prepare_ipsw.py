@@ -751,6 +751,31 @@ def patch_apple_devicetree_clocks(
                         _encode_cpu_freq_word(mcx_fast_target_mhz) if mcx_fast_target_mhz > 0 else (0, 0)
                     )
 
+                    def _parse_vvfc_freqs_mhz(prop_name: str) -> List[int]:
+                        vb = _find_ordered_prop(props, prop_name)
+                        if vb is None or len(vb) < 8:
+                            return []
+                        freqs: List[int] = []
+                        for k in range(len(vb) // 8):
+                            w0, w1 = struct.unpack_from("<II", vb, k * 8)
+                            fmhz = w0 >> 16
+                            pmw = w1 >> 16
+                            if fmhz > 0 and pmw > 0 and fmhz not in freqs:
+                                freqs.append(fmhz)
+                        freqs.sort()
+                        return freqs
+
+                    ecore_vvfc_mhz = _parse_vvfc_freqs_mhz("ecore-static-vvfc")
+                    pcore_vvfc_mhz = _parse_vvfc_freqs_mhz("pcore-static-vvfc")
+                    has_vvfc_split = (
+                        len(ecore_vvfc_mhz) > 0
+                        and len(pcore_vvfc_mhz) > 0
+                        and pcore_vvfc_mhz[0] < ecore_vvfc_mhz[-1]
+                    )
+
+                    def _matches_vvfc(freq_mhz: int, vvfc_list: List[int]) -> bool:
+                        return any(0 <= (freq_mhz - v) < 2 for v in vvfc_list)
+
                     perf_domains_b = _find_ordered_prop(props, "perf-domains")
                     if perf_domains_b is not None:
                         pd_cnt = len(perf_domains_b) // 28
@@ -785,19 +810,47 @@ def patch_apple_devicetree_clocks(
                                         cur_states = ps_cnt
 
                             need_mcx_match = (dom_id == 2 and dom_type == 1 and (has_mcx_fast_prop or has_mcc_ctrl))
+                            use_vvfc_split = (dom_id == 2 and dom_type == 1 and has_vvfc_split)
                             has_exact_mcx = False
                             has_over_756 = False
                             max_cur_mhz = 0
+                            cur_pcore_lowest = 0
+                            cur_vvfc_aligned = True
                             if dom_type == 1 and vs_b is not None and cur_states > 0:
+                                prev_mhz = 0
+                                drop_count = 0
                                 for k in range(cur_states):
                                     w0 = struct.unpack_from("<I", vs_b, k * 8)[0]
                                     mhz = (0x03E80000 // w0) if w0 != 0 else 0
+                                    if k > 0 and mhz < prev_mhz:
+                                        cur_pcore_lowest = k
+                                        drop_count += 1
+                                    prev_mhz = mhz
                                     if mhz > max_cur_mhz:
                                         max_cur_mhz = mhz
                                     if mhz > 756:
                                         has_over_756 = True
                                     if mcx_fast_exact_mhz > 0 and mhz == mcx_fast_exact_mhz:
                                         has_exact_mcx = True
+                                if use_vvfc_split:
+                                    if cur_pcore_lowest == 0 or drop_count != 1:
+                                        cur_vvfc_aligned = False
+                                    else:
+                                        for k in range(cur_states):
+                                            w0 = struct.unpack_from("<I", vs_b, k * 8)[0]
+                                            mhz = (0x03E80000 // w0) if w0 != 0 else 0
+                                            tbl = ecore_vvfc_mhz if k < cur_pcore_lowest else pcore_vvfc_mhz
+                                            if not _matches_vvfc(mhz, tbl):
+                                                cur_vvfc_aligned = False
+                                                break
+                                        if need_mcx_match and mcx_fast_exact_mhz > 0:
+                                            if not any(
+                                                (0x03E80000 // struct.unpack_from("<I", vs_b, k * 8)[0]) == mcx_fast_exact_mhz
+                                                for k in range(cur_pcore_lowest, cur_states)
+                                            ):
+                                                cur_vvfc_aligned = False
+                            elif use_vvfc_split:
+                                cur_vvfc_aligned = False
 
                             mcx_mismatch = need_mcx_match and (
                                 mcx_fast_target_mhz == 0 or not has_exact_mcx or not has_over_756
@@ -808,11 +861,12 @@ def patch_apple_devicetree_clocks(
                                 or existing_slots == 0
                                 or (len(vs_b) % 8) != 0
                                 or cur_states < min_req
+                                or (use_vvfc_split and not cur_vvfc_aligned)
                                 or mcx_mismatch
                             )
                             if needs_patch:
                                 if need_mcx_match and mcx_fast_target_mhz == 0:
-                                    chosen_mhz = max_cur_mhz if max_cur_mhz > 756 else 2340
+                                    chosen_mhz = pcore_vvfc_mhz[-1] if use_vvfc_split else (max_cur_mhz if max_cur_mhz > 756 else 2340)
                                     mcx_fast_exact_word, mcx_fast_exact_mhz = _encode_cpu_freq_word(chosen_mhz)
                                     _set_ordered_prop(props, "mcx-fast-cpu-frequency", struct.pack("<I", mcx_fast_exact_mhz))
                                     mcx_fast_target_mhz = mcx_fast_exact_mhz
@@ -825,32 +879,47 @@ def patch_apple_devicetree_clocks(
                                 target_slots = max(existing_slots, min_req)
                                 if dom_type == 1:
                                     pairs: List[Tuple[int, int, int]] = []
-                                    if cur_states >= min_req and cur_states > 0 and vs_b is not None:
-                                        for k in range(cur_states):
-                                            w0, w1 = struct.unpack_from("<II", vs_b, k * 8)
-                                            pairs.append((0x03E80000 // w0, w0, w1))
-                                    else:
-                                        base_cnt = min(14, max(min_req, min(target_slots, 7)))
-                                        for k in range(base_cnt):
-                                            nom_mhz = 2340 if base_cnt <= 1 else (600 + (k * (2340 - 600)) // (base_cnt - 1))
-                                            w0, act_mhz = _encode_cpu_freq_word(nom_mhz)
-                                            volt_mv = 620 + k * 60
+                                    if use_vvfc_split:
+                                        e_list = list(ecore_vvfc_mhz)
+                                        p_list = list(pcore_vvfc_mhz)
+                                        if len(e_list) + len(p_list) > 15:
+                                            e_list = e_list[:3]
+                                            p_list = p_list[: 15 - len(e_list)]
+                                        for ei, emhz in enumerate(e_list):
+                                            w0, act_mhz = _encode_cpu_freq_word(emhz)
+                                            volt_mv = (625 + (ei * 200) // (len(e_list) - 1)) if len(e_list) > 1 else 700
                                             pairs.append((act_mhz, w0, volt_mv))
+                                        for pj, pmhz in enumerate(p_list):
+                                            w0, act_mhz = _encode_cpu_freq_word(pmhz)
+                                            volt_mv = (680 + (pj * 380) // (len(p_list) - 1)) if len(p_list) > 1 else 940
+                                            pairs.append((act_mhz, w0, volt_mv))
+                                    else:
+                                        if cur_states >= min_req and cur_states > 0 and vs_b is not None:
+                                            for k in range(cur_states):
+                                                w0, w1 = struct.unpack_from("<II", vs_b, k * 8)
+                                                pairs.append((0x03E80000 // w0, w0, w1))
+                                        else:
+                                            base_cnt = min(14, max(min_req, min(target_slots, 7)))
+                                            for k in range(base_cnt):
+                                                nom_mhz = 2340 if base_cnt <= 1 else (600 + (k * (2340 - 600)) // (base_cnt - 1))
+                                                w0, act_mhz = _encode_cpu_freq_word(nom_mhz)
+                                                volt_mv = 620 + k * 60
+                                                pairs.append((act_mhz, w0, volt_mv))
 
-                                    if need_mcx_match and mcx_fast_exact_mhz > 0:
-                                        if not any(m == mcx_fast_exact_mhz for m, _, _ in pairs):
-                                            if len(pairs) < 15:
-                                                pairs.append((mcx_fast_exact_mhz, mcx_fast_exact_word, 880))
-                                            else:
-                                                best_idx = min(range(len(pairs)), key=lambda i: abs(pairs[i][0] - mcx_fast_exact_mhz))
-                                                pairs[best_idx] = (mcx_fast_exact_mhz, mcx_fast_exact_word, pairs[best_idx][2])
-                                        if not any(m > 756 for m, _, _ in pairs) and mcx_fast_exact_mhz <= 756:
-                                            hi_w, hi_m = _encode_cpu_freq_word(2340)
-                                            if len(pairs) < 15:
-                                                pairs.append((hi_m, hi_w, 1020))
-                                            else:
-                                                pairs[-1] = (hi_m, hi_w, 1020)
-                                        pairs.sort(key=lambda t: t[0])
+                                        if need_mcx_match and mcx_fast_exact_mhz > 0:
+                                            if not any(m == mcx_fast_exact_mhz for m, _, _ in pairs):
+                                                if len(pairs) < 15:
+                                                    pairs.append((mcx_fast_exact_mhz, mcx_fast_exact_word, 880))
+                                                else:
+                                                    best_idx = min(range(len(pairs)), key=lambda i: abs(pairs[i][0] - mcx_fast_exact_mhz))
+                                                    pairs[best_idx] = (mcx_fast_exact_mhz, mcx_fast_exact_word, pairs[best_idx][2])
+                                            if not any(m > 756 for m, _, _ in pairs) and mcx_fast_exact_mhz <= 756:
+                                                hi_w, hi_m = _encode_cpu_freq_word(2340)
+                                                if len(pairs) < 15:
+                                                    pairs.append((hi_m, hi_w, 1020))
+                                                else:
+                                                    pairs[-1] = (hi_m, hi_w, 1020)
+                                            pairs.sort(key=lambda t: t[0])
 
                                     active_cnt = min(15, len(pairs))
                                     target_slots = max(target_slots, active_cnt)
@@ -2151,6 +2220,77 @@ def run_self_test() -> None:
         parsed_d10_pmgr = parse_apple_devicetree(patched_d10_pmgr_dt)
         assert parsed_d10_pmgr["pmgr_mcx_fast_cpu_mhz"] == 1800
         assert parsed_d10_pmgr["pmgr_mcx_fast_state_found"] is True
+
+        # Verify real D10AP AppleT8010PMGR VVFC E-core/P-core split (AppleT8010PMGR.cpp:602 & 683):
+        # Monotonically sorted [600..2340] leaves _statePcoreLowest == 0 and must be repatched to
+        # E-core [396, 732, 1092] + P-core [756, 1056, 1356, 1644, 1944, 2244, 2340] (_statePcoreLowest == 3).
+        ecore_vvfc_entries = [(396, 114), (732, 233), (1092, 387)]
+        pcore_vvfc_entries = [(756, 1390), (1056, 2195), (1356, 3630), (1644, 5260), (1944, 7895), (2244, 11678), (2340, 12498)]
+        mono_vs1 = bytearray(16 * 8)
+        for idx, nom_mhz in enumerate([600, 733, 867, 1001, 1135, 1269, 1403, 1536, 1670, 1804, 1938, 1944, 2072, 2206, 2340]):
+            struct.pack_into("<II", mono_vs1, idx * 8, 0x03E80000 // nom_mhz, 620 + idx * 50)
+        d10_vvfc_dt = _serialize_adt_node(
+            [("name", b"device-tree\x00"), ("model", b"iPhone9,1\x00")],
+            [
+                _serialize_adt_node(
+                    [("name", b"cpus\x00")],
+                    [
+                        _serialize_adt_node(
+                            [
+                                ("name", b"cpu0\x00"),
+                                ("device_type", b"cpu\x00"),
+                                ("timebase-frequency", struct.pack("<Q", APPLE_A10_TIMEBASE_HZ)),
+                                ("clock-frequency", struct.pack("<Q", APPLE_A10_CLOCK_HZ)),
+                                ("fixed-frequency", struct.pack("<Q", APPLE_A10_TIMEBASE_HZ)),
+                                ("peripheral-frequency", struct.pack("<Q", APPLE_A10_TIMEBASE_HZ)),
+                                ("bus-frequency", struct.pack("<Q", APPLE_A10_BUS_CLOCK_HZ)),
+                                ("memory-frequency", struct.pack("<Q", APPLE_A10_MEM_CLOCK_HZ)),
+                            ],
+                            [],
+                        )
+                    ],
+                ),
+                _serialize_adt_node(
+                    [("name", b"arm-io\x00")],
+                    [
+                        _serialize_adt_node(
+                            [
+                                ("name", b"pmgr\x00"),
+                                ("compatible", b"pmgr,t8010\x00"),
+                                ("#bridges", struct.pack("<I", 2)),
+                                ("optional-bridge-mask", struct.pack("<I", 0x3)),
+                                ("function-mcc_ctrl", struct.pack("<I", 1)),
+                                ("mcx-fast-cpu-frequency", struct.pack("<I", 1944)),
+                                ("e-overlap-low", struct.pack("<I", 3)),
+                                ("p-overlap-high", struct.pack("<I", 2)),
+                                ("ecore-static-vvfc", b"".join(struct.pack("<II", f << 16, p << 16) for f, p in ecore_vvfc_entries)),
+                                ("pcore-static-vvfc", b"".join(struct.pack("<II", f << 16, p << 16) for f, p in pcore_vvfc_entries)),
+                                ("perf-domains", bytes([0, 4, 0, 1]) + b"\x00" * 24 + bytes([1, 1, 1, 2]) + b"\x00" * 24),
+                                ("voltage-states0", b"".join(struct.pack("<II", k, 650 + k * 50) for k in range(4))),
+                                ("voltage-states1", bytes(mono_vs1)),
+                            ],
+                            [],
+                        )
+                    ],
+                ),
+            ],
+        )
+        patched_vvfc_dt, vvfc_cnt = patch_apple_devicetree_clocks(d10_vvfc_dt)
+        assert vvfc_cnt == 1
+        vvfc_cnt_idem_dt, vvfc_cnt_idem = patch_apple_devicetree_clocks(patched_vvfc_dt)
+        assert vvfc_cnt_idem == 0 and vvfc_cnt_idem_dt == patched_vvfc_dt
+        vvfc_pmgr_props = dict(_parse_adt_node_ordered(patched_vvfc_dt, 0, 0)[0]["children"][1]["children"][0]["props"])
+        vs1_out = vvfc_pmgr_props["voltage-states1"]
+        assert len(vs1_out) == 16 * 8
+        freqs_out = []
+        for idx in range(16):
+            w0, w1 = struct.unpack_from("<II", vs1_out, idx * 8)
+            if w0 == 0:
+                assert w1 == 0
+                break
+            assert w1 > 0
+            freqs_out.append(0x03E80000 // w0)
+        assert freqs_out == [396, 732, 1092, 756, 1056, 1356, 1644, 1944, 2244, 2340]
 
         assert result["rootfs_is_raw_block_device"] is True
         assert result["rootfs_image_format"] == "raw-gpt-disk"

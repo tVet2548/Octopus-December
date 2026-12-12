@@ -778,7 +778,14 @@ std::vector<DtApcieRangeWindow> parseApcieRangesProp(const DtNode& armIoNode, co
     if ((n % 32U) == 0U) {
         auto cand = tryStride(32U, [](const uint8_t* p, uint32_t& flags, uint64_t& pci, uint64_t& cpu, uint64_t& sz) {
             flags = readLe32(p);
-            pci = readLe64(p + 8U);
+            const uint64_t rawPciLe = readLe64(p + 8U);
+            const uint32_t pciCell0 = readLe32(p + 8U);
+            const uint32_t pciCell1 = readLe32(p + 12U);
+            if (rawPciLe >= 0x10000000000ULL && pciCell0 <= 0xFFFFU && pciCell1 != 0U) {
+                pci = (static_cast<uint64_t>(pciCell0) << 32) | pciCell1;
+            } else {
+                pci = rawPciLe;
+            }
             cpu = readLe64(p + 16U);
             sz = readLe64(p + 24U);
         });

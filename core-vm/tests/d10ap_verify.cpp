@@ -4722,12 +4722,29 @@ int main() {
         std::cout << "Part U DT MMIO Priority + T8010 DART Direct-L2 DMA + APCIE PORT_STATUS/PERST + EP PMCSR + 20B arm-io ranges OK\n";
     }
 
-    // Part V: AppleT8010PMGR 0x80230 (0x20E080230 APCIE/S3E) PS convergence, 0x80000..0x8FFFF range,
-    // temp-sensor non-shadowing when /arm-io/pmgr is present, and 24B apcie/ranges [hi32, lo32] decoding
+    // Part V: AppleT8010PMGR 0x80230 (0x20E080230 APCIE/S3E) PS convergence, 4 KiB 0x80000..0x80FFF PS bank,
+    // 0x00000000 initial unread PS state, raw 0x20E000000..0x20E01FFFF PLL handling, temp-sensor non-shadowing,
+    // and 24B + 32B (64B) apcie/ranges [hi32, lo32] decoding
     {
         std::vector<uint8_t> apcieRegPropV;
         appendLe64(apcieRegPropV, 0x610000000ULL);
         appendLe64(apcieRegPropV, 0x01000000ULL);
+
+        // Real T8010 32B apcie/ranges layout (2 entries = 64B):
+        // [flags=0x02000000, pad=0, pci_hi=6, pci_lo=0x20000000, cpu64=0x620000000, sz64=0x1a0000000]
+        std::vector<uint8_t> apcieRanges64V;
+        appendLe32(apcieRanges64V, 0x02000000U);
+        appendLe32(apcieRanges64V, 0x00000000U);
+        appendLe32(apcieRanges64V, 0x00000006U);
+        appendLe32(apcieRanges64V, 0x20000000U);
+        appendLe64(apcieRanges64V, 0x620000000ULL);
+        appendLe64(apcieRanges64V, 0x1A0000000ULL);
+        appendLe32(apcieRanges64V, 0x02000000U);
+        appendLe32(apcieRanges64V, 0x00000000U);
+        appendLe32(apcieRanges64V, 0x00000007U);
+        appendLe32(apcieRanges64V, 0xC0000000U);
+        appendLe64(apcieRanges64V, 0x7C0000000ULL);
+        appendLe64(apcieRanges64V, 0x040000000ULL);
 
         // Real T8010 24B apcie/ranges layout: [pci_hi=6, pci_lo=0x20000000, cpu64=0x620000000, sz64=0x1a0000000]
         std::vector<uint8_t> apcieRanges24V;
@@ -4754,6 +4771,41 @@ int main() {
             {"compatible", makeBytes("aic,t8010")},
             {"reg", makeU64Pair(0x0E100000ULL, 0x8000ULL)},
         };
+        DtNode apcieV64;
+        apcieV64.props = {
+            {"name", makeBytes("apcie")},
+            {"compatible", makeBytes("apcie,t8010")},
+            {"reg", apcieRegPropV},
+            {"ranges", apcieRanges64V},
+        };
+        DtNode armIoV64;
+        armIoV64.props = {
+            {"name", makeBytes("arm-io")},
+            {"ranges", makeRangesEntry(0ULL, 0x200000000ULL, 0x20000000ULL)},
+        };
+        armIoV64.children = {pmgrV, tempNodeV, aicV, apcieV64};
+
+        DtNode rootV64;
+        rootV64.props = root.props;
+        rootV64.children = {cpus, chosen, armIoV64};
+
+        std::vector<uint8_t> dtBlobV64;
+        serializeDt(rootV64, dtBlobV64);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobV64.data()), static_cast<std::streamsize>(dtBlobV64.size()));
+        }
+        const LoadedXnuImage imgV64 = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgV64.ok);
+        assert(imgV64.apcieRanges.size() == 2U);
+        assert(imgV64.apcieRanges[0].pciBase == 0x620000000ULL);
+        assert(imgV64.apcieRanges[0].cpuBase == 0x620000000ULL);
+        assert(imgV64.apcieRanges[0].sizeBytes == 0x1A0000000ULL);
+        assert(imgV64.apcieRanges[1].pciBase == 0x7C0000000ULL);
+        assert(imgV64.apcieRanges[1].cpuBase == 0x7C0000000ULL);
+        assert(imgV64.apcieRanges[1].sizeBytes == 0x040000000ULL);
+
         DtNode apcieV;
         apcieV.props = {
             {"name", makeBytes("apcie")},
@@ -4815,12 +4867,9 @@ int main() {
         emitMov64H(code, 19U, 0x20A0C0020ULL); // UART0
         emitMov64H(code, 20U, 0x20E080000ULL); // T8010 PMGR PS block base (0x20E000000 + 0x80000)
 
-        // 1) Initial unread 0x20E080230 must already have ACTUAL_PS [7:4] == TARGET_PS [3:0]
+        // 1) Initial unread 0x20E080230 must start clean OFF & converged (0x00000000, ACTUAL_PS == TARGET_PS == 0)
         code.push_back(emitLdrWH(0U, 20U, 0x0230U));
-        code.push_back(0x4A401008U); // EOR W8, W0, W0, LSR #4
-        code.push_back(0x72000D1FU); // TST W8, #0xF
-        failSites.push_back(code.size());
-        code.push_back(0U);
+        expectEq32(0x00000000U);
 
         // 2) Write power-off + pending bit 30 (0x40000000) to 0x20E080230, exit 0xfffffff006b0f824 poll, check 0x00000000
         emitMov64H(code, 2U, 0x40000000ULL);
@@ -4834,7 +4883,7 @@ int main() {
         pushPollWithFailTracking(20U, 0x0230U);
         expectEq32(0x000000FFU);
 
-        // 4) Verify neighboring 0x80000..0x8FFFF PS regs (0x20E080000, 0x20E080238, 0x20E08FFFC) converge cleanly
+        // 4) Verify neighboring 4 KiB PS bank (0x20E080000, 0x20E080238, 0x20E080FFC) converges cleanly
         emitMov64H(code, 2U, 0x40000005ULL);
         code.push_back(emitStrWH(2U, 20U, 0x0000U));
         pushPollWithFailTracking(20U, 0x0000U);
@@ -4845,13 +4894,29 @@ int main() {
         pushPollWithFailTracking(20U, 0x0238U);
         expectEq32(0x000000FFU);
 
-        emitMov64H(code, 21U, 0x20E08FFFCULL);
+        emitMov64H(code, 21U, 0x20E080FFCUL);
         emitMov64H(code, 2U, 0x40000003ULL);
         code.push_back(emitStrWH(2U, 21U, 0x0000U));
         pushPollWithFailTracking(21U, 0x0000U);
         expectEq32(0x00000033U);
 
-        // 5) Verify PLL reg 0x20E06014C keeps [7:4] unmodified
+        // 5) Verify non-PS register 0x20E084000 (> 4 KiB PS bank) does NOT mirror [3:0] -> [7:4]
+        emitMov64H(code, 23U, 0x20E084000ULL);
+        emitMov64H(code, 2U, 0x40000003ULL);
+        code.push_back(emitStrWH(2U, 23U, 0x0000U));
+        code.push_back(emitLdrWH(0U, 23U, 0x0000U));
+        expectEq32(0x00000003U);
+
+        // 6) Verify low T8010 PLL reg 0x20E000000 (< 0x20E020000) stays raw on socMmioScratch_ (0x0 unread, bits preserved)
+        emitMov64H(code, 24U, 0x20E000000ULL);
+        code.push_back(emitLdrWH(0U, 24U, 0x0000U));
+        expectEq32(0x00000000U);
+        emitMov64H(code, 2U, 0x42000001ULL);
+        code.push_back(emitStrWH(2U, 24U, 0x0000U));
+        code.push_back(emitLdrWH(0U, 24U, 0x0000U));
+        expectEq32(0x42000001U);
+
+        // 7) Verify PLL reg 0x20E06014C keeps [7:4] unmodified
         emitMov64H(code, 22U, 0x20E06014CULL);
         emitMov64H(code, 2U, 0x82000001ULL);
         code.push_back(emitStrWH(2U, 22U, 0x0000U));
@@ -4909,7 +4974,7 @@ int main() {
         }
         assert(sawV0);
         vm.stop();
-        std::cout << "Part V AppleT8010PMGR 0x80230 (0x20E080230 PS convergence + 0x80000..0x8FFFF + temp-sensor non-shadow + 24B apcie ranges) OK\n";
+        std::cout << "Part V AppleT8010PMGR 0x80230 (4 KiB PS bank + 0x0 init + raw 0x20E000000 PLL + temp-sensor non-shadow + 24B/32B apcie ranges) OK\n";
     }
 
     fs::remove_all(tempRoot, ec);

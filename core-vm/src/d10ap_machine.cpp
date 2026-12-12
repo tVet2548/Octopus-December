@@ -3799,7 +3799,7 @@ uint64_t D10ApMachine::readPhysicalAtPa(uint64_t paddr, uint8_t sizeBytes, const
             ? ((loadedKernel_.pmgrRegPhys != 0ULL) ? (loadedKernel_.pmgrRegPhys + 0x80000ULL) : 0x20E080000ULL)
             : 0ULL;
         const bool isPmgrPsOverride = loadedKernel_.hasPmgrNode &&
-            paddr >= pmgrPsStart && paddr < pmgrPsStart + 0x10000ULL;
+            paddr >= pmgrPsStart && paddr < pmgrPsStart + 0x1000ULL;
         {
             std::lock_guard<std::mutex> ioLock(ioMutex_);
             if (!isPmgrPsOverride) {
@@ -4008,7 +4008,7 @@ void D10ApMachine::writePhysicalAtPa(uint64_t paddr, uint64_t value, uint8_t siz
             ? ((loadedKernel_.pmgrRegPhys != 0ULL) ? (loadedKernel_.pmgrRegPhys + 0x80000ULL) : 0x20E080000ULL)
             : 0ULL;
         const bool isPmgrPsOverride = loadedKernel_.hasPmgrNode &&
-            paddr >= pmgrPsStart && paddr < pmgrPsStart + 0x10000ULL;
+            paddr >= pmgrPsStart && paddr < pmgrPsStart + 0x1000ULL;
         {
             std::lock_guard<std::mutex> ioLock(ioMutex_);
             if (!isPmgrPsOverride) {
@@ -5561,7 +5561,70 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
             }
             if (cpu.trapLogCount < 16U) {
                 cpu.trapLogCount++;
-                char trapBuf[512];
+                auto readGuestU64Safe = [&](uint64_t va, uint64_t& outVal) -> bool {
+                    if (guestRam_ == nullptr || va == 0ULL) return false;
+                    const uint64_t pa = translateGuestAddress(va, &cpu);
+                    if (pa < kGuestDramBase || pa + 8U > kGuestDramBase + guestRamSize_) return false;
+                    std::memcpy(&outVal, guestRam_ + (pa - kGuestDramBase), 8U);
+                    return true;
+                };
+                auto readGuestU32Safe = [&](uint64_t va, uint32_t& outVal) -> bool {
+                    if (guestRam_ == nullptr || va == 0ULL) return false;
+                    const uint64_t pa = translateGuestAddress(va, &cpu);
+                    if (pa < kGuestDramBase || pa + 4U > kGuestDramBase + guestRamSize_) return false;
+                    std::memcpy(&outVal, guestRam_ + (pa - kGuestDramBase), 4U);
+                    return true;
+                };
+                if (!panicStr.empty() && panicStr.find('%') != std::string::npos &&
+                    cpu.x[3] >= 0xFFFF000000000000ULL) {
+                    std::string fmtOut;
+                    fmtOut.reserve(panicStr.size() + 128U);
+                    size_t argIdx = 0U;
+                    for (size_t i = 0; i < panicStr.size() && fmtOut.size() < 320U; ++i) {
+                        if (panicStr[i] == '%' && i + 1U < panicStr.size() && argIdx < 6U) {
+                            size_t j = i + 1U;
+                            bool isLong = false;
+                            if (j < panicStr.size() && panicStr[j] == 'l') {
+                                isLong = true;
+                                j++;
+                                if (j < panicStr.size() && panicStr[j] == 'l') j++;
+                            }
+                            if (j < panicStr.size()) {
+                                const char sp = panicStr[j];
+                                uint64_t argVal = 0ULL;
+                                const bool hasArg = readGuestU64Safe(cpu.x[3] + argIdx * 8ULL, argVal);
+                                if (hasArg && sp == 's') {
+                                    argIdx++;
+                                    std::string sub = readGuestCString(argVal, cpu);
+                                    fmtOut += sub.empty() ? "<null>" : sub;
+                                    i = j;
+                                    continue;
+                                } else if (hasArg && (sp == 'u' || sp == 'd' || sp == 'x' || sp == 'X' || sp == 'p')) {
+                                    argIdx++;
+                                    char numBuf[32];
+                                    if (sp == 'u') {
+                                        std::snprintf(numBuf, sizeof(numBuf), "%llu",
+                                                      static_cast<unsigned long long>(isLong ? argVal : (argVal & 0xFFFFFFFFULL)));
+                                    } else if (sp == 'd') {
+                                        std::snprintf(numBuf, sizeof(numBuf), "%lld",
+                                                      static_cast<long long>(isLong ? static_cast<int64_t>(argVal) : static_cast<int32_t>(argVal & 0xFFFFFFFFULL)));
+                                    } else {
+                                        std::snprintf(numBuf, sizeof(numBuf), "0x%llx",
+                                                      static_cast<unsigned long long>((sp == 'p' || isLong) ? argVal : (argVal & 0xFFFFFFFFULL)));
+                                    }
+                                    fmtOut += numBuf;
+                                    i = j;
+                                    continue;
+                                }
+                            }
+                        }
+                        fmtOut.push_back(panicStr[i]);
+                    }
+                    if (!fmtOut.empty()) {
+                        panicStr = std::move(fmtOut);
+                    }
+                }
+                char trapBuf[640];
                 std::snprintf(trapBuf, sizeof(trapBuf),
                               "[XNU_TRAP #%u] opc=0x%08x PC=0x%016llx type=0x%llx x30=0x%016llx msg=\"%s\" panic=\"%s\"",
                               cpu.trapLogCount,
@@ -5574,18 +5637,13 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                 DualLogger::instance().log(LogStream::UartKernel, trapBuf);
 
                 // Unwind frame pointers and verify DT page-table mapping right at trap time
-                auto readGuestU64Safe = [&](uint64_t va, uint64_t& outVal) -> bool {
-                    if (guestRam_ == nullptr || va == 0ULL) return false;
-                    const uint64_t pa = translateGuestAddress(va, &cpu);
-                    if (pa < kGuestDramBase || pa + 8U > kGuestDramBase + guestRamSize_) return false;
-                    std::memcpy(&outVal, guestRam_ + (pa - kGuestDramBase), 8U);
-                    return true;
-                };
                 std::string btStr;
+                std::vector<uint64_t> btAddrs;
                 uint64_t fp = cpu.x[29];
                 for (int depth = 0; depth < 8 && fp != 0ULL && (fp & 7ULL) == 0ULL; ++depth) {
                     uint64_t nextFp = 0ULL, retLr = 0ULL;
                     if (!readGuestU64Safe(fp, nextFp) || !readGuestU64Safe(fp + 8ULL, retLr)) break;
+                    btAddrs.push_back(retLr);
                     char fbuf[40];
                     std::snprintf(fbuf, sizeof(fbuf), "%s0x%llx",
                                   (depth > 0 ? " <- " : ""),
@@ -5604,7 +5662,7 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                                      ((cpu.tcrEl1 >> 23) & 1ULL) != 0ULL,
                                      ((cpu.tcrEl1 >> 38) & 1ULL) != 0ULL,
                                      dtWalkPa, dtWalkFsc);
-                char ctxBuf[512];
+                char ctxBuf[640];
                 std::snprintf(ctxBuf, sizeof(ctxBuf),
                               "[XNU_TRAP_CTX #%u] FP=0x%llx SP=0x%llx BT=[%s] | dtVA=0x%llx walk=%s(0x%llx) x0..x3=[0x%llx,0x%llx,0x%llx,0x%llx]",
                               cpu.trapLogCount,
@@ -5619,6 +5677,29 @@ bool D10ApMachine::stepInstructionSlow(Arm64VcpuState& cpu, uint32_t insn,
                               static_cast<unsigned long long>(cpu.x[2]),
                               static_cast<unsigned long long>(cpu.x[3]));
                 DualLogger::instance().log(LogStream::UartKernel, ctxBuf);
+
+                // Dump instruction window around caller frame (BT[2] if available, else BT[0]) for offline diagnosis
+                if (!btAddrs.empty()) {
+                    const uint64_t targetAddr = (btAddrs.size() > 2U) ? btAddrs[2U] : btAddrs[0U];
+                    std::string codeWin;
+                    for (int off = -32; off <= 16; off += 4) {
+                        uint32_t w = 0U;
+                        if (readGuestU32Safe(static_cast<uint64_t>(static_cast<int64_t>(targetAddr) + off), w)) {
+                            char wbuf[24];
+                            std::snprintf(wbuf, sizeof(wbuf), "%s%08x", (codeWin.empty() ? "" : " "), w);
+                            codeWin += wbuf;
+                        }
+                    }
+                    if (!codeWin.empty()) {
+                        char codeBuf[320];
+                        std::snprintf(codeBuf, sizeof(codeBuf),
+                                      "[XNU_TRAP_CODE #%u] base=0x%llx-0x20 ops=[%s]",
+                                      cpu.trapLogCount,
+                                      static_cast<unsigned long long>(targetAddr),
+                                      codeWin.c_str());
+                        DualLogger::instance().log(LogStream::UartKernel, codeBuf);
+                    }
+                }
 
                 if (cpu.trapLogCount <= 8U) {
                     DualLogger::instance().flush();

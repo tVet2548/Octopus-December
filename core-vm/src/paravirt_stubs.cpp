@@ -73,26 +73,29 @@ void ParavirtStubRegistry::setPmgrRegion(uint64_t physBase, uint64_t sizeBytes) 
 namespace {
 
 inline bool isPmgrWindowAddr(uint64_t paddr, uint64_t pmgrBase, uint64_t pmgrSize) {
+    // Keep 0x20E000000..0x20E01FFFF (T8010 PLL0..PLL5/low regs) on raw socMmioScratch_
+    // (0x0 initial, no bit-30/25 clearing) so AppleT8010PMGR clock/PLL checks are never
+    // polluted by 0x00000F0F or cleared status bits.
     const uint64_t dtStart = (pmgrBase != 0ULL) ? pmgrBase : kD10ApPmgrBase;
     const uint64_t dtEnd = dtStart + ((pmgrSize > 0ULL) ? pmgrSize : kD10ApPmgrSize);
-    const uint64_t winStart = (dtStart < 0x20E000000ULL) ? dtStart : 0x20E000000ULL;
+    const uint64_t winStart = kD10ApPmgrBase; // 0x20E020000
     const uint64_t winEnd = (dtEnd > 0x20E100000ULL) ? dtEnd : 0x20E100000ULL;
     return paddr >= winStart && paddr < winEnd;
 }
 
 inline bool isPmgrPsRegAddr(uint64_t aligned, uint64_t pmgrBase, uint64_t pmgrSize) {
     // Real Apple T8010 DT places /arm-io/pmgr at 0x20E000000 (+0x100000), putting
-    // extended PS registers (including APCIE/S3E at +0x80230) in 0x20E080000..0x20E08FFFF.
-    // Also cover DT-relative [pmgrBase + 0x80000..0x8FFFF] and legacy kD10ApPmgrBase + 0x80000..0x8FFFF,
-    // without touching PLL/clock registers below 0x20E080000 (e.g. 0x20E06014C).
-    if (aligned >= 0x20E080000ULL && aligned < 0x20E090000ULL) {
+    // device PS registers (including APCIE/S3E at +0x80230) in the 4 KiB bank
+    // 0x20E080000..0x20E080FFF. Keep 0x20E081000..0x20E08FFFF (thermal/misc/powergate)
+    // untouched so non-PS registers and temp-sensors are not corrupted.
+    if (aligned >= 0x20E080000ULL && aligned < 0x20E081000ULL) {
         return true;
     }
-    if (aligned >= kD10ApPmgrBase + 0x80000ULL && aligned < kD10ApPmgrBase + 0x90000ULL) {
+    if (aligned >= kD10ApPmgrBase + 0x80000ULL && aligned < kD10ApPmgrBase + 0x81000ULL) {
         return true;
     }
     if (pmgrBase != 0ULL && pmgrSize > 0x80000ULL) {
-        const uint64_t psEnd = pmgrBase + ((pmgrSize < 0x90000ULL) ? pmgrSize : 0x90000ULL);
+        const uint64_t psEnd = pmgrBase + ((pmgrSize < 0x81000ULL) ? pmgrSize : 0x81000ULL);
         if (aligned >= pmgrBase + 0x80000ULL && aligned < psEnd) {
             return true;
         }
@@ -103,7 +106,7 @@ inline bool isPmgrPsRegAddr(uint64_t aligned, uint64_t pmgrBase, uint64_t pmgrSi
 } // namespace
 
 uint64_t ParavirtStubRegistry::handleMmioRead(uint64_t paddr, uint8_t sizeBytes) {
-    // 1. Apple T8010 PMGR Power & Clock Gate (0x20E000000..0x20E0FFFFF / DT region)
+    // 1. Apple T8010 PMGR Power & Clock Gate (0x20E020000..0x20E0FFFFF / DT end)
     if (isPmgrWindowAddr(paddr, pmgrBase_, pmgrSize_)) {
         intercepts_++;
         const uint64_t aligned = paddr & ~0x3ULL;
@@ -112,9 +115,10 @@ uint64_t ParavirtStubRegistry::handleMmioRead(uint64_t paddr, uint8_t sizeBytes)
             if (it != pmgrScratch_.end()) {
                 return it->second;
             }
-            // Initial PS state must be converged ([7:4] ACTUAL_PS == [3:0] TARGET_PS = 0xF, busy=0)
-            // so AppleT8010PMGR's `EOR W8, W0, W0, LSR #4; TST W8, #0xF` loop exits cleanly.
-            return isPmgrPsRegAddr(wAligned, pmgrBase_, pmgrSize_) ? 0x000000FFU : 0x00000F0FU;
+            // Initial unread PS state starts clean OFF & converged ([7:4] ACTUAL_PS == [3:0] TARGET_PS == 0,
+            // busy=0) rather than 0x000000FFU, preventing AppleT8010PMGR::REQUIRE mismatches against
+            // refcount=0 unpowered devices while still exiting the `EOR W8, W0, W0, LSR #4` loop cleanly.
+            return isPmgrPsRegAddr(wAligned, pmgrBase_, pmgrSize_) ? 0x00000000U : 0x00000F0FU;
         };
         const uint32_t lo = readWord(aligned);
         if (sizeBytes == 8U) {
@@ -218,7 +222,7 @@ bool ParavirtStubRegistry::handleMmioWrite(uint64_t paddr, uint64_t value, uint8
                 auto it = pmgrScratch_.find(aligned);
                 const uint32_t cur = (it != pmgrScratch_.end())
                     ? it->second
-                    : (isPmgrPsRegAddr(aligned, pmgrBase_, pmgrSize_) ? 0x000000FFU : 0x00000F0FU);
+                    : (isPmgrPsRegAddr(aligned, pmgrBase_, pmgrSize_) ? 0x00000000U : 0x00000F0FU);
                 nextVal = (cur & ~mask) | ((nextVal << shift) & mask);
             }
             writePmgrWord(aligned, nextVal);

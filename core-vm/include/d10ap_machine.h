@@ -540,6 +540,14 @@ private:
     std::atomic<uint32_t> globalExclOwnerCpu_{0};
     std::atomic<uint32_t> recentUniquePcCount_{0};
     std::atomic<bool> cpu0WfiSleeping_{false};
+    // Diagnostic probe (AppleEmbeddedPCIE::start 0x..592d8 wait / 0x..59334 lookUp). stage: 0 none,
+    // 1 waitForMatchingService called, 2 returned, 3 InterruptControllerName read, 4 lookUpInterruptController called, 5 returned.
+    std::atomic<uint8_t> apcieProbeStage_{0};
+    std::atomic<uint8_t> apcieProbeDumps_{0};
+    uint64_t apcieProbeVal_[6]{};
+    char apcieProbeName_[64]{};
+    void probeApcieStart(Arm64VcpuState& cpu);
+    void dumpApcieProbe();
     std::atomic<uint64_t> watchdogLastInsns_{0};
     std::atomic<uint64_t> watchdogLastSampleMs_{0};
     std::atomic<bool> springBoardReady_{false};

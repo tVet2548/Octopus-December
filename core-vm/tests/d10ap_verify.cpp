@@ -5471,6 +5471,17 @@ int main() {
             assert(armIoRamY != nullptr && !armIoRamY->children.empty());
             const auto* phyParamsY = findProp(armIoRamY->children[0], "phy-params");
             assert(phyParamsY != nullptr && phyParamsY->val.empty());
+            const DtNode* chosenRamY = nullptr;
+            for (const auto& c : dtRamRootY.children) {
+                const auto* nm = findProp(c, "name");
+                if (nm && std::string(reinterpret_cast<const char*>(nm->val.data())) == "chosen") {
+                    chosenRamY = &c;
+                    break;
+                }
+            }
+            assert(chosenRamY != nullptr);
+            const auto* bootArgsY = findProp(*chosenRamY, "boot-args");
+            assert(bootArgsY != nullptr && std::string(reinterpret_cast<const char*>(bootArgsY->val.data())) == "serial=3 debug=0x8 apcie=0x3");
         }
 
         // ARM64 guest verifies ECAM Bus 0 Root Port -> secondaryBus=1 -> ECAM Bus 1 s3e (0x018002)

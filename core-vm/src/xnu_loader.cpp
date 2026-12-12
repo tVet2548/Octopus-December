@@ -282,6 +282,8 @@ struct DeviceTreeSummary {
     uint64_t wdtRegPhys = 0;
     uint64_t wdtRegSize = 0;
     bool hasPmgrNode = false;
+    uint64_t pmgrRegPhys = 0;
+    uint64_t pmgrRegSize = 0;
     uint32_t pmgrBridgeCount = 0;
     uint32_t pmgrOptionalBridgeMaskBefore = 0;
     uint32_t pmgrOptionalBridgeMaskAfter = 0;
@@ -784,10 +786,18 @@ std::vector<DtApcieRangeWindow> parseApcieRangesProp(const DtNode& armIoNode, co
     }
 
     if ((n % 24U) == 0U) {
-        // 3 x 64-bit: (pci64, cpu64, sz64)
+        // 3 x 64-bit: (pci64, cpu64, sz64), also handling Apple DT [hi32, lo32] PCI cell order
+        // (e.g. pci=[0x00000006, 0x20000000] -> cpu=0x620000000, sz=0x1a0000000)
         auto cand = tryStride(24U, [](const uint8_t* p, uint32_t& flags, uint64_t& pci, uint64_t& cpu, uint64_t& sz) {
             flags = 0x02000000U;
-            pci = readLe64(p);
+            const uint64_t rawPciLe = readLe64(p);
+            const uint32_t pciCell0 = readLe32(p);
+            const uint32_t pciCell1 = readLe32(p + 4U);
+            if (rawPciLe >= 0x10000000000ULL && pciCell0 <= 0xFFFFU && pciCell1 != 0U) {
+                pci = (static_cast<uint64_t>(pciCell0) << 32) | pciCell1;
+            } else {
+                pci = rawPciLe;
+            }
             cpu = readLe64(p + 8U);
             sz = readLe64(p + 16U);
         });
@@ -925,6 +935,7 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
 
     if (isPmgrDeviceNode(nodeName, compatList)) {
         out.hasPmgrNode = true;
+        resolveArmIoRegRegion(armIoRoot, node, out.pmgrRegPhys, out.pmgrRegSize);
         uint32_t bridgeCount = 0U;
         if (const DtProperty* pBridges = findDtProp(node, "#bridges")) {
             bridgeCount = static_cast<uint32_t>(readDtUint(*pBridges));
@@ -2963,6 +2974,8 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                     result.wdtRegPhys = dtSum.wdtRegPhys;
                     result.wdtRegSize = dtSum.wdtRegSize;
                     result.hasPmgrNode = dtSum.hasPmgrNode;
+                    result.pmgrRegPhys = dtSum.pmgrRegPhys;
+                    result.pmgrRegSize = dtSum.pmgrRegSize;
                     result.pmgrBridgeCount = dtSum.pmgrBridgeCount;
                     result.pmgrOptionalBridgeMaskBefore = dtSum.pmgrOptionalBridgeMaskBefore;
                     result.pmgrOptionalBridgeMaskAfter = dtSum.pmgrOptionalBridgeMaskAfter;
@@ -3301,6 +3314,10 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
                         if (result.pmgrMcxFastCpuFreqMhz > 0U) {
                             oss << ",mcxFastMHz=" << result.pmgrMcxFastCpuFreqMhz
                                 << "(state=" << (result.pmgrMcxFastStateFound ? "OK" : "MISSING") << ")";
+                        }
+                        if (result.pmgrRegPhys != 0ULL) {
+                            oss << ",reg=0x" << std::hex << result.pmgrRegPhys
+                                << "+0x" << result.pmgrRegSize << std::dec;
                         }
                         oss << ")";
                     } else {

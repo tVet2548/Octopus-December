@@ -4722,7 +4722,197 @@ int main() {
         std::cout << "Part U DT MMIO Priority + T8010 DART Direct-L2 DMA + APCIE PORT_STATUS/PERST + EP PMCSR + 20B arm-io ranges OK\n";
     }
 
+    // Part V: AppleT8010PMGR 0x80230 (0x20E080230 APCIE/S3E) PS convergence, 0x80000..0x8FFFF range,
+    // temp-sensor non-shadowing when /arm-io/pmgr is present, and 24B apcie/ranges [hi32, lo32] decoding
+    {
+        std::vector<uint8_t> apcieRegPropV;
+        appendLe64(apcieRegPropV, 0x610000000ULL);
+        appendLe64(apcieRegPropV, 0x01000000ULL);
+
+        // Real T8010 24B apcie/ranges layout: [pci_hi=6, pci_lo=0x20000000, cpu64=0x620000000, sz64=0x1a0000000]
+        std::vector<uint8_t> apcieRanges24V;
+        appendLe32(apcieRanges24V, 0x00000006U);
+        appendLe32(apcieRanges24V, 0x20000000U);
+        appendLe64(apcieRanges24V, 0x620000000ULL);
+        appendLe64(apcieRanges24V, 0x1A0000000ULL);
+
+        DtNode pmgrV;
+        pmgrV.props = {
+            {"name", makeBytes("pmgr")},
+            {"compatible", makeBytes("pmgr,t8010\0pmgr,s5l8960x")},
+            {"reg", makeU64Pair(0x0E000000ULL, 0x100000ULL)},
+        };
+        DtNode tempNodeV;
+        tempNodeV.props = {
+            {"name", makeBytes("temp-sensor0")},
+            {"compatible", makeBytes("temp-sensor,t700x")},
+            {"reg", makeU64Pair(0x0E080000ULL, 0x1000ULL)},
+        };
+        DtNode aicV;
+        aicV.props = {
+            {"name", makeBytes("aic")},
+            {"compatible", makeBytes("aic,t8010")},
+            {"reg", makeU64Pair(0x0E100000ULL, 0x8000ULL)},
+        };
+        DtNode apcieV;
+        apcieV.props = {
+            {"name", makeBytes("apcie")},
+            {"compatible", makeBytes("apcie,t8010")},
+            {"reg", apcieRegPropV},
+            {"ranges", apcieRanges24V},
+        };
+        DtNode armIoV;
+        armIoV.props = {
+            {"name", makeBytes("arm-io")},
+            {"ranges", makeRangesEntry(0ULL, 0x200000000ULL, 0x20000000ULL)},
+        };
+        armIoV.children = {pmgrV, tempNodeV, aicV, apcieV};
+
+        DtNode rootV;
+        rootV.props = root.props;
+        rootV.children = {cpus, chosen, armIoV};
+
+        std::vector<uint8_t> dtBlobV;
+        serializeDt(rootV, dtBlobV);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobV.data()), static_cast<std::streamsize>(dtBlobV.size()));
+        }
+
+        const LoadedXnuImage imgV = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgV.ok);
+        assert(imgV.hasPmgrNode);
+        assert(imgV.pmgrRegPhys == 0x20E000000ULL);
+        assert(imgV.pmgrRegSize == 0x100000ULL);
+        assert(imgV.aicRegPhys == 0x20E100000ULL);
+        assert(imgV.apcieRanges.size() == 1U);
+        assert(imgV.apcieRanges[0].pciBase == 0x620000000ULL);
+        assert(imgV.apcieRanges[0].cpuBase == 0x620000000ULL);
+        assert(imgV.apcieRanges[0].sizeBytes == 0x1A0000000ULL);
+
+        std::vector<uint32_t> code;
+        std::vector<size_t> failSites;
+        auto expectEq32 = [&](uint32_t expected) {
+            emitMov64H(code, 1U, expected);
+            code.push_back(0x6B01001FU); // CMP W0, W1
+            failSites.push_back(code.size());
+            code.push_back(0U);
+        };
+        std::vector<size_t> eqFailSites;
+        auto pushPollWithFailTracking = [&](uint32_t baseReg, uint32_t offset) {
+            emitMov64H(code, 12U, 16ULL);
+            const size_t loopTop = code.size();
+            code.push_back(0x7100058CU); // SUBS W12, W12, #1
+            eqFailSites.push_back(code.size());
+            code.push_back(0U);
+            code.push_back(emitLdrWH(0U, baseReg, offset));
+            code.push_back(0x4A401008U); // EOR W8, W0, W0, LSR #4
+            code.push_back(0x72000D1FU); // TST W8, #0xF
+            code.push_back(emitBccH(code.size(), loopTop, 1U)); // B.NE loopTop
+        };
+
+        emitMov64H(code, 19U, 0x20A0C0020ULL); // UART0
+        emitMov64H(code, 20U, 0x20E080000ULL); // T8010 PMGR PS block base (0x20E000000 + 0x80000)
+
+        // 1) Initial unread 0x20E080230 must already have ACTUAL_PS [7:4] == TARGET_PS [3:0]
+        code.push_back(emitLdrWH(0U, 20U, 0x0230U));
+        code.push_back(0x4A401008U); // EOR W8, W0, W0, LSR #4
+        code.push_back(0x72000D1FU); // TST W8, #0xF
+        failSites.push_back(code.size());
+        code.push_back(0U);
+
+        // 2) Write power-off + pending bit 30 (0x40000000) to 0x20E080230, exit 0xfffffff006b0f824 poll, check 0x00000000
+        emitMov64H(code, 2U, 0x40000000ULL);
+        code.push_back(emitStrWH(2U, 20U, 0x0230U));
+        pushPollWithFailTracking(20U, 0x0230U);
+        expectEq32(0x00000000U);
+
+        // 3) Write APCIE/S3E power-on + pending bit 30 (0x4000000F) to 0x20E080230, exit poll, check 0x000000FF
+        emitMov64H(code, 2U, 0x4000000FULL);
+        code.push_back(emitStrWH(2U, 20U, 0x0230U));
+        pushPollWithFailTracking(20U, 0x0230U);
+        expectEq32(0x000000FFU);
+
+        // 4) Verify neighboring 0x80000..0x8FFFF PS regs (0x20E080000, 0x20E080238, 0x20E08FFFC) converge cleanly
+        emitMov64H(code, 2U, 0x40000005ULL);
+        code.push_back(emitStrWH(2U, 20U, 0x0000U));
+        pushPollWithFailTracking(20U, 0x0000U);
+        expectEq32(0x00000055U);
+
+        emitMov64H(code, 2U, 0x4000000FULL);
+        code.push_back(emitStrWH(2U, 20U, 0x0238U));
+        pushPollWithFailTracking(20U, 0x0238U);
+        expectEq32(0x000000FFU);
+
+        emitMov64H(code, 21U, 0x20E08FFFCULL);
+        emitMov64H(code, 2U, 0x40000003ULL);
+        code.push_back(emitStrWH(2U, 21U, 0x0000U));
+        pushPollWithFailTracking(21U, 0x0000U);
+        expectEq32(0x00000033U);
+
+        // 5) Verify PLL reg 0x20E06014C keeps [7:4] unmodified
+        emitMov64H(code, 22U, 0x20E06014CULL);
+        emitMov64H(code, 2U, 0x82000001ULL);
+        code.push_back(emitStrWH(2U, 22U, 0x0000U));
+        code.push_back(emitLdrWH(0U, 22U, 0x0000U));
+        expectEq32(0x80000001U);
+
+        // Print "V0\n"
+        code.push_back(0xD2800ACAU); // 'V'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        code.push_back(0xD280060AU); // '0'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        code.push_back(0xD280014AU); // '\n'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        const size_t vOkWfi = code.size();
+        code.push_back(0xD503207FU);
+        code.push_back(emitBH(code.size(), vOkWfi));
+
+        const size_t vFailIdx = code.size();
+        for (size_t site : failSites) {
+            code[site] = emitBccH(site, vFailIdx, 1U); // B.NE
+        }
+        for (size_t site : eqFailSites) {
+            code[site] = emitBccH(site, vFailIdx, 0U); // B.EQ
+        }
+        code.push_back(0xD28008CAU); // 'F'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        code.push_back(0xD280014AU);
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        const size_t vFailWfi = code.size();
+        code.push_back(0xD503207FU);
+        code.push_back(emitBH(code.size(), vFailWfi));
+
+        const auto vMachO = buildMiniArm64MachO(code);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(vMachO.data()), static_cast<std::streamsize>(vMachO.size()));
+        }
+        assert(vm.start(cfg));
+        bool sawV0 = false;
+        for (int i = 0; i < 60; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] F")) {
+                    std::cerr << "ARM64 Part V T8010 PMGR 0x80230 PS regression hit FAIL branch: " << l << "\n";
+                    return 1;
+                }
+                if (endsWith(l, "] V0")) {
+                    sawV0 = true;
+                    break;
+                }
+            }
+            if (sawV0) break;
+        }
+        assert(sawV0);
+        vm.stop();
+        std::cout << "Part V AppleT8010PMGR 0x80230 (0x20E080230 PS convergence + 0x80000..0x8FFFF + temp-sensor non-shadow + 24B apcie ranges) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK, ScalarFpCompareSelect OK, AppleEmbeddedPcieNvmeDartCow OK, IoMobileFramebufferDisp0 OK, AppleT700XTempSensor OK, RootfsDiscoveryAndStorage OK, T8010DartDirectL2AndApciePriority OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK, ScalarFpCompareSelect OK, AppleEmbeddedPcieNvmeDartCow OK, IoMobileFramebufferDisp0 OK, AppleT700XTempSensor OK, RootfsDiscoveryAndStorage OK, T8010DartDirectL2AndApciePriority OK, AppleT8010Pmgr0x80230PsConvergence OK\n";
     return 0;
 }

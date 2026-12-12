@@ -664,6 +664,9 @@ bool D10ApMachine::start(const VmBootConfig& cfg) {
     }
 
     paravirtStubs_.reset(cfg.dummyStubsEnabled, cfg.hostWifiSlirp);
+    if (loadedKernel_.hasPmgrNode && loadedKernel_.pmgrRegPhys != 0ULL) {
+        paravirtStubs_.setPmgrRegion(loadedKernel_.pmgrRegPhys, loadedKernel_.pmgrRegSize);
+    }
     slirp_.reset();
     slirp_.setEnabled(cfg.hostWifiSlirp);
 
@@ -1129,6 +1132,9 @@ SnapshotResult D10ApMachine::loadSnapshot(const std::string& snapshotPath, const
     openStorageBackingFiles();
     initHardwareFromDt();
     paravirtStubs_.reset(cfg.dummyStubsEnabled, cfg.hostWifiSlirp);
+    if (loadedKernel_.hasPmgrNode && loadedKernel_.pmgrRegPhys != 0ULL) {
+        paravirtStubs_.setPmgrRegion(loadedKernel_.pmgrRegPhys, loadedKernel_.pmgrRegSize);
+    }
     slirp_.reset();
     slirp_.setEnabled(cfg.hostWifiSlirp);
 
@@ -2316,6 +2322,16 @@ uint64_t D10ApMachine::resolveNvmeBar0CpuBaseLocked() const {
     }
     if (pciAddr >= kD10ApSocMmioBase && pciAddr < kGuestDramBase) {
         return pciAddr;
+    }
+    if (pciAddr != 0ULL && pciAddr < 0x100000000ULL) {
+        for (const auto& r : apcieState_.ranges) {
+            const uint64_t pciLow = r.pciBase & 0xFFFFFFFFULL;
+            if (r.sizeBytes >= 0x10000ULL &&
+                pciAddr >= pciLow &&
+                pciAddr + 0x10000ULL <= pciLow + r.sizeBytes) {
+                return r.cpuBase + (pciAddr - pciLow);
+            }
+        }
     }
     return 0ULL;
 }
@@ -3779,14 +3795,21 @@ uint64_t D10ApMachine::readPhysicalAtPa(uint64_t paddr, uint8_t sizeBytes, const
         uint64_t hitDispOff = 0ULL;
         size_t hitTempIdx = SIZE_MAX;
         uint64_t hitTempOff = 0ULL;
+        const uint64_t pmgrPsStart = (loadedKernel_.hasPmgrNode)
+            ? ((loadedKernel_.pmgrRegPhys != 0ULL) ? (loadedKernel_.pmgrRegPhys + 0x80000ULL) : 0x20E080000ULL)
+            : 0ULL;
+        const bool isPmgrPsOverride = loadedKernel_.hasPmgrNode &&
+            paddr >= pmgrPsStart && paddr < pmgrPsStart + 0x10000ULL;
         {
             std::lock_guard<std::mutex> ioLock(ioMutex_);
-            for (size_t i = 0; i < tempSensors_.size(); ++i) {
-                const auto& ts = tempSensors_[i];
-                if (paddr >= ts.physBase && paddr < ts.physBase + ts.sizeBytes) {
-                    hitTempIdx = i;
-                    hitTempOff = paddr - ts.physBase;
-                    break;
+            if (!isPmgrPsOverride) {
+                for (size_t i = 0; i < tempSensors_.size(); ++i) {
+                    const auto& ts = tempSensors_[i];
+                    if (paddr >= ts.physBase && paddr < ts.physBase + ts.sizeBytes) {
+                        hitTempIdx = i;
+                        hitTempOff = paddr - ts.physBase;
+                        break;
+                    }
                 }
             }
             if (hitTempIdx == SIZE_MAX) {
@@ -3981,14 +4004,21 @@ void D10ApMachine::writePhysicalAtPa(uint64_t paddr, uint64_t value, uint8_t siz
         uint64_t hitDispOff = 0ULL;
         size_t hitTempIdx = SIZE_MAX;
         uint64_t hitTempOff = 0ULL;
+        const uint64_t pmgrPsStart = (loadedKernel_.hasPmgrNode)
+            ? ((loadedKernel_.pmgrRegPhys != 0ULL) ? (loadedKernel_.pmgrRegPhys + 0x80000ULL) : 0x20E080000ULL)
+            : 0ULL;
+        const bool isPmgrPsOverride = loadedKernel_.hasPmgrNode &&
+            paddr >= pmgrPsStart && paddr < pmgrPsStart + 0x10000ULL;
         {
             std::lock_guard<std::mutex> ioLock(ioMutex_);
-            for (size_t i = 0; i < tempSensors_.size(); ++i) {
-                const auto& ts = tempSensors_[i];
-                if (paddr >= ts.physBase && paddr < ts.physBase + ts.sizeBytes) {
-                    hitTempIdx = i;
-                    hitTempOff = paddr - ts.physBase;
-                    break;
+            if (!isPmgrPsOverride) {
+                for (size_t i = 0; i < tempSensors_.size(); ++i) {
+                    const auto& ts = tempSensors_[i];
+                    if (paddr >= ts.physBase && paddr < ts.physBase + ts.sizeBytes) {
+                        hitTempIdx = i;
+                        hitTempOff = paddr - ts.physBase;
+                        break;
+                    }
                 }
             }
             if (hitTempIdx == SIZE_MAX) {

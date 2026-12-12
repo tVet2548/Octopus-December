@@ -54,24 +54,79 @@ void ParavirtStubRegistry::reset(bool stubsEnabled, bool slirpWifiEnabled) {
     enabled_ = stubsEnabled;
     slirpWifiEnabled_ = slirpWifiEnabled;
     intercepts_ = 0;
+    pmgrBase_ = kD10ApPmgrBase;
+    pmgrSize_ = kD10ApPmgrSize;
     pmgrScratch_.clear();
     socMmioScratch_.clear();
 }
 
+void ParavirtStubRegistry::setPmgrRegion(uint64_t physBase, uint64_t sizeBytes) {
+    if (physBase != 0ULL) {
+        pmgrBase_ = physBase;
+        pmgrSize_ = (sizeBytes >= 0x10000ULL) ? sizeBytes : 0x100000ULL;
+    } else {
+        pmgrBase_ = kD10ApPmgrBase;
+        pmgrSize_ = kD10ApPmgrSize;
+    }
+}
+
+namespace {
+
+inline bool isPmgrWindowAddr(uint64_t paddr, uint64_t pmgrBase, uint64_t pmgrSize) {
+    const uint64_t dtStart = (pmgrBase != 0ULL) ? pmgrBase : kD10ApPmgrBase;
+    const uint64_t dtEnd = dtStart + ((pmgrSize > 0ULL) ? pmgrSize : kD10ApPmgrSize);
+    const uint64_t winStart = (dtStart < 0x20E000000ULL) ? dtStart : 0x20E000000ULL;
+    const uint64_t winEnd = (dtEnd > 0x20E100000ULL) ? dtEnd : 0x20E100000ULL;
+    return paddr >= winStart && paddr < winEnd;
+}
+
+inline bool isPmgrPsRegAddr(uint64_t aligned, uint64_t pmgrBase, uint64_t pmgrSize) {
+    // Real Apple T8010 DT places /arm-io/pmgr at 0x20E000000 (+0x100000), putting
+    // extended PS registers (including APCIE/S3E at +0x80230) in 0x20E080000..0x20E08FFFF.
+    // Also cover DT-relative [pmgrBase + 0x80000..0x8FFFF] and legacy kD10ApPmgrBase + 0x80000..0x8FFFF,
+    // without touching PLL/clock registers below 0x20E080000 (e.g. 0x20E06014C).
+    if (aligned >= 0x20E080000ULL && aligned < 0x20E090000ULL) {
+        return true;
+    }
+    if (aligned >= kD10ApPmgrBase + 0x80000ULL && aligned < kD10ApPmgrBase + 0x90000ULL) {
+        return true;
+    }
+    if (pmgrBase != 0ULL && pmgrSize > 0x80000ULL) {
+        const uint64_t psEnd = pmgrBase + ((pmgrSize < 0x90000ULL) ? pmgrSize : 0x90000ULL);
+        if (aligned >= pmgrBase + 0x80000ULL && aligned < psEnd) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 uint64_t ParavirtStubRegistry::handleMmioRead(uint64_t paddr, uint8_t sizeBytes) {
-    // 1. Apple T8010 PMGR Power & Clock Gate (0x20E020000..0x20E0FFFFF)
-    if (paddr >= kD10ApPmgrBase && paddr < kD10ApPmgrBase + kD10ApPmgrSize) {
+    // 1. Apple T8010 PMGR Power & Clock Gate (0x20E000000..0x20E0FFFFF / DT region)
+    if (isPmgrWindowAddr(paddr, pmgrBase_, pmgrSize_)) {
         intercepts_++;
         const uint64_t aligned = paddr & ~0x3ULL;
-        auto it = pmgrScratch_.find(aligned);
-        // Mirror requested power target nibble [3:0] into actual state [7:4] and ready bit 31
-        const uint32_t val = (it != pmgrScratch_.end())
-            ? it->second
-            : 0x00000F0FU;
-        if (sizeBytes == 8) {
-            return static_cast<uint64_t>(val) | (static_cast<uint64_t>(val) << 32);
+        auto readWord = [&](uint64_t wAligned) -> uint32_t {
+            auto it = pmgrScratch_.find(wAligned);
+            if (it != pmgrScratch_.end()) {
+                return it->second;
+            }
+            // Initial PS state must be converged ([7:4] ACTUAL_PS == [3:0] TARGET_PS = 0xF, busy=0)
+            // so AppleT8010PMGR's `EOR W8, W0, W0, LSR #4; TST W8, #0xF` loop exits cleanly.
+            return isPmgrPsRegAddr(wAligned, pmgrBase_, pmgrSize_) ? 0x000000FFU : 0x00000F0FU;
+        };
+        const uint32_t lo = readWord(aligned);
+        if (sizeBytes == 8U) {
+            const uint32_t hi = readWord(aligned + 4ULL);
+            return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
         }
-        return val;
+        if (sizeBytes < 4U) {
+            const uint32_t shift = static_cast<uint32_t>((paddr & 3ULL) * 8ULL);
+            const uint32_t mask = (sizeBytes == 1U) ? 0xFFU : 0xFFFFU;
+            return (lo >> shift) & mask;
+        }
+        return lo;
     }
 
     // 2. Apple PMU / GPIO / Battery (0x20E140000)
@@ -101,45 +156,72 @@ uint64_t ParavirtStubRegistry::handleMmioRead(uint64_t paddr, uint8_t sizeBytes)
         }
     }
 
-    // 4. Apple T8010 AMCC / MCC / KTRR (0x200000000..0x2007FFFFF) & WDT / General SoC MMIO
+    // 4. Apple T8010 AMCC / MCC / KTRR (0x200000000..0x2007FFFFF) & WDT / GPIO / General SoC MMIO
     if (paddr >= kD10ApSocMmioBase && paddr < kD10ApSocMmioEnd) {
         intercepts_++;
         const uint64_t aligned = paddr & ~0x3ULL;
-        auto it = socMmioScratch_.find(aligned);
-        if (it != socMmioScratch_.end()) {
-            return it->second;
-        }
-        if (paddr >= kD10ApAmccBase && paddr < kD10ApAmccBase + kD10ApAmccSize) {
-            // Return unlocked/ready non-stalling AMCC defaults unless guest wrote explicit bounds/locks
-            const uint64_t off = paddr - kD10ApAmccBase;
-            if ((off & 0xFFFULL) == 0x680ULL || (off & 0xFFFULL) == 0x684ULL) {
-                return 0ULL; // RORGN_LOCK / KTRR unlocked
+        auto readSocWord = [&](uint64_t wAligned) -> uint32_t {
+            auto it = socMmioScratch_.find(wAligned);
+            if (it != socMmioScratch_.end()) {
+                return static_cast<uint32_t>(it->second & 0xFFFFFFFFULL);
             }
-            return 0ULL;
+            if (wAligned >= kD10ApAmccBase && wAligned < kD10ApAmccBase + kD10ApAmccSize) {
+                const uint64_t off = wAligned - kD10ApAmccBase;
+                if ((off & 0xFFFULL) == 0x680ULL || (off & 0xFFFULL) == 0x684ULL) {
+                    return 0U; // RORGN_LOCK / KTRR unlocked
+                }
+            }
+            return 0U;
+        };
+        const uint32_t lo = readSocWord(aligned);
+        if (sizeBytes == 8U) {
+            const uint32_t hi = readSocWord(aligned + 4ULL);
+            return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
         }
-        return 0ULL;
+        if (sizeBytes < 4U) {
+            const uint32_t shift = static_cast<uint32_t>((paddr & 3ULL) * 8ULL);
+            const uint32_t mask = (sizeBytes == 1U) ? 0xFFU : 0xFFFFU;
+            return (lo >> shift) & mask;
+        }
+        return lo;
     }
 
     return 0ULL;
 }
 
 bool ParavirtStubRegistry::handleMmioWrite(uint64_t paddr, uint64_t value, uint8_t sizeBytes) {
-    if (paddr >= kD10ApPmgrBase && paddr < kD10ApPmgrBase + kD10ApPmgrSize) {
+    if (isPmgrWindowAddr(paddr, pmgrBase_, pmgrSize_)) {
         intercepts_++;
         const uint64_t aligned = paddr & ~0x3ULL;
-        const uint64_t off = aligned - kD10ApPmgrBase;
-        uint32_t nextVal = static_cast<uint32_t>(value);
-        // Mirror requested power target nibble [3:0] into actual state [7:4] for PMGR PS registers
-        // (0x80000..0x8FFFF relative to 0x20E020000, e.g. 0x20E0A0230), without corrupting
-        // low bits of PLL/clock registers (0x40000..0x7FFFF).
-        if (off >= 0x80000ULL && off < 0x90000ULL) {
-            const uint32_t target = nextVal & 0xFU;
-            nextVal = (nextVal & ~0xF0U) | (target << 4);
-        }
-        // Clear self-clearing PMGR busy/pending status bits (bit 30 = PS/PLL/clk pending, bit 25 = bypass/update).
-        nextVal &= ~((1U << 30) | (1U << 25));
-        if (pmgrScratch_.size() < 4096U || pmgrScratch_.count(aligned) > 0) {
-            pmgrScratch_[aligned] = nextVal;
+        auto writePmgrWord = [&](uint64_t wAligned, uint32_t nextVal) {
+            // Mirror requested TARGET_PS nibble [3:0] into ACTUAL_PS [7:4] for PMGR PS registers
+            // (0x80000..0x8FFFF relative to DT PMGR base or 0x20E020000), without corrupting
+            // low bits of PLL/clock registers (< 0x20E080000, e.g. 0x20E06014C).
+            if (isPmgrPsRegAddr(wAligned, pmgrBase_, pmgrSize_)) {
+                const uint32_t target = nextVal & 0xFU;
+                nextVal = (nextVal & ~0xF0U) | (target << 4);
+            }
+            // Clear self-clearing PMGR busy/pending status bits (bit 30 = PS/PLL/clk pending, bit 25 = bypass/update).
+            nextVal &= ~((1U << 30) | (1U << 25));
+            if (pmgrScratch_.size() < 4096U || pmgrScratch_.count(wAligned) > 0) {
+                pmgrScratch_[wAligned] = nextVal;
+            }
+        };
+        if (sizeBytes == 8U) {
+            writePmgrWord(aligned, static_cast<uint32_t>(value & 0xFFFFFFFFULL));
+            writePmgrWord(aligned + 4ULL, static_cast<uint32_t>((value >> 32) & 0xFFFFFFFFULL));
+        } else {
+            uint32_t nextVal = static_cast<uint32_t>(value & 0xFFFFFFFFULL);
+            if (sizeBytes < 4U) {
+                const uint32_t shift = static_cast<uint32_t>((paddr & 3ULL) * 8ULL);
+                const uint32_t mask = ((sizeBytes == 1U) ? 0xFFU : 0xFFFFU) << shift;
+                auto it = pmgrScratch_.find(aligned);
+                const uint32_t cur = (it != pmgrScratch_.end())
+                    ? it->second
+                    : (isPmgrPsRegAddr(aligned, pmgrBase_, pmgrSize_) ? 0x000000FFU : 0x00000F0FU);
+                nextVal = (cur & ~mask) | ((nextVal << shift) & mask);
+            }
+            writePmgrWord(aligned, nextVal);
         }
         return true;
     }
@@ -157,19 +239,34 @@ bool ParavirtStubRegistry::handleMmioWrite(uint64_t paddr, uint64_t value, uint8
     if (paddr >= kD10ApSocMmioBase && paddr < kD10ApSocMmioEnd) {
         intercepts_++;
         const uint64_t aligned = paddr & ~0x3ULL;
-        uint64_t nextVal = (sizeBytes == 8) ? value : (value & 0xFFFFFFFFULL);
-        // Apple T8010 ACC DVFM / perf-state control registers (0x202000000..0x203FFFFFF):
-        // clear self-clearing busy bits polled by AppleT8010PMGR while preserving enable/config bits.
-        if (paddr >= 0x202000000ULL && paddr < 0x204000000ULL) {
-            const uint64_t accOff = aligned & 0xFFFFFFULL;
-            if (accOff == 0x00F20020ULL) {
-                nextVal &= ~((1ULL << 31) | (1ULL << 7) | (1ULL << 6) | (1ULL << 5));
-            } else if (accOff == 0x00410020ULL) {
-                nextVal &= ~(1ULL << 11);
+        auto writeSocWord = [&](uint64_t wAligned, uint32_t nextVal) {
+            // Apple T8010 ACC DVFM / perf-state control registers (0x202000000..0x203FFFFFF):
+            // clear self-clearing busy bits polled by AppleT8010PMGR while preserving enable/config bits.
+            if (wAligned >= 0x202000000ULL && wAligned < 0x204000000ULL) {
+                const uint64_t accOff = wAligned & 0xFFFFFFULL;
+                if (accOff == 0x00F20020ULL) {
+                    nextVal &= ~((1U << 31) | (1U << 7) | (1U << 6) | (1U << 5));
+                } else if (accOff == 0x00410020ULL) {
+                    nextVal &= ~(1U << 11);
+                }
             }
-        }
-        if (socMmioScratch_.size() < 4096U || socMmioScratch_.count(aligned) > 0) {
-            socMmioScratch_[aligned] = nextVal;
+            if (socMmioScratch_.size() < 4096U || socMmioScratch_.count(wAligned) > 0) {
+                socMmioScratch_[wAligned] = nextVal;
+            }
+        };
+        if (sizeBytes == 8U) {
+            writeSocWord(aligned, static_cast<uint32_t>(value & 0xFFFFFFFFULL));
+            writeSocWord(aligned + 4ULL, static_cast<uint32_t>((value >> 32) & 0xFFFFFFFFULL));
+        } else {
+            uint32_t nextVal = static_cast<uint32_t>(value & 0xFFFFFFFFULL);
+            if (sizeBytes < 4U) {
+                const uint32_t shift = static_cast<uint32_t>((paddr & 3ULL) * 8ULL);
+                const uint32_t mask = ((sizeBytes == 1U) ? 0xFFU : 0xFFFFU) << shift;
+                auto it = socMmioScratch_.find(aligned);
+                const uint32_t cur = (it != socMmioScratch_.end()) ? static_cast<uint32_t>(it->second) : 0U;
+                nextVal = (cur & ~mask) | ((nextVal << shift) & mask);
+            }
+            writeSocWord(aligned, nextVal);
         }
         return true;
     }

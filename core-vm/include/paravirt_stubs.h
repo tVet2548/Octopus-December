@@ -35,8 +35,9 @@ struct ParavirtStubSummary {
 class ParavirtStubRegistry {
 public:
     void reset(bool stubsEnabled, bool slirpWifiEnabled);
+    void setPmgrRegion(uint64_t physBase, uint64_t sizeBytes);
 
-    /// Handles guest MMIO reads to PMGR (0x20E020000), PMU/GPIO (0x20E140000),
+    /// Handles guest MMIO reads to PMGR (0x20E000000/0x20E020000), PMU/GPIO (0x20E140000),
     /// AMCC/KTRR/WDT SoC MMIO (0x200000000..0x280000000), and Paravirt Bridge (0x20F000000).
     uint64_t handleMmioRead(uint64_t paddr, uint8_t sizeBytes);
 
@@ -52,6 +53,8 @@ private:
     bool enabled_ = true;
     bool slirpWifiEnabled_ = true;
     uint64_t intercepts_ = 0;
+    uint64_t pmgrBase_ = 0x20E020000ULL;
+    uint64_t pmgrSize_ = 0xE0000ULL;
     std::unordered_map<uint64_t, uint32_t> pmgrScratch_;
     std::unordered_map<uint64_t, uint64_t> socMmioScratch_;
 };

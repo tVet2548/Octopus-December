@@ -546,6 +546,13 @@ private:
     std::atomic<uint8_t> apcieProbeDumps_{0};
     uint64_t apcieProbeVal_[6]{};
     char apcieProbeName_[64]{};
+    std::atomic<uint64_t> apcieProbeLr_{0};   // pending return PC of an in-flight IOService::passiveMatch
+    uint32_t apcieProbePendIdx_{0};
+    uint32_t apcieProbePmN_{0};                // passiveMatch(service, wait_dict) calls seen
+    uint64_t apcieProbePmSvc_[32]{};
+    uint8_t apcieProbePmRet_[32]{};            // 0 false, 1 true, 2 not returned yet
+    uint32_t apcieProbeIcN_{0};
+    uint64_t apcieProbeIc_[4]{};               // IODTInterruptControllerName(x0) nubs (interrupt controllers)
     void probeApcieStart(Arm64VcpuState& cpu);
     void dumpApcieProbe();
     std::atomic<uint64_t> watchdogLastInsns_{0};

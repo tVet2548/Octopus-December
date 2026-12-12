@@ -505,7 +505,7 @@ int main() {
     const auto* ramFwVer = findProp(*ramChosen, "firmware-version");
     assert(ramFwVer && std::string(reinterpret_cast<const char*>(ramFwVer->val.data())) == "iBoot-4076.70.11");
     const auto* ramBootArgs = findProp(*ramChosen, "boot-args");
-    assert(ramBootArgs && std::string(reinterpret_cast<const char*>(ramBootArgs->val.data())) == "-v serial=3 debug=0x14e apcie=0x3");
+    assert(ramBootArgs && std::string(reinterpret_cast<const char*>(ramBootArgs->val.data())) == "-v serial=3 debug=0x14e apcie=0x103");
     const auto* ramDbgEn = findProp(*ramChosen, "debug-enabled");
     assert(ramDbgEn && ramDbgEn->val.size() == 4U && readLe32(ramDbgEn->val.data()) == 1U);
     const auto* ramSecRoot = findProp(*ramChosen, "secure-root-prefix");
@@ -5481,7 +5481,7 @@ int main() {
             }
             assert(chosenRamY != nullptr);
             const auto* bootArgsY = findProp(*chosenRamY, "boot-args");
-            assert(bootArgsY != nullptr && std::string(reinterpret_cast<const char*>(bootArgsY->val.data())) == "serial=3 debug=0x8 apcie=0x3");
+            assert(bootArgsY != nullptr && std::string(reinterpret_cast<const char*>(bootArgsY->val.data())) == "serial=3 debug=0x8 apcie=0x103");
         }
 
         // ARM64 guest verifies ECAM Bus 0 Root Port -> secondaryBus=1 -> ECAM Bus 1 s3e (0x018002)

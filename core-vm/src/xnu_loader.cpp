@@ -3066,8 +3066,8 @@ LoadedXnuImage loadXnuKernelIntoGuestRam(
     }
 
     const std::string bootCmdLine = verboseBoot
-        ? (safeMode ? "-v -x serial=3 debug=0x8 apcie=0x3" : "-v serial=3 debug=0x14e apcie=0x3")
-        : (safeMode ? "-x serial=3 debug=0x8 apcie=0x3" : "serial=3 debug=0x8 apcie=0x3");
+        ? (safeMode ? "-v -x serial=3 debug=0x8 apcie=0x103" : "-v serial=3 debug=0x14e apcie=0x103")
+        : (safeMode ? "-x serial=3 debug=0x8 apcie=0x103" : "serial=3 debug=0x8 apcie=0x103");
 
     // Map real DeviceTree right after kernel image (inside [physBase .. topOfKernelData))
     uint64_t topOff = (kernelLoadOffset + totalKernelSpan + 0x3FFFULL) & ~0x3FFFULL;

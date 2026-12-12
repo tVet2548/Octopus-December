@@ -1807,7 +1807,8 @@ void D10ApMachine::initHardwareFromDt() {
             (b.endpointCompat.find("ans") != std::string::npos) ||
             (b.endpointCompat.find("106b,200") != std::string::npos) ||
             (b.endpointCompat.find("144d,") != std::string::npos) ||
-            ((b.endpointClassCode >> 8) == 0x0108U);
+            ((b.endpointClassCode >> 8) == 0x0108U) ||
+            ((b.endpointClassCode >> 8) == 0x0180U);
         if (isStorageEp && !assignedStorageEp) {
             br.hasNvmeEndpoint = true;
             assignedStorageEp = true;

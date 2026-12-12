@@ -55,10 +55,10 @@ struct DtApcieBridgeInfo {
     uint32_t portIndex = 0;
     uint32_t devNum = 0;
     uint32_t bridgeVendorId = 0x106BU;
-    uint32_t bridgeDeviceId = 0x1001U;
+    uint32_t bridgeDeviceId = 0x1003U;
     uint32_t endpointVendorId = 0x106BU;
     uint32_t endpointDeviceId = 0x2003U;
-    uint32_t endpointClassCode = 0x010802U; // Mass Storage / NVM Express
+    uint32_t endpointClassCode = 0x018002U; // Apple S3E Mass Storage / NVMe (matches IOPCIClassMatch 0x01800200&0xffffff00)
     uint32_t msiVectorOffset = 0;
     uint32_t msiVectorsCount = 0;
     std::string endpointName;

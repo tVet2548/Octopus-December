@@ -3784,7 +3784,7 @@ int main() {
 
         // ECAM Bus 0 Dev 0 Bridge ID & Class
         code.push_back(emitLdrWH(0U, 21U, 0x000U));
-        expectEq32(0x1001106BU);
+        expectEq32(0x1003106BU);
         emitMov64H(code, 2U, 0x00010100ULL); // Pri=0, Sec=1, Sub=1
         code.push_back(emitStrWH(2U, 21U, 0x018U));
         emitMov64H(code, 2U, 0x81008000ULL); // MemBase/Limit
@@ -5354,7 +5354,198 @@ int main() {
         std::cout << "Part X T8010 GPU Fender (0x201D01000 bit 4) + AppleT8010PCIe (+0x4 bit 16, +0x22C bit 0) OK\n";
     }
 
+    // ---- Part Y: Real Apple D10AP 28-byte LE PCI ranges + #msi-vectors + ECAM Bus 0/1 (106b:1003 -> s3e 106b:2003 cls=0x018002) + 64-bit BAR0 @ 0x620000000 ----
+    {
+        auto putLe32Vec = [](std::vector<uint8_t>& v, uint32_t x) {
+            for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFU));
+        };
+        auto putLe64Vec = [&](std::vector<uint8_t>& v, uint64_t x) {
+            putLe32Vec(v, static_cast<uint32_t>(x & 0xFFFFFFFFULL));
+            putLe32Vec(v, static_cast<uint32_t>((x >> 32) & 0xFFFFFFFFULL));
+        };
+        auto makeU32 = [](uint32_t x) {
+            return std::vector<uint8_t>{
+                static_cast<uint8_t>(x & 0xFFU),
+                static_cast<uint8_t>((x >> 8) & 0xFFU),
+                static_cast<uint8_t>((x >> 16) & 0xFFU),
+                static_cast<uint8_t>((x >> 24) & 0xFFU),
+            };
+        };
+        auto makeCStr = [](const char* s) {
+            const size_t len = std::strlen(s);
+            return std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(s), reinterpret_cast<const uint8_t*>(s) + len + 1U);
+        };
+
+        // Exact D10AP /arm-io/apcie ranges from devicetree.d10ap.raw (2 x 28 bytes = 56 bytes)
+        std::vector<uint8_t> d10Ranges;
+        // Entry 0: 64-bit prefetchable mem, pci=0x620000000 -> cpu=0x620000000, size=0x1a0000000
+        putLe32Vec(d10Ranges, 0x43000000U);
+        putLe64Vec(d10Ranges, 0x620000000ULL);
+        putLe64Vec(d10Ranges, 0x620000000ULL);
+        putLe64Vec(d10Ranges, 0x1A0000000ULL);
+        // Entry 1: 32-bit non-prefetchable mem, pci=0xc0000000 -> cpu=0x7c0000000, size=0x40000000
+        putLe32Vec(d10Ranges, 0x02000000U);
+        putLe64Vec(d10Ranges, 0x00000000C0000000ULL);
+        putLe64Vec(d10Ranges, 0x00000007C0000000ULL);
+        putLe64Vec(d10Ranges, 0x0000000040000000ULL);
+
+        std::vector<uint8_t> apcieRegY;
+        putLe64Vec(apcieRegY, 0x610000000ULL); putLe64Vec(apcieRegY, 0x01000000ULL); // ECAM @ 0x610000000
+        putLe64Vec(apcieRegY, 0x600000000ULL); putLe64Vec(apcieRegY, 0x00008000ULL); // Common @ 0x600000000
+
+        DtNode s3eNodeY;
+        s3eNodeY.props = {
+            {"name", makeCStr("s3e")},
+            {"device_type", makeCStr("pcie-device")},
+        };
+        DtNode br0NodeY;
+        br0NodeY.props = {
+            {"name", makeCStr("pci-bridge0")},
+            {"apcie-port", makeU32(0U)},
+            {"#msi-vectors", makeU32(8U)},
+            {"msi-vector-base", makeU32(0U)},
+        };
+        br0NodeY.children = {s3eNodeY};
+
+        DtNode apcieNodeY;
+        apcieNodeY.props = {
+            {"name", makeCStr("apcie")},
+            {"compatible", makeCStr("apcie,t8010")},
+            {"#ports", makeU32(4U)},
+            {"reg", apcieRegY},
+            {"ranges", d10Ranges},
+            {"interrupts", makeU32(0x10EU)},
+        };
+        apcieNodeY.children = {br0NodeY};
+
+        DtNode armIoY;
+        armIoY.props = armIo.props;
+        // Reuse arm-io ranges: 0x0 -> 0x200000000 (so 0x410000000 -> 0x610000000)
+        armIoY.children = {apcieNodeY};
+
+        DtNode rootY;
+        rootY.props = root.props;
+        rootY.children = {cpus, chosen, armIoY};
+
+        std::vector<uint8_t> dtBlobY;
+        serializeDt(rootY, dtBlobY);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobY.data()), static_cast<std::streamsize>(dtBlobY.size()));
+        }
+
+        const LoadedXnuImage imgY = loadXnuKernelIntoGuestRam(
+            tempRoot.string(), ram.data(), ram.size(), kGuestDramBase, false, false);
+        assert(imgY.ok);
+        assert(imgY.hasApcieNode);
+        assert(imgY.apcieEcamBase == 0x610000000ULL);
+        assert(imgY.apcieRanges.size() == 2U);
+        assert(imgY.apcieRanges[0].pciBase == 0x620000000ULL);
+        assert(imgY.apcieRanges[0].cpuBase == 0x620000000ULL);
+        assert(imgY.apcieRanges[0].sizeBytes == 0x1A0000000ULL);
+        assert(imgY.apcieRanges[1].pciBase == 0x0C0000000ULL);
+        assert(imgY.apcieRanges[1].cpuBase == 0x7C0000000ULL);
+        assert(imgY.apcieRanges[1].sizeBytes == 0x040000000ULL);
+        assert(imgY.apcieBridges.size() == 1U);
+        assert(imgY.apcieBridges[0].bridgeVendorId == 0x106BU);
+        assert(imgY.apcieBridges[0].bridgeDeviceId == 0x1003U);
+        assert(imgY.apcieBridges[0].endpointVendorId == 0x106BU);
+        assert(imgY.apcieBridges[0].endpointDeviceId == 0x2003U);
+        assert(imgY.apcieBridges[0].endpointClassCode == 0x018002U);
+        assert(imgY.apcieBridges[0].msiVectorsCount == 8U);
+        assert(imgY.apcieBridges[0].msiVectorOffset == 0U);
+
+        // ARM64 guest verifies ECAM Bus 0 Root Port -> secondaryBus=1 -> ECAM Bus 1 s3e (0x018002)
+        // AND BAR0=0x620000000 mapped through parsed 64-bit range window responds with NVMe CAP/VS!
+        std::vector<uint32_t> code;
+        std::vector<size_t> failSites;
+        auto expectEq32 = [&](uint32_t expected) {
+            emitMov64H(code, 1U, expected);
+            code.push_back(0x6B01001FU);
+            failSites.push_back(code.size());
+            code.push_back(0U);
+        };
+        emitMov64H(code, 19U, 0x20A0C0020ULL); // UART0
+        emitMov64H(code, 21U, 0x610000000ULL); // ECAM
+        // Bus 0 Dev 0 Fn 0: VID:DID == 0x1003106B, Class == 0x06040001
+        code.push_back(emitLdrWH(0U, 21U, 0x000U));
+        expectEq32(0x1003106BU);
+        code.push_back(emitLdrWH(0U, 21U, 0x008U));
+        expectEq32(0x06040001U);
+        // Program primary=0, secondary=1, subordinate=1
+        emitMov64H(code, 0U, 0x00010100ULL);
+        code.push_back(emitStrWH(0U, 21U, 0x018U));
+        // Bus 1 Dev 0 Fn 0: VID:DID == 0x2003106B, Class == 0x01800201 (IONVMeFamily match!)
+        emitMov64H(code, 22U, 0x610100000ULL);
+        code.push_back(emitLdrWH(0U, 22U, 0x000U));
+        expectEq32(0x2003106BU);
+        code.push_back(emitLdrWH(0U, 22U, 0x008U));
+        expectEq32(0x01800201U);
+        // Assign 64-bit BAR0 = 0x620000000 & enable MemEn+BME (cmd=0x6)
+        emitMov64H(code, 0U, 0x20000000ULL);
+        code.push_back(emitStrWH(0U, 22U, 0x010U));
+        emitMov64H(code, 0U, 0x00000006ULL);
+        code.push_back(emitStrWH(0U, 22U, 0x014U));
+        emitMov64H(code, 0U, 0x00000006ULL);
+        code.push_back(emitStrWH(0U, 22U, 0x004U));
+        // Read NVMe VS (offset 0x8) from CPU base 0x620000000 -> 0x00010200 (NVMe 1.2)
+        emitMov64H(code, 23U, 0x620000000ULL);
+        code.push_back(emitLdrWH(0U, 23U, 0x008U));
+        expectEq32(0x00010200U);
+
+        // Print "Y0\n"
+        code.push_back(0xD2800B2AU); // 'Y'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        code.push_back(0xD280060AU); // '0'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        code.push_back(0xD280014AU); // '\n'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        const size_t yOkWfi = code.size();
+        code.push_back(0xD503207FU);
+        code.push_back(emitBH(code.size(), yOkWfi));
+
+        const size_t yFailIdx = code.size();
+        for (size_t site : failSites) {
+            code[site] = emitBccH(site, yFailIdx, 1U); // B.NE
+        }
+        code.push_back(0xD28008CAU); // 'F'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        code.push_back(0xD280014AU);
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        const size_t yFailWfi = code.size();
+        code.push_back(0xD503207FU);
+        code.push_back(emitBH(code.size(), yFailWfi));
+
+        const auto yMachO = buildMiniArm64MachO(code);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(yMachO.data()), static_cast<std::streamsize>(yMachO.size()));
+        }
+        assert(vm.start(cfg));
+        bool sawY0 = false;
+        for (int i = 0; i < 60; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] F")) {
+                    std::cerr << "ARM64 Part Y D10AP APCIE/ECAM/BAR0 regression hit FAIL branch: " << l << "\n";
+                    return 1;
+                }
+                if (endsWith(l, "] Y0")) {
+                    sawY0 = true;
+                    break;
+                }
+            }
+            if (sawY0) break;
+        }
+        assert(sawY0);
+        vm.stop();
+        std::cout << "Part Y D10AP 28-byte LE ranges + #msi-vectors + ECAM Bus 0/1 (106b:1003->106b:2003 cls=0x018002) + BAR0@0x620000000 OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK, ScalarFpCompareSelect OK, AppleEmbeddedPcieNvmeDartCow OK, IoMobileFramebufferDisp0 OK, AppleT700XTempSensor OK, RootfsDiscoveryAndStorage OK, T8010DartDirectL2AndApciePriority OK, AppleT8010Pmgr0x80230PsConvergence OK, AppleT8010PmgrVvfcPcoreSplit OK, T8010GpuFenderAndApcieCtrl OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK, ScalarFpCompareSelect OK, AppleEmbeddedPcieNvmeDartCow OK, IoMobileFramebufferDisp0 OK, AppleT700XTempSensor OK, RootfsDiscoveryAndStorage OK, T8010DartDirectL2AndApciePriority OK, AppleT8010Pmgr0x80230PsConvergence OK, AppleT8010PmgrVvfcPcoreSplit OK, T8010GpuFenderAndApcieCtrl OK, D10ApRangesAndS3eClass018002 OK\n";
     return 0;
 }

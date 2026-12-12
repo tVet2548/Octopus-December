@@ -742,10 +742,11 @@ std::vector<DtApcieRangeWindow> parseApcieRangesProp(const DtNode& armIoNode, co
                 continue; // PCI I/O space (not MMIO aperture)
             }
             const uint64_t cpu = mapCpu(rawCpu);
-            if (isSaneWindow(cpu, sz)) {
+            const bool pciSane = (pciAddr < (1ULL << 48));
+            if (isSaneWindow(cpu, sz) && pciSane) {
                 cand.push_back(DtApcieRangeWindow{flags, pciAddr, cpu, sz});
             } else if (sz != 0ULL) {
-                // Likely misaligned stride if a non-zero entry fails sanity bounds
+                // Likely misaligned stride or swapped PCI address word order
                 cand.clear();
                 return cand;
             }
@@ -754,21 +755,23 @@ std::vector<DtApcieRangeWindow> parseApcieRangesProp(const DtNode& armIoNode, co
     };
 
     if ((n % 28U) == 0U) {
-        // IEEE1275 3-cell PCI + 2-cell CPU + 2-cell size (7 x 4 = 28 bytes)
+        // Apple D10AP IEEE1275 3-cell PCI + 2-cell CPU + 2-cell size (7 x 4 = 28 bytes):
+        // pci (p+4..p+11), cpu (p+12..p+19), and size (p+20..p+27) are stored little-endian low-word first
+        // (e.g. devicetree.d10ap.raw: 0x43000000, 0x20000000, 0x6 -> pci=0x620000000).
         auto cand = tryStride(28U, [](const uint8_t* p, uint32_t& flags, uint64_t& pci, uint64_t& cpu, uint64_t& sz) {
             flags = readLe32(p);
-            const uint32_t pciMid = readLe32(p + 4U);
-            const uint32_t pciLo = readLe32(p + 8U);
-            pci = (static_cast<uint64_t>(pciMid) << 32) | pciLo;
+            pci = readLe64(p + 4U);
             cpu = readLe64(p + 12U);
             sz = readLe64(p + 20U);
         });
         if (!cand.empty()) return cand;
 
-        // Alternate 28-byte: 3-cell PCI stored low-first in (mid, lo)
+        // Fallback: IEEE1275 3-cell PCI stored big-endian (mid, lo)
         cand = tryStride(28U, [](const uint8_t* p, uint32_t& flags, uint64_t& pci, uint64_t& cpu, uint64_t& sz) {
             flags = readLe32(p);
-            pci = readLe64(p + 4U);
+            const uint32_t pciMid = readLe32(p + 4U);
+            const uint32_t pciLo = readLe32(p + 8U);
+            pci = (static_cast<uint64_t>(pciMid) << 32) | pciLo;
             cpu = readLe64(p + 12U);
             sz = readLe64(p + 20U);
         });
@@ -1511,9 +1514,13 @@ void patchArmIoClocksRec(const DtNode& armIoRoot,
             }
             if (const DtProperty* pMsiOff = findDtProp(br, "msi-vector-offset")) {
                 bInfo.msiVectorOffset = static_cast<uint32_t>(readDtUint(*pMsiOff));
+            } else if (const DtProperty* pMsiBase = findDtProp(br, "msi-vector-base")) {
+                bInfo.msiVectorOffset = static_cast<uint32_t>(readDtUint(*pMsiBase));
             }
-            if (const DtProperty* pMsiVecs = findDtProp(br, "msi-vectors")) {
+            if (const DtProperty* pMsiVecs = findDtProp(br, "#msi-vectors")) {
                 bInfo.msiVectorsCount = static_cast<uint32_t>(readDtUint(*pMsiVecs));
+            } else if (const DtProperty* pMsiVecsAlt = findDtProp(br, "msi-vectors")) {
+                bInfo.msiVectorsCount = static_cast<uint32_t>(readDtUint(*pMsiVecsAlt));
             }
             bInfo.interrupts = readDtUint32Array(findDtProp(br, "interrupts"));
             if (!br.children.empty()) {

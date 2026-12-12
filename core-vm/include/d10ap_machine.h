@@ -321,10 +321,10 @@ private:
         uint32_t portIndex = 0U;
         uint32_t devNum = 0U;
         uint16_t bridgeVendorId = 0x106BU;
-        uint16_t bridgeDeviceId = 0x1001U;
+        uint16_t bridgeDeviceId = 0x1003U;
         uint16_t endpointVendorId = 0x106BU;
         uint16_t endpointDeviceId = 0x2003U;
-        uint32_t endpointClassCode = 0x010802U;
+        uint32_t endpointClassCode = 0x018002U;
         uint32_t msiVectorOffset = 0U;
         uint32_t msiVectorsCount = 0U;
         std::vector<uint32_t> interrupts;

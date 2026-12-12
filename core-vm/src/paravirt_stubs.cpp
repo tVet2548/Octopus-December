@@ -169,6 +169,13 @@ uint64_t ParavirtStubRegistry::handleMmioRead(uint64_t paddr, uint8_t sizeBytes)
             if (it != socMmioScratch_.end()) {
                 return static_cast<uint32_t>(it->second & 0xFFFFFFFFULL);
             }
+            if (wAligned >= 0x202000000ULL && wAligned < 0x204000000ULL &&
+                (wAligned & 0xFFFFFFULL) == 0x00F20020ULL) {
+                // iBoot hands off T8010 ACC DVFM control with an active boot P-state in [3:0] (>= 2).
+                // Returning 0 causes AppleT8010PMGR::setPerfStateCPU() to compute ((0 & 0xF) - 2) & 0xFF = 0xFE,
+                // indexing out of bounds in getPerfStateTableIndex() -> readACCReg64() line 1195 panic.
+                return 0x00000002U;
+            }
             if (wAligned >= kD10ApAmccBase && wAligned < kD10ApAmccBase + kD10ApAmccSize) {
                 const uint64_t off = wAligned - kD10ApAmccBase;
                 if ((off & 0xFFFULL) == 0x680ULL || (off & 0xFFFULL) == 0x684ULL) {
@@ -267,7 +274,13 @@ bool ParavirtStubRegistry::handleMmioWrite(uint64_t paddr, uint64_t value, uint8
                 const uint32_t shift = static_cast<uint32_t>((paddr & 3ULL) * 8ULL);
                 const uint32_t mask = ((sizeBytes == 1U) ? 0xFFU : 0xFFFFU) << shift;
                 auto it = socMmioScratch_.find(aligned);
-                const uint32_t cur = (it != socMmioScratch_.end()) ? static_cast<uint32_t>(it->second) : 0U;
+                uint32_t cur = 0U;
+                if (it != socMmioScratch_.end()) {
+                    cur = static_cast<uint32_t>(it->second);
+                } else if (aligned >= 0x202000000ULL && aligned < 0x204000000ULL &&
+                           (aligned & 0xFFFFFFULL) == 0x00F20020ULL) {
+                    cur = 0x00000002U;
+                }
                 nextVal = (cur & ~mask) | ((nextVal << shift) & mask);
             }
             writeSocWord(aligned, nextVal);

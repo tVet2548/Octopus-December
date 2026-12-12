@@ -4923,6 +4923,15 @@ int main() {
         code.push_back(emitLdrWH(0U, 22U, 0x0000U));
         expectEq32(0x80000001U);
 
+        // 8) Verify ACC DVFM reg 0x202F20020 starts at boot P-state 0x2 (preventing AppleT8010PMGR.cpp:1195 OOB)
+        emitMov64H(code, 25U, 0x202F20020ULL);
+        code.push_back(emitLdrWH(0U, 25U, 0x0000U));
+        expectEq32(0x00000002U);
+        emitMov64H(code, 2U, 0x82000003ULL);
+        code.push_back(emitStrWH(2U, 25U, 0x0000U));
+        code.push_back(emitLdrWH(0U, 25U, 0x0000U));
+        expectEq32(0x02000003U);
+
         // Print "V0\n"
         code.push_back(0xD2800ACAU); // 'V'
         code.push_back(emitStrWH(10U, 19U, 0U));

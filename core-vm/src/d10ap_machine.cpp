@@ -4362,6 +4362,7 @@ void D10ApMachine::startWatchdogMonitor(bool springBoardActive) {
                 fatalHaltTriggered_.load(std::memory_order_relaxed)) {
                 return false;
             }
+            dumpApcieProbe();
             const uint64_t nowMs = steadyNowMs();
             const uint64_t curInsns = insnCount_.load(std::memory_order_relaxed);
             const uint64_t prevInsns = watchdogLastInsns_.exchange(curInsns, std::memory_order_relaxed);
@@ -4382,6 +4383,54 @@ void D10ApMachine::startWatchdogMonitor(bool springBoardActive) {
     if (springBoardActive) {
         watchdog_.setSpringBoardPhase(true);
     }
+}
+
+void D10ApMachine::probeApcieStart(Arm64VcpuState& cpu) {
+    uint8_t stage = 0;
+    uint64_t v0 = cpu.x[0];
+    switch (cpu.pc) {
+        case 0xfffffff0064592d8ULL: stage = 1; break;  // bl waitForMatchingService(x0=dict, x1=-1)
+        case 0xfffffff0064592dcULL: stage = 2; break;  // x0 = matched service
+        case 0xfffffff006459308ULL: stage = 3; break;  // x0 = getProperty("InterruptControllerName")
+        case 0xfffffff006459334ULL: stage = 4; v0 = cpu.x[1]; break;  // blr lookUpInterruptController(x1=OSSymbol*)
+        case 0xfffffff006459338ULL: stage = 5; break;  // x0 = controller
+        default: return;
+    }
+    if (stage < apcieProbeStage_.load(std::memory_order_relaxed)) return;
+    apcieProbeVal_[stage] = v0;
+    if (stage == 4) {  // best effort: OSString::string lives at +0x18
+        uint64_t pa = 0, strPtr = 0;
+        uint8_t* hp = nullptr;
+        uint32_t fsc = 0;
+        const uint64_t va = v0 + 0x18ULL;
+        if (translateWithTlb(va, cpu, pa, hp, fsc) && hp != nullptr && (va & 0xFFFULL) <= 0xFF8ULL) {
+            std::memcpy(&strPtr, hp, sizeof(strPtr));
+            const std::string nm = readGuestCString(strPtr, cpu, sizeof(apcieProbeName_) - 1U);
+            std::snprintf(apcieProbeName_, sizeof(apcieProbeName_), "%s", nm.c_str());
+        }
+    }
+    apcieProbeStage_.store(stage, std::memory_order_release);
+}
+
+void D10ApMachine::dumpApcieProbe() {
+    if (apcieProbeDumps_.load(std::memory_order_relaxed) >= 2U) return;
+    apcieProbeDumps_.fetch_add(1U, std::memory_order_relaxed);
+    const uint8_t st = apcieProbeStage_.load(std::memory_order_acquire);
+    static const char* const kWhere[6] = {
+        "never reached AppleEmbeddedPCIE wait", "STUCK in waitForMatchingService",
+        "returned from wait, before property read", "between property read and lookUp",
+        "STUCK in lookUpInterruptController", "lookUp returned (not stuck here)"};
+    char buf[200];
+    std::snprintf(buf, sizeof(buf), "[APCIE_PROBE] stage=%u: %s", st, kWhere[st > 5U ? 5U : st]);
+    DualLogger::instance().log(LogStream::UartKernel, buf);
+    std::snprintf(buf, sizeof(buf), "[APCIE_PROBE] wait_dict=%#llx service=%#llx icname_prop=%#llx",
+                  static_cast<unsigned long long>(apcieProbeVal_[1]), static_cast<unsigned long long>(apcieProbeVal_[2]),
+                  static_cast<unsigned long long>(apcieProbeVal_[3]));
+    DualLogger::instance().log(LogStream::UartKernel, buf);
+    std::snprintf(buf, sizeof(buf), "[APCIE_PROBE] lookup_sym=%#llx name=\"%s\" lookup_ret=%#llx",
+                  static_cast<unsigned long long>(apcieProbeVal_[4]), apcieProbeName_,
+                  static_cast<unsigned long long>(apcieProbeVal_[5]));
+    DualLogger::instance().log(LogStream::UartKernel, buf);
 }
 
 void D10ApMachine::recordTraceEntry(Arm64VcpuState& cpu, uint64_t pc, uint32_t insn) {
@@ -4645,6 +4694,9 @@ void D10ApMachine::runCpuLoop(uint32_t cpuIdx) {
             }
         }
         recordTraceEntry(cpu, cpu.pc, insn);
+        if (__builtin_expect(cpu.pc - 0xfffffff0064592d8ULL <= 0x60ULL, 0)) {
+            probeApcieStart(cpu);
+        }
 
         bool stepOk = false;
         FastDecodeEntry& fde = decodeCache->entries[static_cast<size_t>((cpu.pc >> 2) & (FastDecodeCache::kEntries - 1U))];

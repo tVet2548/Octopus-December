@@ -5172,7 +5172,189 @@ int main() {
         std::cout << "Part W AppleT8010PMGR.cpp:602 (_statePcoreLowest > 0 VVFC E-core/P-core split + monotonic repatch) OK\n";
     }
 
+    // Part X: T8010 GPU Fender (0x201D01000 bit 4) + AppleT8010PCIe nvme-mmu0 (+0x4 bit 16, +0x22C bit 0) regression
+    {
+        std::vector<uint8_t> apcieRegPropX;
+        appendLe64(apcieRegPropX, 0x610000000ULL);
+        appendLe64(apcieRegPropX, 0x01000000ULL);
+        appendLe64(apcieRegPropX, 0x601000000ULL);
+        appendLe64(apcieRegPropX, 0x00004000ULL);
+        appendLe64(apcieRegPropX, 0x601004000ULL);
+        appendLe64(apcieRegPropX, 0x00004000ULL);
+
+        DtNode apcieX;
+        apcieX.props = {
+            {"name", makeBytes("apcie")},
+            {"compatible", makeBytes("apcie,t8010")},
+            {"reg", apcieRegPropX},
+        };
+        DtNode pmgrX;
+        pmgrX.props = {
+            {"name", makeBytes("pmgr")},
+            {"compatible", makeBytes("pmgr,t8010\0pmgr,s5l8960x")},
+            {"reg", makeU64Pair(0x0E000000ULL, 0x100000ULL)},
+        };
+        DtNode sgxX;
+        sgxX.props = {
+            {"name", makeBytes("sgx")},
+            {"compatible", makeBytes("gpu,t8010")},
+            {"reg", []() {
+                std::vector<uint8_t> v;
+                appendLe64(v, 0x01000000ULL);
+                appendLe64(v, 0x00100000ULL);
+                appendLe64(v, 0x01D00000ULL);
+                appendLe64(v, 0x00020000ULL);
+                return v;
+            }()},
+        };
+        DtNode armIoX;
+        armIoX.props = {
+            {"name", makeBytes("arm-io")},
+            {"ranges", makeRangesEntry(0ULL, 0x200000000ULL, 0x20000000ULL)},
+        };
+        armIoX.children = {pmgrX, sgxX, apcieX};
+
+        DtNode rootX;
+        rootX.props = root.props;
+        rootX.children = {cpus, chosen, armIoX};
+
+        std::vector<uint8_t> dtBlobX;
+        serializeDt(rootX, dtBlobX);
+        {
+            std::ofstream dtOut(tempRoot / "firmware" / "devicetree.d10ap.raw", std::ios::binary | std::ios::trunc);
+            dtOut.write(reinterpret_cast<const char*>(dtBlobX.data()), static_cast<std::streamsize>(dtBlobX.size()));
+        }
+
+        std::vector<uint32_t> code;
+        std::vector<size_t> failSites;
+        std::vector<size_t> eqFailSites;
+        auto expectEq32 = [&](uint32_t expected) {
+            emitMov64H(code, 1U, expected);
+            code.push_back(0x6B01001FU); // CMP W0, W1
+            failSites.push_back(code.size());
+            code.push_back(0U);
+        };
+        auto emitTbH = [&](bool isTbnz, uint32_t rt, uint32_t bit, size_t targetIdx) -> uint32_t {
+            const int32_t delta = static_cast<int32_t>(targetIdx) - static_cast<int32_t>(code.size());
+            const uint32_t op = isTbnz ? 0x37000000U : 0x36000000U;
+            return op | ((bit & 0x1FU) << 19) | ((static_cast<uint32_t>(delta) & 0x3FFFU) << 5) | (rt & 0x1FU);
+        };
+
+        emitMov64H(code, 19U, 0x20A0C0020ULL); // UART0
+
+        // 1) Exact AGXG9P ProbeConfig Fender sequence (PC=0xfffffff00640bd70..0x640bd88):
+        //    [0x201D10000] <- 0xFFFF0000, [0x201D00000] <- 0x40000000, [0x201D01000] <- 0x11,
+        //    then spin on `LDR W8, [X0, #0x1000]; TBNZ W8, #4` and confirm W0 = (W8 & 0xF) == 0x1.
+        emitMov64H(code, 0U, 0x201D00000ULL);
+        emitMov64H(code, 2U, 0x40000000ULL);
+        code.push_back(emitStrWH(2U, 0U, 0x0000U));
+        emitMov64H(code, 3U, 0x201D10000ULL);
+        emitMov64H(code, 9U, 0xFFFF0000ULL);
+        code.push_back(emitStrWH(9U, 3U, 0x0000U));
+        code.push_back(0x52800228U); // MOVZ W8, #0x11
+        code.push_back(emitStrWH(8U, 0U, 0x1000U));
+        emitMov64H(code, 12U, 8ULL);
+        const size_t fenderLoop = code.size();
+        code.push_back(0x7100058CU); // SUBS W12, W12, #1
+        eqFailSites.push_back(code.size());
+        code.push_back(0U);
+        code.push_back(0xB9500008U); // LDR W8, [X0, #0x1000]
+        code.push_back(emitTbH(true, 8U, 4U, fenderLoop));
+        code.push_back(0x2A0803E0U); // MOV W0, W8
+        expectEq32(0x00000001U);
+
+        // Also test exact un-counted 2-instruction loop (`0xB9500008; 0x3727FFE8`) with 0x10 -> 0x00
+        emitMov64H(code, 0U, 0x201D00000ULL);
+        code.push_back(0x52800208U); // MOVZ W8, #0x10
+        code.push_back(emitStrWH(8U, 0U, 0x1000U));
+        code.push_back(0xB9500008U); // LDR W8, [X0, #0x1000]
+        code.push_back(0x3727FFE8U); // TBNZ W8, #4, .-4
+        code.push_back(0x2A0803E0U); // MOV W0, W8
+        expectEq32(0x00000000U);
+
+        // 2) AppleT8010PCIe nvme-mmu0 (0x601004000) +0x4 bit 16 self-clear (`0x00010005` -> `0x00000005`)
+        emitMov64H(code, 8U, 0x601004000ULL);
+        emitMov64H(code, 9U, 0x00010005ULL);
+        code.push_back(emitStrWH(9U, 8U, 0x0004U));
+        emitMov64H(code, 12U, 8ULL);
+        const size_t nvmeMmuLoop = code.size();
+        code.push_back(0x7100058CU); // SUBS W12, W12, #1
+        eqFailSites.push_back(code.size());
+        code.push_back(0U);
+        code.push_back(emitLdrWH(9U, 8U, 0x0004U));
+        code.push_back(emitTbH(true, 9U, 16U, nvmeMmuLoop));
+        code.push_back(0x2A0903E0U); // MOV W0, W9
+        expectEq32(0x00000005U);
+
+        // 3) AppleT8010PCIe port (0x601000000) +0x22C bit 0 ready (`TBZ W8, #0`)
+        emitMov64H(code, 8U, 0x601000000ULL);
+        code.push_back(emitLdrWH(8U, 8U, 0x022CU));
+        emitMov64H(code, 10U, 1ULL);
+        code.push_back(emitTbH(true, 8U, 0U, code.size() + 2U)); // TBNZ W8, #0, +2
+        failSites.push_back(code.size()); // fallthrough when bit 0 == 0 -> fail
+        code.push_back(0x14000000U);
+        code.push_back(0x2A0803E0U); // MOV W0, W8
+        expectEq32(0x00000001U);
+
+        // Print "X0\n"
+        code.push_back(0xD2800B0AU); // 'X'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        code.push_back(0xD280060AU); // '0'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        code.push_back(0xD280014AU); // '\n'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        const size_t xOkWfi = code.size();
+        code.push_back(0xD503207FU);
+        code.push_back(emitBH(code.size(), xOkWfi));
+
+        const size_t xFailIdx = code.size();
+        for (size_t site : failSites) {
+            if (code[site] == 0x14000000U) {
+                code[site] = emitBH(site, xFailIdx);
+            } else {
+                code[site] = emitBccH(site, xFailIdx, 1U); // B.NE
+            }
+        }
+        for (size_t site : eqFailSites) {
+            code[site] = emitBccH(site, xFailIdx, 0U); // B.EQ
+        }
+        code.push_back(0xD28008CAU); // 'F'
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        code.push_back(0xD280014AU);
+        code.push_back(emitStrWH(10U, 19U, 0U));
+        const size_t xFailWfi = code.size();
+        code.push_back(0xD503207FU);
+        code.push_back(emitBH(code.size(), xFailWfi));
+
+        const auto xMachO = buildMiniArm64MachO(code);
+        fs::remove(tempRoot / "firmware" / "kernel_prealigned.bin", ec);
+        {
+            std::ofstream kOut(tempRoot / "firmware" / "kernelcache.raw", std::ios::binary | std::ios::trunc);
+            kOut.write(reinterpret_cast<const char*>(xMachO.data()), static_cast<std::streamsize>(xMachO.size()));
+        }
+        assert(vm.start(cfg));
+        bool sawX0 = false;
+        for (int i = 0; i < 60; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto lines = DualLogger::instance().recentLines(LogStream::UartKernel, 32);
+            for (const auto& l : lines) {
+                if (endsWith(l, "] F")) {
+                    std::cerr << "ARM64 Part X Fender/APCIE regression hit FAIL branch: " << l << "\n";
+                    return 1;
+                }
+                if (endsWith(l, "] X0")) {
+                    sawX0 = true;
+                    break;
+                }
+            }
+            if (sawX0) break;
+        }
+        assert(sawX0);
+        vm.stop();
+        std::cout << "Part X T8010 GPU Fender (0x201D01000 bit 4) + AppleT8010PCIe (+0x4 bit 16, +0x22C bit 0) OK\n";
+    }
+
     fs::remove_all(tempRoot, ec);
-    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK, ScalarFpCompareSelect OK, AppleEmbeddedPcieNvmeDartCow OK, IoMobileFramebufferDisp0 OK, AppleT700XTempSensor OK, RootfsDiscoveryAndStorage OK, T8010DartDirectL2AndApciePriority OK, AppleT8010Pmgr0x80230PsConvergence OK, AppleT8010PmgrVvfcPcoreSplit OK\n";
+    std::cout << "d10ap_verify PASSED: timebase=24000000Hz patched (32/64-bit), CNTFRQ/CNTPCT/CNTVCT/CTL verified, /chosen random-seed=64B + nvram=8192B verified, prealigned-mmap OK, Kryo280 pin + UART OK, snapshot round-trip OK, ARM64 ISA (CLZ/CLS/PMULL/SHL/ScalarFP/FixedPt) OK, XNU 16K MMU + SW-TLB + OSUnserializeXML Base64 + TLBI + FIQ OK, ARMv8 Crypto (AES/SHA1/SHA256) KAT OK, AIC Mask/IRQ40 Regression OK, AdvSIMD Scalar 0x7e61d800 Regression OK, ProgressWatchdog + FastDecodeCache OK, ArmIoWdtClock + WdtMmio + SafeModeReset OK, AppleT8010IOClockTable OK, Armv8ExclusiveMonitor OK, ApplePmgrOptionalBridgeMask OK, AppleAicIpidMask44 OK, ApplePmgrVoltageStates OK, ScalarFpCompareSelect OK, AppleEmbeddedPcieNvmeDartCow OK, IoMobileFramebufferDisp0 OK, AppleT700XTempSensor OK, RootfsDiscoveryAndStorage OK, T8010DartDirectL2AndApciePriority OK, AppleT8010Pmgr0x80230PsConvergence OK, AppleT8010PmgrVvfcPcoreSplit OK, T8010GpuFenderAndApcieCtrl OK\n";
     return 0;
 }

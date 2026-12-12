@@ -260,6 +260,12 @@ bool ParavirtStubRegistry::handleMmioWrite(uint64_t paddr, uint64_t value, uint8
                 } else if (accOff == 0x00410020ULL) {
                     nextVal &= ~(1U << 11);
                 }
+            } else if (wAligned == 0x201D01000ULL) {
+                // Apple T8010 GPU Fender MMIO (DT //arm-io/sgx reg[1] = 0x201D00000+0x20000):
+                // AGXG9P (ProbeConfig / kick helpers) writes 0x11 / (x | 0x10) to +0x1000 and
+                // spins on `LDR W8, [X0, #0x1000]; TBNZ W8, #4, .-4` until busy bit 4 clears.
+                // Clear bit 4 while preserving [3:0] (e.g. 0x11 -> 0x01).
+                nextVal &= ~(1U << 4);
             }
             if (socMmioScratch_.size() < 4096U || socMmioScratch_.count(wAligned) > 0) {
                 socMmioScratch_[wAligned] = nextVal;

@@ -2612,6 +2612,8 @@ uint64_t D10ApMachine::readApcieCtrlMmio(size_t regionIdx, uint64_t offset, uint
                 val |= 0x00000011U; // LinkUp + L0
             } else if (lowOff == 0x0804ULL) {
                 val |= 0x00000001U; // T8010 PORT_STATUS_READY
+            } else if (lowOff == 0x022CULL) {
+                val |= 0x00000001U; // T8010 APCIE PHY/port ready (polled via TBZ W8, #0)
             } else if (!isPortCfgKeep && wOff == regn.lastPollOffset) {
                 uint32_t& cnt = regn.readPolls[wOff];
                 cnt++;
@@ -2636,6 +2638,7 @@ uint64_t D10ApMachine::readApcieCtrlMmio(size_t regionIdx, uint64_t offset, uint
         if (lowOff == 0x0208ULL) return 0x00000001U; // PORT_LINKSTS_UP
         if (lowOff == 0x0084ULL) return 0x00000011U; // LTSSM L0 + LinkUp
         if (lowOff == 0x0804ULL) return 0x00000001U; // T8010 PORT_STATUS_READY
+        if (lowOff == 0x022CULL) return 0x00000001U; // T8010 APCIE PHY/port ready
         if (lowOff == 0x0100ULL || lowOff == 0x0140ULL) return regn.msiStatusBitmap;
 
         // If tight polling on unwritten PHY/ready status reg, report ready bits
@@ -2686,6 +2689,10 @@ void D10ApMachine::writeApcieCtrlMmio(size_t regionIdx, uint64_t offset, uint64_
         if (regn.lastPollOffset == wOff) regn.lastPollOffset = ~0ULL;
         if (lowOff == 0x0100ULL || lowOff == 0x0140ULL) {
             regn.msiStatusBitmap &= ~val;
+        } else if (lowOff == 0x0004ULL) {
+            // AppleT8010PCIe writes control/reset bit 16 to +0x4 (`nvme-mmu` / APCIE ctrl)
+            // and immediately spins on `LDR W9, [X8, #0x4]; TBNZ W9, #16, .-4`.
+            val &= ~(1U << 16);
         }
         regn.regs[wOff] = val;
     };
